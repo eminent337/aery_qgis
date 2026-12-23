@@ -143,6 +143,7 @@ class Agent(QObject):
 
         self._last_viewport: Optional[str] = None
         self._last_layer_context: Optional[str] = None
+        self._pending_turn_snapshot: Optional[tuple[Optional[str], Optional[str]]] = None
 
         self._lock = threading.RLock()
         self._cancelled = False
@@ -242,6 +243,15 @@ class Agent(QObject):
         if self._thread.isRunning():
             return
         self._cancelled = False
+        # Capture viewport & layer snapshot safely on the Qt main thread
+        # before the background QThread starts.
+        try:
+            self._pending_turn_snapshot = (
+                format_compact_viewport(self.iface),
+                format_compact_layers(iface=self.iface),
+            )
+        except Exception:
+            self._pending_turn_snapshot = None
         self._worker.set_message(user_message)
         self._thread.start()
 
@@ -388,11 +398,16 @@ class Agent(QObject):
 
     def _build_turn_context_prefix(self) -> str:
         sections: list[str] = []
-        viewport = format_compact_viewport(self.iface)
+        snap = self._pending_turn_snapshot
+        self._pending_turn_snapshot = None
+        if snap is not None:
+            viewport, layers_ctx = snap
+        else:
+            viewport = format_compact_viewport(self.iface)
+            layers_ctx = format_compact_layers(iface=self.iface)
         if viewport and viewport != self._last_viewport:
             sections.append(f"Current viewport: {viewport}")
             self._last_viewport = viewport
-        layers_ctx = format_compact_layers()
         if layers_ctx and layers_ctx != "(unavailable)" and layers_ctx != self._last_layer_context:
             sections.append(f"Current layers:\n{layers_ctx}")
             self._last_layer_context = layers_ctx

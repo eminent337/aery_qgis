@@ -389,11 +389,13 @@ def test_curated_tool_registry_surface():
 
     reg = ToolRegistry(executor=None, iface=None, agent=None)
     names = set(reg._tools.keys())
-    assert len(names) == 35
+    assert len(names) == 37
     assert names == CURATED_QGIS_TOOLS
 
     for required in (
         "fetch_place_boundary",
+        "compute_satellite_swath_footprint",
+        "convert_geodetic_height",
         "chain_processing_algorithms",
         "validate_algorithm_run",
         "save_map_theme",
@@ -419,7 +421,13 @@ def test_curated_tool_registry_surface():
     ):
         assert removed not in names
 
-    for eo_tool in ("search_sentinel1_live_scenes", "search_sentinel2_recent_scenes", "fetch_place_boundary"):
+    for eo_tool in (
+        "search_sentinel1_live_scenes",
+        "search_sentinel2_recent_scenes",
+        "compute_satellite_swath_footprint",
+        "convert_geodetic_height",
+        "fetch_place_boundary",
+    ):
         schema = reg._tools[eo_tool]["parameters"]
         assert schema["type"] == "object"
 
@@ -678,3 +686,87 @@ def test_eo_stac_query_builders_and_uri_encoding():
     assert len(fc_s1["features"]) == 1
     assert fc_s1["features"][0]["geometry"]["type"] == "Polygon"
     assert fc_s1["features"][0]["properties"]["polarizations"] == "VV,VH"
+
+
+def test_satellite_swath_engine_and_geodetic_height():
+    from aery_plugin import eo_sensors
+
+    idx = eo_sensors.load_sensor_index()
+    assert len(idx["all"]) == 62
+
+    # NORAD lookup (Sentinel-1A)
+    s1, _ = eo_sensors.resolve_sensor(norad_id=39634, index=idx)
+    assert s1 is not None and s1["imagingMode"] == "side_looking_sar"
+
+    # Name lookup (Sentinel-2B)
+    s2, _ = eo_sensors.resolve_sensor(sensor_query="SENTINEL-2B", index=idx)
+    assert s2 is not None and s2["imagingMode"] == "continuous_pushbroom"
+
+    # Closed WGS84 swath footprint over Accra
+    fp = eo_sensors.compute_sensor_footprint(
+        lat=5.6, lon=-0.2, altitude_m=float(s1["altitudeKm"]) * 1000.0, heading_deg=192.0, sensor=s1
+    )
+    assert fp is not None and fp["kind"] == "swath" and len(fp["corners"]) == 4
+    feat = eo_sensors.sensor_footprint_to_geojson(fp, {"sensorId": s1["id"]})
+    coords = feat["geometry"]["coordinates"][0]
+    assert feat["geometry"]["type"] == "Polygon"
+    assert coords[0] == coords[-1]
+    assert all(-180.0 <= c[0] <= 180.0 and -90.0 <= c[1] <= 90.0 for c in coords)
+
+    # Geodetic height math
+    assert eo_sensors.ellipsoidal_from_orthometric(100.0, 26.5) == 126.5
+    assert eo_sensors.orthometric_from_ellipsoidal(126.5, 26.5) == 100.0
+
+
+def test_viewport_wgs84_transform_active_layer_and_main_thread_snapshot(qgis_app, tmp_path):
+    from qgis.core import QgsCoordinateReferenceSystem, QgsRectangle
+    from qgis.gui import QgsMapCanvas
+    from aery_plugin.agent import Agent
+    from aery_plugin.context_utils import format_compact_layers, format_compact_viewport
+
+    proj_file = tmp_path / "gbawe.qgz"
+    QgsProject.instance().setFileName(str(proj_file))
+    QgsProject.instance().write()
+
+    mw = QMainWindow()
+    canvas = QgsMapCanvas(mw)
+    canvas.setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+    canvas.setExtent(QgsRectangle(-40000, 615000, -29000, 632000))
+
+    vl1 = QgsVectorLayer("Polygon?crs=EPSG:4326", "Gbawe boundary", "memory")
+    vl2 = QgsVectorLayer("LineString?crs=EPSG:4326", "Accra roads", "memory")
+    QgsProject.instance().addMapLayer(vl1)
+    QgsProject.instance().addMapLayer(vl2)
+
+    class RealIface:
+        def mainWindow(self): return mw
+        def mapCanvas(self): return canvas
+        def activeLayer(self): return vl1
+
+    iface = RealIface()
+
+    vp = format_compact_viewport(iface)
+    assert vp is not None
+    assert "center=[lat=5." in vp
+    assert "lon=-0." in vp
+    assert "wgs84_bbox=[" in vp
+    assert "crs=EPSG:3857" in vp
+    assert "623500" not in vp  # must NOT leak raw Web Mercator meters
+
+    layers_txt = format_compact_layers(iface=iface)
+    assert "Project: gbawe.qgz" in layers_txt
+    assert "Gbawe boundary" in layers_txt and ", ACTIVE)" in layers_txt
+    assert "Accra roads" in layers_txt and "Accra roads (vector/Line, 0 features, visible)" in layers_txt
+
+    # Main-thread snapshot captured in start() and consumed without re-touching iface
+    agent = Agent(executor=MagicMock(), iface=iface)
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(agent._thread, "start", lambda: None)
+        agent.start("Where am I looking?")
+    assert agent._pending_turn_snapshot is not None
+    # Break iface after start() to prove _build_turn_context_prefix uses the snapshot
+    agent.iface = None
+    prefix = agent._build_turn_context_prefix()
+    assert "Current viewport: center=[lat=5." in prefix
+    assert "Project: gbawe.qgz" in prefix
+    assert agent._pending_turn_snapshot is None

@@ -28,7 +28,7 @@ ALWAYS_DESTRUCTIVE_TOOLS = frozenset({
     "pip_install",
 })
 
-# Full working QGIS + EO toolset (35 tools; legacy unsafe/meta bloat stays excluded).
+# Full working QGIS + EO toolset (37 tools; legacy unsafe/meta bloat stays excluded).
 CURATED_QGIS_TOOLS = frozenset({
     # Inspection (5)
     "get_project_context",
@@ -63,9 +63,11 @@ CURATED_QGIS_TOOLS = frozenset({
     "run_processing_algorithm",
     "chain_processing_algorithms",
     "run_qgis_code",
-    # Earth Observation & Research (6)
+    # Earth Observation & Research (8)
     "search_sentinel1_live_scenes",
     "search_sentinel2_recent_scenes",
+    "compute_satellite_swath_footprint",
+    "convert_geodetic_height",
     "search_stac",
     "load_cog_layer",
     "web_search",
@@ -87,6 +89,8 @@ READ_ONLY_TOOLS = frozenset({
     "search_stac",
     "search_sentinel1_live_scenes",
     "search_sentinel2_recent_scenes",
+    "compute_satellite_swath_footprint",
+    "convert_geodetic_height",
     "fetch_place_boundary",
     "discover_qgis_algorithms",
     "validate_algorithm_run",
@@ -734,13 +738,15 @@ class ToolRegistry:
         "web_search", "web_fetch", "run_qgis_algorithms_by_id",
         "subagent", "process_workflow", "get_layer_schema",
         "load_basemap", "search_sentinel1_live_scenes", "search_sentinel2_recent_scenes",
+        "compute_satellite_swath_footprint", "convert_geodetic_height",
         "fetch_place_boundary",
     }
     _context_invalidating_tools = {
         "run_qgis_code", "run_processing_algorithm", "load_basemap",
         "add_layer", "remove_layer", "toggle_layer_visibility", "set_layer_style",
         "run_qgis_algorithms_by_id", "search_sentinel1_live_scenes",
-        "search_sentinel2_recent_scenes", "fetch_place_boundary",
+        "search_sentinel2_recent_scenes", "compute_satellite_swath_footprint",
+        "fetch_place_boundary",
     }
     def invalidate_project_context(self) -> None:
         """Mark the cached project snapshot stale after a project mutation."""
@@ -2822,6 +2828,243 @@ else:
             },
             "execute": self._execute_fetch_place_boundary,
         })
+
+        self.register({
+            "name": "compute_satellite_swath_footprint",
+            "description": (
+                "Look up any of the 62 bundled Earth-Observation / SAR imaging satellites by "
+                "name or NORAD ID (e.g. Sentinel-1 / 39634, Sentinel-2B, NISAR, Capella, "
+                "WorldView), compute its cross-track swath bands and closed WGS84 GeoJSON "
+                "footprint polygon over a target location (defaulting to the current QGIS "
+                "map center), and optionally add it directly as a styled vector layer."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "sensor_query": {
+                        "type": "string",
+                        "description": "Satellite name, ID, or constellation (e.g. 'Sentinel-1', 'SENTINEL-2B', 'NISAR').",
+                    },
+                    "norad_id": {
+                        "type": "integer",
+                        "description": "NORAD catalog ID (e.g. 39634 for Sentinel-1A).",
+                    },
+                    "lat": {
+                        "type": "number",
+                        "description": "Sub-satellite nadir latitude in degrees (defaults to current map center).",
+                    },
+                    "lon": {
+                        "type": "number",
+                        "description": "Sub-satellite nadir longitude in degrees (defaults to current map center).",
+                    },
+                    "heading_deg": {
+                        "type": "number",
+                        "description": "Ground track heading clockwise from north (default 192 descending SSO).",
+                        "default": 192,
+                    },
+                    "altitude_km": {
+                        "type": "number",
+                        "description": "Optional orbital altitude override in km.",
+                    },
+                    "add_to_map": {
+                        "type": "boolean",
+                        "description": "Add the swath footprint polygon directly into QGIS (default true).",
+                        "default": True,
+                    },
+                    "layer_name": {
+                        "type": "string",
+                        "description": "Optional custom name for the added swath layer.",
+                    },
+                },
+            },
+            "execute": self._execute_compute_satellite_swath_footprint,
+        })
+
+        self.register({
+            "name": "convert_geodetic_height",
+            "description": (
+                "Convert between orthometric height H (MSL) and WGS84 ellipsoidal height h "
+                "using geoid undulation N (h = H + N, H = h - N), or sample live surface "
+                "elevation from a loaded single-band DEM raster layer in QGIS."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {
+                        "type": "string",
+                        "enum": ["orthometric_to_ellipsoidal", "ellipsoidal_to_orthometric", "query_surface"],
+                        "description": "Datum conversion direction or loaded DEM raster elevation sampling.",
+                    },
+                    "height_m": {
+                        "type": "number",
+                        "description": "Input height in metres (required for datum conversions).",
+                    },
+                    "geoid_undulation_m": {
+                        "type": "number",
+                        "description": "Geoid undulation N in metres (required for datum conversions).",
+                    },
+                    "lat": {
+                        "type": "number",
+                        "description": "Latitude in degrees for query_surface (defaults to map center).",
+                    },
+                    "lon": {
+                        "type": "number",
+                        "description": "Longitude in degrees for query_surface (defaults to map center).",
+                    },
+                    "raster_layer": {
+                        "type": "string",
+                        "description": "Optional name of a loaded DEM raster layer for query_surface.",
+                    },
+                },
+                "required": ["mode"],
+            },
+            "execute": self._execute_convert_geodetic_height,
+        })
+
+    async def _resolve_eo_center(self, lat_param: Any, lon_param: Any) -> dict[str, float]:
+        if isinstance(lat_param, (int, float)) and isinstance(lon_param, (int, float)):
+            return {"lat": float(lat_param), "lon": float(lon_param)}
+        code = (
+            "from aery_plugin.eo_sensors import get_canvas_wgs84_center\n"
+            "result = {'center': get_canvas_wgs84_center(iface)}\n"
+        )
+        raw = await self._execute_qgis_code({"code": code})
+        parsed = json.loads(raw) if isinstance(raw, str) and raw.strip().startswith("{") else {}
+        center = parsed.get("center")
+        if isinstance(center, dict) and "lat" in center and "lon" in center:
+            return {"lat": float(center["lat"]), "lon": float(center["lon"])}
+        raise ValueError(
+            "No coordinates available. Provide both lat and lon or zoom to an area on the map canvas first."
+        )
+
+    async def _execute_compute_satellite_swath_footprint(self, params: dict) -> str:
+        from aery_plugin import eo_sensors
+
+        idx = eo_sensors.load_sensor_index()
+        sensor, suggestions = eo_sensors.resolve_sensor(
+            sensor_query=params.get("sensor_query"),
+            norad_id=params.get("norad_id"),
+            index=idx,
+        )
+        if sensor is None:
+            return json.dumps({
+                "found": False,
+                "catalog_size": len(idx["all"]),
+                "suggestions": suggestions,
+            }, indent=2)
+
+        center = await self._resolve_eo_center(params.get("lat"), params.get("lon"))
+        alt_km = float(params["altitude_km"]) if params.get("altitude_km") is not None else float(sensor.get("altitudeKm") or 693.0)
+        heading_deg = float(params.get("heading_deg", 192.0))
+        bands = eo_sensors.compute_swath_bands(sensor, alt_km)
+        footprint = eo_sensors.compute_sensor_footprint(
+            lat=center["lat"],
+            lon=center["lon"],
+            altitude_m=alt_km * 1000.0,
+            heading_deg=heading_deg,
+            sensor=sensor,
+        )
+        if footprint is None:
+            return json.dumps({
+                "found": True,
+                "sensor": {
+                    "id": sensor["id"],
+                    "label": sensor["label"],
+                    "imagingMode": sensor.get("imagingMode"),
+                    "altitudeKm": alt_km,
+                },
+                "swath_bands": bands,
+                "footprint_kind": None,
+                "error": "Sensor does not yield a computable swath footprint at this altitude.",
+            }, indent=2)
+
+        feature = eo_sensors.sensor_footprint_to_geojson(footprint, {
+            "sensorId": sensor["id"],
+            "label": sensor["label"],
+            "imagingMode": sensor.get("imagingMode"),
+            "lookSide": sensor.get("usualLookSide") or sensor.get("lookSide"),
+            "headingDeg": heading_deg,
+            "altitudeKm": alt_km,
+        })
+        mount_info: dict[str, Any] = {}
+        if params.get("add_to_map", True) and self.executor is not None:
+            fc = {"type": "FeatureCollection", "features": [feature]}
+            name = (str(params.get("layer_name") or "").strip()) or f"{sensor['label']} Swath ({alt_km:g} km)"
+            is_sar = sensor.get("imagingMode") == "side_looking_sar"
+            code = (
+                "from aery_plugin.eo_sensors import mount_swath_footprint_in_qgis\n"
+                f"result = mount_swath_footprint_in_qgis({fc!r}, layer_name={name!r}, is_sar={is_sar!r}, iface=iface)\n"
+            )
+            raw = await self._execute_qgis_code({"code": code})
+            try:
+                mount_info = json.loads(raw) if isinstance(raw, str) else {}
+            except Exception:
+                mount_info = {}
+
+        return json.dumps({
+            "found": True,
+            "sensor": {
+                "id": sensor["id"],
+                "label": sensor["label"],
+                "operator": sensor.get("operator"),
+                "imagingMode": sensor.get("imagingMode"),
+                "lookSide": sensor.get("usualLookSide") or sensor.get("lookSide"),
+                "altitudeKm": alt_km,
+                "narrowestSwathKm": sensor.get("narrowestSwathKm"),
+            },
+            "nadir": center,
+            "heading_deg": heading_deg,
+            "swath_bands": bands,
+            "footprint_kind": footprint["kind"],
+            "corners": footprint["corners"],
+            **mount_info,
+        }, indent=2)
+
+    async def _execute_convert_geodetic_height(self, params: dict) -> str:
+        from aery_plugin import eo_sensors
+
+        mode = str(params.get("mode") or "")
+        if mode == "orthometric_to_ellipsoidal":
+            h_m = params.get("height_m")
+            n_m = params.get("geoid_undulation_m")
+            if not isinstance(h_m, (int, float)) or not isinstance(n_m, (int, float)):
+                raise ValueError("Both height_m and geoid_undulation_m are required for orthometric_to_ellipsoidal.")
+            return json.dumps({
+                "mode": mode,
+                "orthometric_m": float(h_m),
+                "geoid_undulation_m": float(n_m),
+                "ellipsoidal_m": eo_sensors.ellipsoidal_from_orthometric(h_m, n_m),
+                "formula": "h = H + N",
+            }, indent=2)
+
+        if mode == "ellipsoidal_to_orthometric":
+            h_m = params.get("height_m")
+            n_m = params.get("geoid_undulation_m")
+            if not isinstance(h_m, (int, float)) or not isinstance(n_m, (int, float)):
+                raise ValueError("Both height_m and geoid_undulation_m are required for ellipsoidal_to_orthometric.")
+            return json.dumps({
+                "mode": mode,
+                "ellipsoidal_m": float(h_m),
+                "geoid_undulation_m": float(n_m),
+                "orthometric_m": eo_sensors.orthometric_from_ellipsoidal(h_m, n_m),
+                "formula": "H = h - N",
+            }, indent=2)
+
+        if mode == "query_surface":
+            center = await self._resolve_eo_center(params.get("lat"), params.get("lon"))
+            rname = params.get("raster_layer")
+            code = (
+                "from aery_plugin.eo_sensors import sample_qgis_dem_elevation\n"
+                f"result = sample_qgis_dem_elevation({center['lat']!r}, {center['lon']!r}, layer_name={rname!r})\n"
+            )
+            raw = await self._execute_qgis_code({"code": code})
+            try:
+                sample = json.loads(raw) if isinstance(raw, str) else {}
+            except Exception:
+                sample = {"supported": False, "reason": str(raw)}
+            return json.dumps({"mode": mode, **center, **sample}, indent=2)
+
+        raise ValueError(f"Unsupported mode: {mode}")
 
     async def _execute_fetch_place_boundary(self, params: dict) -> str:
         from aery_plugin import eo_stac

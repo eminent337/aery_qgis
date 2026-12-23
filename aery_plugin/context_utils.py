@@ -37,11 +37,11 @@ def canvas_fingerprint(
 
 
 def format_compact_viewport(iface: Any) -> Optional[str]:
-    """Format a compact ~20-token live viewport summary from QGIS mapCanvas.
+    """Format a compact ~25-token live viewport summary in WGS84 degrees.
 
-    Mirrors Aerynel's ``formatCompactViewport`` so the agent knows where the
-    user is looking on every turn without wasting a screenshot. Returns None
-    when no canvas is mounted (e.g. headless unit tests).
+    Transforms projected canvas extents (e.g. EPSG:3857, UTM) into EPSG:4326 so
+    the assistant always receives human- and STAC-ready lat/lon coordinates
+    without wasting a screenshot. Returns None when no canvas is mounted.
     """
     if iface is None:
         return None
@@ -50,58 +50,104 @@ def format_compact_viewport(iface: Any) -> Optional[str]:
         if canvas is None:
             return None
         extent = canvas.extent()
-        xmin = float(extent.xMinimum())
-        ymin = float(extent.yMinimum())
-        xmax = float(extent.xMaximum())
-        ymax = float(extent.yMaximum())
-        cx = (xmin + xmax) / 2.0
-        cy = (ymin + ymax) / 2.0
-        parts = [f"center=[{cy:.4f}, {cx:.4f}]"]
+        if extent is None:
+            return None
+        if hasattr(extent, "isEmpty") and callable(extent.isEmpty):
+            if extent.isEmpty() is True:
+                return None
+
+        crs_auth = ""
+        wgs84_extent = extent
+        try:
+            src_crs = canvas.mapSettings().destinationCrs()
+            crs_auth = src_crs.authid() if hasattr(src_crs, "authid") else ""
+            if crs_auth and crs_auth != "EPSG:4326":
+                from qgis.core import (
+                    QgsCoordinateReferenceSystem,
+                    QgsCoordinateTransform,
+                    QgsProject,
+                )
+                if isinstance(src_crs, QgsCoordinateReferenceSystem) and src_crs.isValid():
+                    dst_crs = QgsCoordinateReferenceSystem("EPSG:4326")
+                    wgs84_extent = QgsCoordinateTransform(
+                        src_crs, dst_crs, QgsProject.instance()
+                    ).transformBoundingBox(extent)
+        except Exception:
+            pass
+
+        west = float(wgs84_extent.xMinimum())
+        south = float(wgs84_extent.yMinimum())
+        east = float(wgs84_extent.xMaximum())
+        north = float(wgs84_extent.yMaximum())
+        if east <= west or north <= south:
+            return None
+
+        # Clamp WGS84 bounds safely when transformed
+        west = max(-180.0, min(180.0, west))
+        east = max(-180.0, min(180.0, east))
+        south = max(-85.0, min(85.0, south))
+        north = max(-85.0, min(85.0, north))
+        cx = (west + east) / 2.0
+        cy = (south + north) / 2.0
+
+        parts = [
+            f"center=[lat={cy:.4f}, lon={cx:.4f}]",
+            f"wgs84_bbox=[{west:.4f}, {south:.4f}, {east:.4f}, {north:.4f}]",
+        ]
         try:
             scale = float(canvas.scale())
             if scale > 0:
                 parts.append(f"scale=1:{int(round(scale))}")
         except Exception:
             pass
-        try:
-            crs = canvas.mapSettings().destinationCrs().authid()
-            if crs:
-                parts.append(f"crs={crs}")
-        except Exception:
-            pass
-        parts.append(f"bbox=[{xmin:.4f}, {ymin:.4f}, {xmax:.4f}, {ymax:.4f}]")
+        if crs_auth:
+            parts.append(f"crs={crs_auth}")
         return ", ".join(parts)
     except Exception:
         return None
 
 
-def format_compact_layers(max_layers: int = 25) -> str:
+def format_compact_layers(max_layers: int = 25, iface: Any = None) -> str:
     """Return a compact bullet list of QGIS project layers for diff-gated turns."""
     try:
+        import os
         from qgis.core import QgsProject, QgsVectorLayer, QgsRasterLayer
         project = QgsProject.instance()
+        project_file = project.fileName()
+        header = f"Project: {os.path.basename(project_file)}" if project_file else ""
         layers = list(project.mapLayers().values())
         if not layers:
-            return "(none)"
+            return f"{header}\n(none)" if header else "(none)"
+
+        active_id = None
+        if iface is not None and hasattr(iface, "activeLayer"):
+            try:
+                active = iface.activeLayer()
+                if active is not None and hasattr(active, "id"):
+                    active_id = active.id()
+            except Exception:
+                active_id = None
+
         root = project.layerTreeRoot()
-        lines: list[str] = []
+        lines: list[str] = [header] if header else []
         for lyr in layers[:max_layers]:
             try:
                 node = root.findLayer(lyr.id()) if root is not None else None
                 vis = "visible" if (node is None or node.isVisible()) else "hidden"
+                active_tag = ", ACTIVE" if (active_id is not None and lyr.id() == active_id) else ""
                 name = lyr.name()
                 if isinstance(lyr, QgsVectorLayer):
                     geom = lyr.geometryType().name if hasattr(lyr.geometryType(), "name") else str(lyr.geometryType())
                     count = lyr.featureCount()
-                    lines.append(f"- {name} (vector/{geom}, {count} features, {vis})")
+                    lines.append(f"- {name} (vector/{geom}, {count} features, {vis}{active_tag})")
                 elif isinstance(lyr, QgsRasterLayer):
-                    lines.append(f"- {name} (raster, {lyr.width()}x{lyr.height()}, {vis})")
+                    lines.append(f"- {name} (raster, {lyr.width()}x{lyr.height()}, {vis}{active_tag})")
                 else:
-                    lines.append(f"- {name} (layer, {vis})")
+                    lines.append(f"- {name} (layer, {vis}{active_tag})")
             except Exception:
                 continue
-        if not lines:
-            return "(none)"
+        if len(lines) == (1 if header else 0):
+            return f"{header}\n(none)" if header else "(none)"
         if len(layers) > max_layers:
             lines.append(f"(+{len(layers) - max_layers} more)")
         return "\n".join(lines)
