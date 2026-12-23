@@ -1,186 +1,192 @@
-from aery_plugin.logger import logger
+"""Sequential, schema-validated tool dispatcher for Aery QGIS v2.
+
+Matches Aerynel's assistant guardrails:
+  - Strictly sequential execution (QGIS is a C++ state machine).
+  - Pre-dispatch JSON Schema argument validation (`[invalid_arguments]`).
+  - Per-tool inline approval gate (Allow Once / Always Allow / Deny).
+  - Normalized `[code]` error strings and capped UI output payloads.
+  - On-demand `capture_canvas` only (never auto-captures blank frames).
+"""
+
+from __future__ import annotations
+
 import asyncio
 import json
 import time
 import uuid
-from typing import Optional, Callable
+from typing import Callable, Optional
 
-# Cooperative yield gate (ported from the main Aery agent's `yieldIfDue`):
-# sleep for YIELD_SLEEP_MS at most once every YIELD_INTERVAL_MS, so tight
-# tool-call batches pump the event loop (cancellation, progress, Qt signals)
-# without thrashing it on every single iteration.
-YIELD_SLEEP_MS = 0.02
-YIELD_INTERVAL_MS = 0.05
+from aery_plugin.artifacts import extract_artifacts
+from aery_plugin.context_utils import (
+    cap_tool_output,
+    normalize_tool_error,
+    validate_tool_args,
+)
+from aery_plugin.logger import logger
+
+YIELD_SLEEP_S = 0.02
+YIELD_INTERVAL_S = 0.05
 _last_yield_at = 0.0
-
-# Bounded wait used ONLY when there is no UI to answer a permission request
-# (headless / automation runs, where `on_event` is None). Interactive runs
-# wait indefinitely — an unanswered request must never auto-deny, because the
-# model then retries the tool and burns a turn per retry until max turns.
 HEADLESS_PERMISSION_TIMEOUT = 120
 
+
 async def yield_if_due() -> None:
+    """Cooperatively yield at most once per 50ms so Qt stays responsive."""
     global _last_yield_at
     now = time.monotonic()
-    if now - _last_yield_at < YIELD_INTERVAL_MS:
+    if now - _last_yield_at < YIELD_INTERVAL_S:
         return
-    await asyncio.sleep(YIELD_SLEEP_MS)
+    await asyncio.sleep(YIELD_SLEEP_S)
     _last_yield_at = time.monotonic()
 
+
+def _is_image_payload(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    s = value.lstrip()
+    return s.startswith("data:image/") or (len(s) > 80 and s.startswith("iVBORw0KGgo"))
+
+
 class ToolDispatcher:
-    """Handles the parallel execution of tool calls and visual confirmation captures."""
+    """Executes model-requested tool calls safely on behalf of Agent."""
 
     def __init__(self, agent):
         self.agent = agent
-        self._visual_tools = {
-            "run_qgis_code", "add_layer", "run_processing_algorithm", "run_processing",
-            "buffer_analysis", "clip_analysis", "intersect_analysis", "union_analysis",
-            "dissolve_analysis", "spatial_join", "zonal_statistics", "raster_calculator",
-            "terrain_analysis", "contour_generation", "raster_reclassify", "raster_reproject",
-            "raster_clip", "raster_to_vector", "vector_to_raster", "compute_ndvi", "compute_ndwi",
-            "compute_evi", "land_cover_classification", "change_detection",
-            "sar_flood_mapping", "sar_ship_detection", "sar_change_detection",
-            "fetch_wms_layer", "fetch_wfs_layer", "fetch_osm_data",
-            "create_map_layout", "batch_process", "run_model",
-            "style_layer", "label_layer", "set_layer_style",
-            "load_basemap",
-            # View-altering tools: agent must visually confirm the result
-            "zoom_to_layer", "set_map_extent", "pan_to", "zoom_to_place", "refresh_canvas",
-        }
 
-    async def execute_all(self, tool_calls: list[dict], on_event: Optional[Callable] = None) -> tuple[list, list]:
-        """Executes tool calls in parallel and captures canvas if needed.
-        
-        Returns:
-            (exec_results, turn_snapshots)
-            exec_results is a list of (tc, name, tool_result, had_error) tuples.
-        """
+    def _schema_for(self, tool_name: str) -> Optional[dict]:
+        try:
+            raw_tools = (
+                self.agent.tools.list_tools()
+                if hasattr(self.agent.tools, "list_tools")
+                else []
+            )
+            for item in raw_tools:
+                fn = item.get("function", item) if isinstance(item, dict) else {}
+                if fn.get("name") == tool_name:
+                    params = fn.get("parameters")
+                    return params if isinstance(params, dict) else None
+        except Exception:
+            return None
+        return None
+
+    async def execute_all(
+        self,
+        tool_calls: list[dict],
+        on_event: Optional[Callable[[dict], None]] = None,
+    ) -> tuple[list[tuple[dict, str, str, bool]], list[dict]]:
+        exec_results: list[tuple[dict, str, str, bool]] = []
         turn_snapshots: list[dict] = []
 
-        async def _exec_one(tc):
-            func = tc.get("function", {})
-            name = func.get("name", "")
-            had_error = False
-            try:
-                args = json.loads(func.get("arguments", "{}"))
-            except json.JSONDecodeError:
-                args = {}
-
-            if on_event:
-                on_event({"type": "tool_start", "tool": name, "params": args})
-
-            tool_result = ""
-            try:
-                code = args.get("code", "") if name == "run_qgis_code" else None
-                perm = self.agent.tools.check_permission(name, args, code)
-
-                async def _do_execute():
-                    snapshot = self.agent._snapshot_layer_state(name, code or "")
-                    def _prog_cb(chunk):
-                        if on_event:
-                            on_event({"type": "tool_progress_update", "tool_name": name, "progress": chunk.get("progress"), "algorithm": chunk.get("algorithm")})
-                    r = await self.agent.tools.execute(name, args, on_progress=_prog_cb)
-                    tr = str(r)
-                    if on_event:
-                        on_event({"type": "tool_done", "tool": name, "result": tr[:500]})
-                    if self.agent._project_dir:
-                        try:
-                            from aery_plugin.graph_engine import record_code_execution
-                            input_layers = args.get("layers", args.get("layer", ""))
-                            if isinstance(input_layers, str): input_layers = [input_layers] if input_layers else []
-                            output_files = []
-                            if isinstance(r, dict):
-                                output_files = r.get("files", r.get("output_files", []))
-                                if isinstance(output_files, str): output_files = [output_files]
-                            record_code_execution(self.agent._project_dir, name, args.get("code", ""), tr[:200], input_layers, output_files, True)
-                        except Exception as e:
-                            logger.error(f"[Aery agent] record_code_execution: {e}")
-                    if snapshot:
-                        turn_snapshots.append(snapshot)
-                    return tr
-
-                if perm["behavior"] == "ask":
-                    req_id = str(uuid.uuid4())
-                    if on_event:
-                        on_event({
-                            "type": "permission_request",
-                            "request_id": req_id,
-                            "tool_name": name,
-                            "tool_use_id": tc.get("id", ""),
-                            "input": args,
-                            "description": perm.get("description", ""),
-                            "risk_level": perm.get("risk_level", "medium"),
-                            "uuid": str(uuid.uuid4()),
-                            "session_id": self.agent._session_id,
-                        })
-
-                    self.agent.permissions.register_request(req_id)
-                    # Wait for the user to approve/deny. Interactive runs
-                    # (on_event present) wait indefinitely — the request stays
-                    # visible until answered, and Stop (cancel_all) unblocks it.
-                    # Only headless runs (no UI to answer) use the bounded
-                    # timeout so automation can't hang forever.
-                    approved = self.agent.permissions.wait_for_approval(
-                        request_id=req_id,
-                        timeout=None if on_event else HEADLESS_PERMISSION_TIMEOUT,
-                    )
-
-                    if not approved:
-                        tool_result = f"Permission denied — tool '{name}' not executed."
-                        had_error = True
-                    else:
-                        if self.agent.permissions.always:
-                            self.agent.tools.set_permission_mode("bypassPermissions")
-                        # Mark per-session flag so subsequent non-destructive
-                        # run_qgis_code calls don't re-prompt. Destructive
-                        # code keeps prompting (check_permission returns
-                        # "ask" again) because the patterns differ.
-                        if name == "run_qgis_code":
-                            self.agent.permissions.mark_code_approved()
-                        tool_result = await _do_execute()
-                elif perm["behavior"] == "deny":
-                    tool_result = f"Permission denied: {perm.get('message', 'blocked by policy')}"
-                    if on_event:
-                        on_event({"type": "tool_error", "tool": name, "error": tool_result})
-                    had_error = True
-                else:
-                    tool_result = await _do_execute()
-            except Exception as e:
-                import traceback as _tb
-                raw_err = f"{e}\\n{_tb.format_exc()}"
-                tool_result = self.agent._diagnose_error(raw_err, name)
-                if on_event:
-                    on_event({"type": "tool_error", "tool": name, "error": str(e)})
-                had_error = True
-
-            return tc, name, tool_result, had_error
-
-        # Strictly sequential execution inspired by OpenClaude's isConcurrencySafe guardrail.
-        # QGIS is a C++ state machine; executing multiple python scripts or processing algorithms
-        # simultaneously via async threading can corrupt the project state or crash the kernel.
-        exec_results = []
-        for tc in tool_calls:
-            # Yield between tool executions (gated, max once per 50ms) so
-            # the event loop can service cancellation and Qt signals even
-            # during back-to-back tool batches.
-            await yield_if_due()
-            res = await _exec_one(tc)
-            exec_results.append(res)
-
-        # Capture canvas for visual tools so agent can see the result
-        # This runs after each batch to provide visual confirmation
-        visual_tools_run = [tc for tc in tool_calls if tc.get("function", {}).get("name", "") in self._visual_tools]
-        if visual_tools_run and on_event:
-            try:
-                # Capture canvas for the last visual tool that ran
-                last_visual = visual_tools_run[-1]
-                name = last_visual.get("function", {}).get("name", "")
-                args = json.loads(last_visual.get("function", {}).get("arguments", "{}"))
-                # Execute capture_canvas directly on main thread via executor
-                capture_result = await self.agent.tools.execute("capture_canvas", {"max_dim": 1200})
-                if on_event:
-                    on_event({"type": "canvas_capture", "tool": name, "result": capture_result})
-            except Exception as e:
-                logger.debug(f"Canvas capture after visual tool failed: {e}")
+        previous_event_sink = getattr(self.agent.tools, "_current_on_event", None)
+        self.agent.tools._current_on_event = on_event
+        try:
+            for tc in tool_calls:
+                await yield_if_due()
+                exec_results.append(await self._execute_one(tc, on_event))
+        finally:
+            self.agent.tools._current_on_event = previous_event_sink
 
         return exec_results, turn_snapshots
+
+    async def _execute_one(
+        self,
+        tc: dict,
+        on_event: Optional[Callable[[dict], None]] = None,
+    ) -> tuple[dict, str, str, bool]:
+        fn = tc.get("function") or {}
+        name = str(fn.get("name", "") or "")
+        raw_args = fn.get("arguments", "{}")
+        if isinstance(raw_args, dict):
+            args = raw_args
+        else:
+            try:
+                args = json.loads(raw_args or "{}")
+            except (json.JSONDecodeError, TypeError):
+                err = "[malformed] Tool arguments are not valid JSON."
+                if on_event:
+                    on_event({"type": "tool_error", "tool": name, "error": err})
+                return tc, name, err, True
+
+        if on_event:
+            on_event({"type": "tool_start", "tool": name, "params": args})
+
+        # Pre-dispatch schema check (matches Aerynel Zod guardrails)
+        validation_err = validate_tool_args(self._schema_for(name), args)
+        if validation_err is not None:
+            if on_event:
+                on_event({"type": "tool_error", "tool": name, "error": validation_err})
+            return tc, name, validation_err, True
+
+        try:
+            code = args.get("code", "") if name == "run_qgis_code" else None
+            perm = self.agent.tools.check_permission(name, args, code)
+            behavior = perm.get("behavior", "allow") if isinstance(perm, dict) else "allow"
+
+            if behavior == "deny":
+                err = f"Permission denied: {perm.get('message', 'blocked by policy')}"
+                if on_event:
+                    on_event({"type": "tool_error", "tool": name, "error": err})
+                return tc, name, err, True
+
+            if behavior == "ask":
+                req_id = str(uuid.uuid4())
+                self.agent.permissions.register_request(req_id, tool_name=name)
+                if on_event:
+                    on_event({
+                        "type": "permission_request",
+                        "request_id": req_id,
+                        "tool_use_id": tc.get("id", req_id),
+                        "tool_name": name,
+                        "tool_input": args,
+                        "message": (
+                            perm.get("message")
+                            or perm.get("description")
+                            or f"Allow AeryQGIS to run '{name}'?"
+                        ),
+                        "risks": perm.get("risks", []),
+                    })
+                approved = self.agent.permissions.wait_for_approval(
+                    request_id=req_id,
+                    timeout=None if on_event else HEADLESS_PERMISSION_TIMEOUT,
+                )
+                if not approved:
+                    msg = f"Permission denied — tool '{name}' not executed."
+                    if on_event:
+                        on_event({"type": "tool_error", "tool": name, "error": msg})
+                    return tc, name, msg, True
+
+            def _progress(chunk):
+                if on_event and isinstance(chunk, dict):
+                    on_event({
+                        "type": "tool_progress_update",
+                        "tool_name": name,
+                        "progress": chunk.get("progress"),
+                        "algorithm": chunk.get("algorithm"),
+                    })
+
+            result = await self.agent.tools.execute(name, args, on_progress=_progress)
+            text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
+            is_img = _is_image_payload(result)
+
+            if on_event:
+                ev = {
+                    "type": "tool_done",
+                    "tool": name,
+                    "result": "[image payload]" if is_img else cap_tool_output(text, max_chars=2000),
+                }
+                if is_img:
+                    ev["image_b64"] = result
+                artifacts = extract_artifacts(name, args, result)
+                if artifacts:
+                    ev["artifacts"] = artifacts
+                on_event(ev)
+                if name == "capture_canvas" and is_img:
+                    on_event({"type": "canvas_capture", "tool": name, "b64_data": result})
+
+            return tc, name, text, False
+        except Exception as e:
+            norm = normalize_tool_error(e)
+            logger.debug("dispatcher: tool %s failed: %s", name, norm)
+            if on_event:
+                on_event({"type": "tool_error", "tool": name, "error": norm})
+            return tc, name, self.agent._diagnose_error(f"{norm}\n{e}", name), True

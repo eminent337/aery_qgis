@@ -1,6 +1,6 @@
 {
-  "defaultProvider": "kilo",
-  "defaultModel": "stepfun/step-3.7-flash:free",
+  "defaultProvider": "google-antigravity",
+  "defaultModel": "gemini-3-flash",
   "quietStartup": true,
   "defaultThinkingLevel": "off"
 }

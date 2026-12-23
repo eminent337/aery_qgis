@@ -1,11 +1,16 @@
+import json
+import os
 import threading
 from typing import Optional
 from aery_plugin.logger import logger
 
+DEFAULT_PERMISSIONS_PATH = os.path.expanduser("~/.local/share/aery_qgis/permissions.json")
+
+
 class PermissionManager:
     """Manages the agent's permission state machine for destructive actions."""
 
-    def __init__(self):
+    def __init__(self, persist_path: Optional[str] = None):
         # We now track requests in dictionaries by request_id
         self._requests: dict[str, dict] = {}
         self._lock = threading.Lock()
@@ -16,6 +21,81 @@ class PermissionManager:
         # This keeps the safety net visible (the first code execution always
         # prompts) without making every tool call a click-through.
         self.code_approved: bool = False
+        # One-shot approvals recorded when the plan-step gate already prompted
+        # for a destructive tool, so the dispatcher does not ask a second time.
+        self._one_shot_tool_approvals: set[str] = set()
+        # Persistent "Always Allow" grants, keyed by tool name. Replaces
+        # the old session-wide bypassPermissions switch so granting one tool
+        # can never silently unlock every other tool.
+        self._always_allowed_tools: set[str] = set()
+        self._persist_path: str = DEFAULT_PERMISSIONS_PATH if persist_path is None else persist_path
+        # Pending plan-approval cards (present_plan tool). Separate from tool
+        # permission requests so a plan can resolve to approve/revise/deny.
+        self._plan_requests: dict[str, dict] = {}
+        self._load_persistent()
+
+    def _load_persistent(self) -> None:
+        if not self._persist_path:
+            return
+        try:
+            if not os.path.exists(self._persist_path):
+                return
+            with open(self._persist_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            tools = data.get("always_allowed_tools", []) if isinstance(data, dict) else []
+            if isinstance(tools, list):
+                self._always_allowed_tools.update(str(t) for t in tools if isinstance(t, str) and t)
+        except Exception as e:
+            logger.debug("agent_permissions: failed to load %s: %s", self._persist_path, e)
+
+    def _save_persistent(self) -> None:
+        """Persist ``_always_allowed_tools`` atomically. Caller must hold ``self._lock``."""
+        if not self._persist_path:
+            return
+        try:
+            parent = os.path.dirname(self._persist_path)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = f"{self._persist_path}.tmp"
+            payload = {"always_allowed_tools": sorted(self._always_allowed_tools)}
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+            os.replace(tmp_path, self._persist_path)
+        except Exception as e:
+            logger.debug("agent_permissions: failed to save %s: %s", self._persist_path, e)
+
+    def mark_tool_approved(self, tool_name: str) -> None:
+        """Record a one-shot approval for a tool already approved by another gate."""
+        with self._lock:
+            self._one_shot_tool_approvals.add(tool_name)
+
+    def consume_tool_approval(self, tool_name: str) -> bool:
+        """Return True and clear the one-shot approval for ``tool_name``."""
+        with self._lock:
+            if tool_name in self._one_shot_tool_approvals:
+                self._one_shot_tool_approvals.discard(tool_name)
+                return True
+            return False
+
+    def mark_tool_always_allowed(self, tool_name: str) -> None:
+        """Grant a persistent Always Allow for a single tool."""
+        if tool_name:
+            with self._lock:
+                self._always_allowed_tools.add(tool_name)
+                if tool_name == "run_qgis_code":
+                    self.code_approved = True
+                self._save_persistent()
+
+    def is_tool_always_allowed(self, tool_name: str) -> bool:
+        """Return True if the user granted Always Allow for this tool."""
+        with self._lock:
+            return tool_name in self._always_allowed_tools
+
+    def clear_always_allowed_tools(self) -> None:
+        """Revoke all per-tool Always Allow grants."""
+        with self._lock:
+            self._always_allowed_tools.clear()
+            self._save_persistent()
 
     def _clear_requests(self) -> None:
         """Deny-and-drop every pending request.
@@ -28,6 +108,49 @@ class PermissionManager:
             req["approved"] = False
             req["event"].set()
         self._requests.clear()
+        for req in self._plan_requests.values():
+            if req.get("decision") == "pending":
+                req["decision"] = "deny"
+            req["event"].set()
+        self._plan_requests.clear()
+
+    def register_plan_request(self, request_id: str) -> None:
+        """Register a pending plan awaiting approve/revise/deny from the UI."""
+        with self._lock:
+            self._plan_requests[request_id] = {
+                "event": threading.Event(),
+                "decision": "pending",
+            }
+
+    def resolve_plan(self, request_id: str, decision: str) -> None:
+        """Resolve a pending plan card with approve, revise, or deny."""
+        if decision not in ("approve", "revise", "deny"):
+            decision = "deny"
+        with self._lock:
+            req = self._plan_requests.get(request_id)
+            if not req:
+                return
+            if req.get("decision") == "pending":
+                req["decision"] = decision
+            req["event"].set()
+
+    def wait_for_plan(self, request_id: str, timeout: Optional[float] = None) -> str:
+        """Block until the UI resolves a plan; returns approve/revise/deny."""
+        with self._lock:
+            req = self._plan_requests.get(request_id)
+            if not req:
+                return "deny"
+            event = req["event"]
+        try:
+            event.wait(timeout=timeout)
+        except Exception as e:
+            logger.debug("agent_permissions: wait_for_plan event wait failed: %s", e)
+        with self._lock:
+            req = self._plan_requests.get(request_id)
+            if not req:
+                return "deny"
+            decision = req.get("decision", "deny")
+            return decision if decision != "pending" else "deny"
 
     def reset(self) -> None:
         """Clear stale permission state — call at the start of each turn.
@@ -38,26 +161,31 @@ class PermissionManager:
         """
         with self._lock:
             self._clear_requests()
+            self._one_shot_tool_approvals.clear()
             # self.always and code_approved are session-scoped; keep them alive
             # across turns. They are cleared only by reset_session().
 
     def reset_session(self) -> None:
-        """Clear all session-scoped permission state.
-        Call when starting a new session (new project, "Reset" button, etc.)
-        so that the first code execution in the new session prompts again.
+        """Clear transient session-scoped permission state.
+        Call when starting a new session (new project, "Reset" button, etc.).
+        Explicit per-tool Always Allow grants in ``_always_allowed_tools`` are
+        preserved (use ``clear_always_allowed_tools()`` to revoke them).
         """
         with self._lock:
             self._clear_requests()
+            self._one_shot_tool_approvals.clear()
+            self._plan_requests.clear()
             self.always = False
             self.code_approved = False
 
-    def register_request(self, request_id: str) -> None:
-        """Register a new permission request."""
+    def register_request(self, request_id: str, tool_name: str = "") -> None:
+        """Register a new permission request, remembering which tool it gates."""
         with self._lock:
             self._requests[request_id] = {
                 "event": threading.Event(),
                 "approved": False,
-                "always": False
+                "always": False,
+                "tool_name": tool_name or "",
             }
 
     def resolve(self, request_id: str, approved: bool, always: bool = False) -> None:
@@ -68,8 +196,14 @@ class PermissionManager:
                 return
             req["approved"] = approved
             req["always"] = always
-            if always:
+            if approved and always:
                 self.always = True
+                tool_name = req.get("tool_name", "")
+                if tool_name:
+                    self._always_allowed_tools.add(tool_name)
+                    if tool_name == "run_qgis_code":
+                        self.code_approved = True
+                    self._save_persistent()
             req["event"].set()
 
     def cancel(self, request_id: str) -> None:
@@ -81,6 +215,10 @@ class PermissionManager:
         with self._lock:
             for req in self._requests.values():
                 req["approved"] = False
+                req["event"].set()
+            for req in self._plan_requests.values():
+                if req.get("decision") == "pending":
+                    req["decision"] = "deny"
                 req["event"].set()
 
     def wait_for_approval(self, request_id: str, timeout: Optional[float] = None) -> bool:

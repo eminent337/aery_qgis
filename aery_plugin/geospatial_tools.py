@@ -558,23 +558,96 @@ def search_stac(
         return {"error": str(e), "collection": collection, "count": 0, "items": []}
 
 
+# ── GDAL /vsicurl/ configuration for remote COG streaming ──────────────────────
+# Azure blob (and similar object stores) reject the directory LIST request GDAL
+# issues when opening a remote file, which makes QgsRasterLayer report invalid
+# with no obvious reason. EMPTY_DIR disables that listing; the rest tune HTTP
+# behaviour for large remote rasters. User-set env vars are never overridden.
+_GDAL_VSICURL_ENV: dict[str, str] = {
+    "GDAL_DISABLE_READDIR_ON_OPEN": "EMPTY_DIR",
+    "VSI_CACHE": "TRUE",
+    "VSI_CACHE_SIZE": "10000000",
+    "GDAL_HTTP_TIMEOUT": "30",
+    "GDAL_HTTP_MAX_RETRY": "3",
+    "GDAL_HTTP_RETRY_DELAY": "2",
+}
+
+
+def _configure_gdal_vsicurl() -> None:
+    """Apply GDAL env defaults for reliable /vsicurl/ opens (once per process)."""
+    for key, value in _GDAL_VSICURL_ENV.items():
+        if not os.environ.get(key):
+            os.environ[key] = value
+
+
+def _probe_cog_url(url: str, timeout: int = 15) -> str | None:
+    """Preflight a remote COG URL. Returns None if reachable, else the reason.
+
+    Uses a 1-byte ranged GET (some CDNs reject HEAD) so network/auth problems
+    are reported precisely instead of surfacing as a generic GDAL failure.
+    """
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(url, headers={"Range": "bytes=0-0", "User-Agent": "aery-qgis"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout):
+            return None
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return (
+                f"HTTP {e.code}: access denied — the object is private or the "
+                "SAS/signed URL is missing or expired"
+            )
+        if e.code == 404:
+            return "HTTP 404: object not found — check the container and object path"
+        return f"HTTP {e.code}: {e.reason}"
+    except Exception as e:  # timeouts, DNS failures, TLS errors
+        return f"network error: {e}"
+
+
 def load_cog_layer(
     url: str,
     layer_name: str = "Satellite COG",
     iface=None,
+    probe: bool = True,
 ) -> dict:
     """Load a remote Cloud-Optimized GeoTIFF (COG) directly into the QGIS map canvas.
 
-    Uses GDAL's /vsicurl/ virtual filesystem for tile streaming.
+    Uses GDAL's /vsicurl/ virtual filesystem for tile streaming. Azure blob and
+    similar object-store URLs work out of the box: GDAL is configured to skip
+    the directory listing those services reject, and the URL is preflighted so
+    failures carry an actionable reason (auth/404/network) plus the underlying
+    GDAL error detail.
     """
     from qgis.core import QgsRasterLayer, QgsProject
 
-    # Wrap in /vsicurl/ if standard HTTP(S) URL
-    source_uri = f"/vsicurl/{url}" if url.startswith("http://") or url.startswith("https://") else url
+    if url.startswith(("http://", "https://")):
+        if probe:
+            problem = _probe_cog_url(url)
+            if problem:
+                return {
+                    "success": False,
+                    "error": f"COG URL is not reachable: {problem}",
+                    "url": url,
+                }
+        _configure_gdal_vsicurl()
+        source_uri = f"/vsicurl/{url}"
+    else:
+        source_uri = url
+
     layer = QgsRasterLayer(source_uri, layer_name, "gdal")
 
     if not layer.isValid():
-        return {"success": False, "error": f"Failed to load COG layer from {url}"}
+        detail = layer.error().summary() if layer.error() else ""
+        result: dict = {
+            "success": False,
+            "error": f"Failed to load COG layer from {url}",
+            "url": url,
+        }
+        if detail:
+            result["detail"] = detail
+        return result
 
     QgsProject.instance().addMapLayer(layer)
     if iface:
@@ -753,8 +826,7 @@ def publish_geoserver(layer: str, geoserver_url: str, username: str, password: s
     layer_name = layer_name or layer
     gs_url = geoserver_url.rstrip("/")
 
-    lyr = next((l for l in QgsProject.instance().mapLayers().values()
-                if l.name() == layer), None)
+    lyr = resolve_layer(layer)
     if lyr is None:
         raise ValueError(f"Layer not found: {layer}")
 
@@ -840,14 +912,14 @@ def set_layer_style(layer: str, style: str, band: int = 1,
         Dict with styled layer info.
     """
     from qgis.core import (
-        QgsProject, QgsColorRampShader, QgsRasterShader,
+        QgsColorRampShader, QgsRasterShader,
         QgsSingleBandPseudoColorRenderer, QgsMultiBandColorRenderer,
         QgsGraduatedSymbolRenderer, QgsCategorizedSymbolRenderer,
-        QgsStyle, QgsClassificationJenks, QColor, Qgis,
+        QgsStyle, QgsClassificationJenks, Qgis,
     )
+    from PyQt6.QtGui import QColor
 
-    proj = QgsProject.instance()
-    lyr = next((l for l in proj.mapLayers().values() if l.name() == layer), None)
+    lyr = resolve_layer(layer)
     if lyr is None:
         raise ValueError(f"Layer not found: {layer}")
 
@@ -1398,6 +1470,7 @@ def create_scratch_layer(
     crs: str = "EPSG:4326",
 ) -> "QgsVectorLayer":
     """Create an in-memory scratch vector layer and add it to the project.
+
     Returns:
         The newly created (and project-added) QgsVectorLayer.
     Raises:
@@ -1426,6 +1499,8 @@ def create_scratch_layer(
     layer.updateFields()
     QgsProject.instance().addMapLayer(layer)
     return layer
+
+
 def resolve_layer(layer_ref) -> "QgsVectorLayer | None":
     """Resolve a layer reference (object, id, or name) to a layer.
     Returns None if not found.
@@ -1447,35 +1522,46 @@ def resolve_layer(layer_ref) -> "QgsVectorLayer | None":
             if lyr.name() == layer_ref:
                 return lyr
     return None
-def load_layer(path: str) -> "QgsVectorLayer | None":
-    """Load a vector layer from a file path (GeoJSON, Shapefile, GPKG, etc.).
-    Returns the layer if valid, None otherwise.
-    """
-    from qgis.core import QgsProject, QgsVectorLayer
-    layer = QgsVectorLayer(path, os.path.basename(path), "ogr")
-    if layer.isValid():
-        QgsProject.instance().addMapLayer(layer)
-        return layer
-    return None
-def get_active_layer() -> "QgsVectorLayer | None":
-    """Get the currently active layer from the QGIS interface.
-    Returns None if no interface is available or no layer is active.
-    """
-    if iface is None:
-        return None
+
+
+def _is_remote_source(layer) -> bool:
+    """True if the layer's data source is streamed over HTTP/object storage."""
     try:
-        return iface.activeLayer()
+        src = layer.source() or ""
     except Exception:
-        return None
+        return False
+    return any(
+        p in src
+        for p in ("/vsicurl/", "/vsis3/", "/vsiaz/", "/vsigs/", "/vsioss/")
+    ) or src.startswith(("http://", "https://"))
+
+
 def reproject_layer(layer, crs: str, output_path: str | None = None) -> "QgsVectorLayer | str | None":
     """Reproject a layer to a different CRS.
+
     Uses native:reprojectlayer for vector layers and gdal:warpreproject for
-    raster layers.
+    raster layers. Remote rasters (/vsicurl/, /vsis3/, /vsiaz/...) get GDAL
+    HTTP tuning (timeout/retries) passed to the spawned gdalwarp CLI and a
+    cancellable QgsProcessingFeedback, so large warps over the network fail
+    fast + retry instead of hanging silently until the executor deadline.
+
+    Args:
+        layer: QgsVectorLayer or QgsRasterLayer to reproject.
+        crs: Target CRS (e.g. 'EPSG:3857').
+        output_path: Output file path. Defaults: vector -> memory:, raster ->
+            TEMPORARY_OUTPUT. For very large remote rasters pass a real path
+            (GeoTIFF) and constrain the region via the tool's extent guidance.
+
     Returns:
         Reprojected layer (vector) or output path (raster), or None on failure.
     """
-    from qgis.core import QgsProject
+    from qgis.core import QgsProject, QgsProcessingFeedback
     import processing
+
+    remote = _is_remote_source(layer)
+    if remote:
+        _configure_gdal_vsicurl()
+
     params: dict = {}
     if layer.type() == 0:  # Vector
         params = {
@@ -1483,7 +1569,7 @@ def reproject_layer(layer, crs: str, output_path: str | None = None) -> "QgsVect
             "TARGET_CRS": crs,
             "OUTPUT": output_path or "memory:",
         }
-        result = processing.run("native:reprojectlayer", params)
+        result = processing.run("native:reprojectlayer", params, feedback=QgsProcessingFeedback())
         output = result.get("OUTPUT")
         if isinstance(output, str):
             return output
@@ -1496,13 +1582,42 @@ def reproject_layer(layer, crs: str, output_path: str | None = None) -> "QgsVect
             "TARGET_CRS": crs,
             "OUTPUT": output_path or "TEMPORARY_OUTPUT",
         }
-        result = processing.run("gdal:warpreproject", params)
+        if remote:
+            params["EXTRA"] = (
+                "--config GDAL_HTTP_TIMEOUT 30 GDAL_HTTP_MAX_RETRY 3 "
+                "GDAL_HTTP_RETRY_DELAY 2 GDAL_DISABLE_READDIR_ON_OPEN EMPTY_DIR"
+            )
+        result = processing.run("gdal:warpreproject", params, feedback=QgsProcessingFeedback())
         output = result.get("OUTPUT")
         if isinstance(output, str):
             return output
         if hasattr(output, "isValid"):
             QgsProject.instance().addMapLayer(output)
         return output
+    return None
+
+
+def get_active_layer() -> "QgsVectorLayer | None":
+    """Get the currently active layer from the QGIS interface.
+    Returns None if no interface is available or no layer is active.
+    """
+    if iface is None:
+        return None
+    try:
+        return iface.activeLayer()
+    except Exception:
+        return None
+
+
+def load_layer(path: str) -> "QgsVectorLayer | None":
+    """Load a vector layer from a file path (GeoJSON, Shapefile, GPKG, etc.).
+    Returns the layer if valid, None otherwise.
+    """
+    from qgis.core import QgsProject, QgsVectorLayer
+    layer = QgsVectorLayer(path, os.path.basename(path), "ogr")
+    if layer.isValid():
+        QgsProject.instance().addMapLayer(layer)
+        return layer
     return None
 def set_layer_style_simple(
     layer,

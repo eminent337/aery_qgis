@@ -24,6 +24,63 @@ from aery_plugin.sandbox import (
 from PyQt6.QtCore import QObject, QTimer
 # Cached globals — built once on first execution, reused for all subsequent calls
 
+
+def _format_processing_failure(algorithm, feedback=None, results=None) -> str:
+    """Build an actionable failure message for a processing algorithm run.
+
+    Keeps the leading 'Algorithm <id> failed' prefix so error_classifier still
+    matches algorithm_failed, and appends the real cause from the run's
+    QgsProcessingFeedback (textLog / reportError) and result dict.
+    """
+    parts = [f"Algorithm '{algorithm}' failed"]
+    seen: list[str] = []
+
+    def _add(text) -> None:
+        if not text:
+            return
+        t = str(text).strip()
+        if not t or t in seen:
+            return
+        seen.append(t)
+        parts.append(f"- {t}")
+        return
+
+    if results:
+        try:
+            for val in dict(results).values():
+                if isinstance(val, str):
+                    _add(val)
+        except Exception:
+            pass
+
+    if feedback is not None:
+        for getter in ("textLog", "htmlLog"):
+            try:
+                text = getattr(feedback, getter, None)
+                text = text() if callable(text) else None
+            except Exception:
+                text = None
+            if getter == "htmlLog" and text:
+                text = _strip_html(text)
+            if text:
+                # textLog accumulates everything; keep the last lines which
+                # hold the actual error.
+                lines = [ln.strip() for ln in str(text).strip().splitlines() if ln.strip()]
+                for ln in lines[-8:]:
+                    _add(ln)
+
+    if len(parts) == 1:
+        parts.append("- no diagnostic details were reported by the algorithm")
+    return " ".join(parts)
+
+
+def _strip_html(text: str) -> str:
+    """Reduce an HTML log fragment to readable text."""
+    import re as _re
+    txt = _re.sub(r"<[^>]+>", " ", str(text))
+    return _re.sub(r"\s+", " ", txt).strip()
+
+
 class _ProgressStdout:
     """Tee stdout during code execution to capture print() output as progress events.
 
@@ -685,10 +742,23 @@ class QGISCodeExecutor(QObject):
         # QuickOSM plugin's own processing algorithms are unreliable in some
         # QGIS versions (internal IndexError in process_road, missing params).
         if isinstance(algorithm, str) and algorithm.lower().startswith("quickosm:"):
-            return _run_quickosm_native(algorithm, parameters, result_queue)
+            return self._run_quickosm_native(algorithm, parameters, result_queue)
 
         ctx = context or QgsProcessingContext()
         fb = feedback or QgsProcessingFeedback()
+
+        # The task-based runner does not apply the default temporary-destination
+        # handling that processing.run() provides: a destination parameter left
+        # as None (e.g. native:buffer without OUTPUT) fails with
+        # "Could not create destination layer for OUTPUT: no value specified".
+        # Mirror processing.run()'s default by pointing unset destinations at
+        # TEMPORARY_OUTPUT.
+        try:
+            for dest in alg.destinationParameterDefinitions():
+                if parameters.get(dest.name(), None) is None:
+                    parameters[dest.name()] = "TEMPORARY_OUTPUT"
+        except Exception:
+            pass
 
         result_holder = []
         progress_start = _time.monotonic()
@@ -752,7 +822,9 @@ class QGISCodeExecutor(QObject):
                 )
             successful, results = result_holder[0]
             if not successful:
-                raise QgsProcessingException(f"Algorithm '{algorithm}' failed")
+                raise QgsProcessingException(
+                    _format_processing_failure(algorithm, feedback=fb, results=results)
+                )
             return results
         finally:
             if was_running and self._timer is not None:
@@ -768,28 +840,9 @@ class QGISCodeExecutor(QObject):
     @staticmethod
     def classify_code_risk(code: str) -> list[dict[str, str]]:
         """Return risk categories -- only flag genuinely dangerous operations."""
-        checks = [
-            (
-                "destructive_project_change",
-                ("removeMapLayer", "removeAllMapLayers", "deleteFeatures", "deleteAttribute"),
-                "Code may remove layers, features, or attributes.",
-            ),
-            (
-                "filesystem_delete",
-                ("os.remove(", "os.unlink(", "shutil.rmtree(", ".unlink()"),
-                "Code may delete files from disk.",
-            ),
-            (
-                "shell_execution",
-                ("os.system(", "shell=True"),
-                "Code may execute shell commands on the host.",
-            ),
-        ]
-        risks = []
-        for category, needles, message in checks:
-            if any(needle in code for needle in needles):
-                risks.append({"category": category, "message": message})
-        return risks
+        from aery_plugin.risk_rules import classify_code_risks
+
+        return classify_code_risks(code)
 
     @staticmethod
     def _summarize_result(value: Any) -> str:
@@ -964,6 +1017,18 @@ class QGISCodeExecutor(QObject):
         project_path = project.fileName()
         project_dir = os.path.dirname(project_path) if project_path else os.path.expanduser("~")
 
+        visible_layers: list[str] = []
+        try:
+            tree_root = project.layerTreeRoot()
+            for lyr in project.mapLayers().values():
+                node = tree_root.findLayer(lyr.id())
+                if node is not None and node.isVisible():
+                    visible_layers.append(lyr.name())
+        except Exception:
+            visible_layers = [
+                info["name"] for info in layers if info.get("visible", True)
+            ]
+
         spatial: dict[str, Any] = {}
         if self.iface:
             try:
@@ -998,8 +1063,19 @@ class QGISCodeExecutor(QObject):
                     }
                 except Exception:
                     pass
+                from aery_plugin.context_utils import canvas_fingerprint
+                spatial["canvas_fingerprint"] = canvas_fingerprint(
+                    spatial.get("canvas_crs"),
+                    spatial.get("canvas_scale"),
+                    spatial.get("canvas_center", {}).get("x"),
+                    spatial.get("canvas_center", {}).get("y"),
+                    visible_layers,
+                )
             except Exception:
                 pass
+        spatial["visible_layers"] = visible_layers[:10]
+        spatial["visible_layer_count"] = len(visible_layers)
+        spatial["total_layers"] = len(layers)
 
         # Available processing providers
         processing_providers: list[str] = []

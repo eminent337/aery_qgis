@@ -1,0 +1,1651 @@
+"""Aerynel-style floating AeryQGIS assistant capsule & expandable HUD.
+
+Matches Aerynel Desktop's ``GeoAIAssistantCapsule.tsx`` + ``AssistantPanel.tsx``
+and ``packages/ui/src/globals.css`` ("signal" warm-stone light glass theme):
+  - Collapsed top-right frosted glass pill (292 × 36 px) featuring the bespoke
+    AeryQGIS orbital-chevron logo, ``Ask AeryQGIS...`` input, circular send
+    arrow, and expand/collapse toggle.
+  - Auto-expands flush underneath into a frosted light-glass card (292 × up to
+    480 px) with warm-stone header/footer, ``AERYQGIS`` brand mark, model pill,
+    copyable transcript cards, inline save/load project guard when unsaved, and
+    truly contextual chips that appear only when relevant.
+  - Parented directly to ``iface.mapCanvas()`` with a Resize event filter so it
+    stays pinned top-right without being tiled or stealing map focus.
+"""
+
+from __future__ import annotations
+
+import base64
+import html
+import os
+import re
+from typing import Any, Callable, Optional
+
+from PyQt6.QtCore import QEvent, QObject, QSize, Qt, QTimer, pyqtSlot
+from PyQt6.QtGui import QColor, QIcon, QKeyEvent, QPixmap, QTextOption
+from PyQt6.QtWidgets import (
+    QApplication,
+    QFileDialog,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QTextBrowser,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+from aery_plugin.logger import logger
+
+# ── Aerynel "signal" warm-stone light glass design tokens ──────────────────
+BG_BACKGROUND = "#faf8f5"
+BG_PILL = "rgba(252, 250, 246, 238)"
+BG_PILL_HOVER = "rgba(255, 255, 255, 248)"
+BG_CARD = "rgba(252, 250, 246, 246)"
+BG_SURFACE = "rgba(238, 234, 226, 238)"  # warm stone muted header / footer
+BG_INPUT = "rgba(250, 248, 245, 252)"
+BG_INPUT_WHITE = "rgba(255, 255, 255, 252)"
+BG_BUBBLE_USER = "rgba(229, 242, 243, 246)"
+BG_BUBBLE_AI = "rgba(255, 255, 255, 250)"
+BG_BUBBLE_SYSTEM = "rgba(238, 234, 226, 235)"
+BG_CHIP = "rgba(250, 248, 245, 224)"
+BG_CHIP_HOVER = "rgba(238, 234, 226, 242)"
+BORDER = "rgba(213, 207, 196, 218)"
+BORDER_INPUT = "rgba(213, 207, 196, 238)"
+BORDER_STRONG = "rgba(25, 134, 143, 120)"
+BORDER_USER = "rgba(25, 134, 143, 62)"
+ACCENT = "#19868f"
+ACCENT_HOVER = "#14727a"
+ACCENT_SOFT = "rgba(25, 134, 143, 26)"
+ACCENT_SOFT_BORDER = "rgba(25, 134, 143, 68)"
+ACCENT_FG = "#f8fafc"
+TEXT_MAIN = "#101520"
+TEXT_DIM = "#4b5363"
+TEXT_MUTED = "#6b7280"
+SUCCESS = "#137250"
+WARNING = "#a25007"
+WARNING_BG = "rgba(254, 243, 199, 238)"
+WARNING_BORDER = "#d97706"
+ERROR = "#dc2626"
+ERROR_BG = "rgba(254, 226, 226, 235)"
+
+FONT_SANS = "'Inter', 'Public Sans', 'Segoe UI', sans-serif"
+FONT_MONO = "'JetBrains Mono', 'Fira Code', monospace"
+
+CAPSULE_WIDTH = 292
+COLLAPSED_WIDTH = CAPSULE_WIDTH
+EXPANDED_WIDTH = CAPSULE_WIDTH
+CAPSULE_HEIGHT = 36
+CARD_GAP = 8
+MAX_CARD_HEIGHT = 480
+MIN_CARD_HEIGHT = 280
+ANCHOR_RIGHT_MARGIN = 12
+ANCHOR_TOP_MARGIN = 10
+
+QUICK_ACTIONS = (
+    ("🌍", "Add OpenStreetMap basemap", "Add an OpenStreetMap basemap layer and refresh the canvas"),
+    ("🗺️", "Inspect active layers & CRS", "Inspect the current QGIS project CRS, extent, and loaded layers"),
+    ("🔧", "Check & fix vector geometries", "Check active vector layers for invalid geometries and fix or summarize any issues"),
+)
+
+
+def _short_layer_name(name: str, limit: int = 9) -> str:
+    clean = (name or "").strip()
+    if len(clean) <= limit:
+        return clean
+    return clean[: max(1, limit - 1)] + "…"
+
+
+def compute_contextual_chips(
+    project_saved: bool,
+    layers: list[dict[str, Any]],
+    active_layer: Optional[dict[str, Any]],
+    last_tool: Optional[str],
+) -> list[tuple[str, str]]:
+    """Return contextual follow-up chips based on live QGIS state (never static noise)."""
+    if not project_saved:
+        return []
+    if not layers and not last_tool:
+        return []
+
+    if last_tool:
+        if last_tool in ("load_basemap", "zoom_to_place"):
+            return [
+                ("Sentinel-2 here", "Find recent Sentinel-2 scenes under 35% cloud cover for my current map view"),
+                ("Sentinel-1 live", "Fetch live Sentinel-1 RTC radar imagery for my current map view"),
+                ("Inspect view", "Capture the current map canvas and summarize what is visible"),
+            ]
+        if last_tool == "search_sentinel1_live_scenes":
+            return [
+                ("Inspect view", "Capture the current map canvas and summarize what is visible"),
+                ("Compare 2022", "Fetch Sentinel-1 RTC imagery for 2022 over my current map view"),
+                ("Sentinel-2 here", "Find recent Sentinel-2 scenes under 35% cloud cover for my current map view"),
+            ]
+        if last_tool == "search_sentinel2_recent_scenes":
+            return [
+                ("Inspect view", "Capture the current map canvas and summarize what is visible"),
+                ("Load visual COG", "Load the newest Sentinel-2 visual COG onto the map"),
+                ("Sentinel-1 live", "Fetch live Sentinel-1 RTC radar imagery for my current map view"),
+            ]
+        if last_tool in ("set_layer_style", "run_processing_algorithm", "load_layer"):
+            return [
+                ("Inspect view", "Capture the current map canvas and summarize what is visible"),
+                ("Print layout", "Create a clean print map layout for the current canvas view"),
+            ]
+
+    if active_layer:
+        full_name = str(active_layer.get("name") or "").strip()
+        short = _short_layer_name(full_name)
+        kind = str(active_layer.get("kind") or "").lower()
+        if full_name and kind == "vector":
+            return [
+                (f"Schema: {short}", f"Inspect the schema, fields, and feature count of layer '{full_name}'"),
+                (f"Style {short}", f"Style layer '{full_name}' cleanly"),
+                ("Check geometry", f"Check layer '{full_name}' for invalid geometries"),
+            ]
+        if full_name and kind == "raster":
+            return [
+                ("Inspect view", "Capture the current map canvas and summarize what is visible"),
+                (f"Zoom to {short}", f"Zoom the canvas to layer '{full_name}'"),
+            ]
+
+    if layers:
+        return [
+            ("Zoom to place", "Zoom the map to a location I specify"),
+            ("Inspect view", "Capture the current map canvas and summarize what is visible"),
+        ]
+
+    return []
+
+
+def _icon_path(name: str) -> str:
+    here = os.path.dirname(os.path.abspath(__file__))
+    p = os.path.join(here, "resources", "icons", name)
+    return p if os.path.exists(p) else ""
+
+
+def _load_svg_icon(name: str) -> QIcon:
+    p = _icon_path(name)
+    return QIcon(p) if p else QIcon()
+
+
+def _badge_icon_path() -> str:
+    for name in ("aery_badge.svg", "aery.svg"):
+        p = _icon_path(name)
+        if p:
+            return p
+    return ""
+
+
+def _render_logo_pixmap(size: int) -> QPixmap:
+    svg_path = _badge_icon_path()
+    if svg_path:
+        pix = QIcon(svg_path).pixmap(QSize(size, size))
+        if not pix.isNull():
+            return pix
+    return QPixmap()
+
+
+def _is_project_saved() -> bool:
+    try:
+        from qgis.core import QgsProject
+        return bool(QgsProject.instance().fileName())
+    except Exception:
+        return False
+
+
+def _read_qgis_layer_state(iface: Any) -> tuple[list[dict[str, Any]], Optional[dict[str, Any]]]:
+    """Read lightweight layer metadata from QGIS without raising outside QGIS."""
+    layers_out: list[dict[str, Any]] = []
+    active_out: Optional[dict[str, Any]] = None
+    try:
+        from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
+
+        def _describe(lyr: Any) -> dict[str, Any]:
+            if isinstance(lyr, QgsVectorLayer):
+                kind = "vector"
+            elif isinstance(lyr, QgsRasterLayer):
+                kind = "raster"
+            else:
+                kind = "other"
+            return {"id": lyr.id(), "name": lyr.name(), "kind": kind}
+
+        for lyr in QgsProject.instance().mapLayers().values():
+            layers_out.append(_describe(lyr))
+        if iface is not None and hasattr(iface, "activeLayer"):
+            active = iface.activeLayer()
+            if active is not None:
+                active_out = _describe(active)
+    except Exception:
+        return [], None
+    return layers_out, active_out
+
+
+def _apply_shadow(widget: QWidget, blur: int = 22, alpha: int = 42, y_offset: int = 6) -> None:
+    try:
+        effect = QGraphicsDropShadowEffect(widget)
+        effect.setBlurRadius(blur)
+        effect.setColor(QColor(16, 21, 32, alpha))
+        effect.setOffset(0, y_offset)
+        widget.setGraphicsEffect(effect)
+    except Exception:
+        pass
+
+
+def _md_to_html(text: str) -> str:
+    """Lightweight safe Markdown -> HTML renderer tuned for Aerynel's light theme."""
+    escaped = html.escape(text or "")
+    escaped = re.sub(
+        r"```[a-zA-Z0-9_-]*\n(.*?)```",
+        lambda m: (
+            f"<pre style='background:#f5f2ec;border:1px solid #d5cfc4;"
+            f"border-radius:6px;padding:6px;font-family:{FONT_MONO};font-size:10.5px;"
+            f"color:#101520;white-space:pre-wrap;margin:4px 0;'>{m.group(1)}</pre>"
+        ),
+        escaped,
+        flags=re.DOTALL,
+    )
+    escaped = re.sub(
+        r"`([^`\n]+)`",
+        lambda m: (
+            f"<code style='background:#eeeae2;color:{ACCENT};border:1px solid #d5cfc4;"
+            f"padding:1px 4px;border-radius:4px;font-family:{FONT_MONO};font-size:10.5px;'>"
+            f"{m.group(1)}</code>"
+        ),
+        escaped,
+    )
+    escaped = re.sub(r"\*\*([^*]+)\*\*", r"<b style='color:#101520;'>\1</b>", escaped)
+    escaped = re.sub(
+        r"(?m)^#{1,3}\s+(.+)$",
+        lambda m: f"<div style='color:{ACCENT};font-weight:700;margin:4px 0 2px 0;'>{m.group(1)}</div>",
+        escaped,
+    )
+    escaped = re.sub(r"(?m)^[-*]\s+(.+)$", r"• \1", escaped)
+    return (
+        f"<div style='color:{TEXT_MAIN};font-family:{FONT_SANS};font-size:12px;'>"
+        f"{escaped.replace(chr(10), '<br>')}"
+        f"</div>"
+    )
+
+
+class _AutoFitBubble(QTextBrowser):
+    """Read-only rich-text bubble that auto-fits its height on any resize or update."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setOpenExternalLinks(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.document().setDocumentMargin(0)
+        self.document().documentLayout().documentSizeChanged.connect(self._sync_height)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_height()
+
+    def _sync_height(self, _size=None) -> None:
+        h = max(22, int(self.document().documentLayout().documentSize().height()) + 8)
+        if self.minimumHeight() != h or self.maximumHeight() != h:
+            self.setFixedHeight(h)
+            self.updateGeometry()
+            parent = self.parentWidget()
+            if parent is not None:
+                parent.updateGeometry()
+
+
+class _ComposerInput(QTextEdit):
+    """Borderless auto-growing input nested inside the unified composer box."""
+
+    def __init__(
+        self,
+        on_submit: Callable[[], None],
+        on_focus_change: Optional[Callable[[bool], None]] = None,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._on_submit = on_submit
+        self._on_focus_change = on_focus_change
+        self.setAcceptRichText(False)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setPlaceholderText("Ask AeryQGIS or run a command...")
+        self.setFixedHeight(38)
+        self.setStyleSheet(
+            f"QTextEdit {{ background:transparent; color:{TEXT_MAIN}; "
+            f"border:none; padding:2px 3px; font-family:{FONT_SANS}; font-size:12px; }}"
+        )
+        self.textChanged.connect(self._autosize)
+
+    def _autosize(self) -> None:
+        doc_h = int(self.document().size().height()) + 8
+        self.setFixedHeight(max(38, min(88, doc_h)))
+
+    def focusInEvent(self, event) -> None:
+        if self._on_focus_change:
+            self._on_focus_change(True)
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event) -> None:
+        if self._on_focus_change:
+            self._on_focus_change(False)
+        super().focusOutEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
+                event.accept()
+                self._on_submit()
+                return
+        super().keyPressEvent(event)
+
+
+class _ProjectGuardCard(QFrame):
+    """Inline warm-stone save/load project guard shown before running on an unsaved project."""
+
+    def __init__(
+        self,
+        on_ready: Callable[[str], None],
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._on_ready = on_ready
+        self._resolved = False
+        self.setObjectName("AeryProjectGuard")
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        self.setStyleSheet(
+            f"#AeryProjectGuard {{ background:{BG_BUBBLE_AI}; border:1px solid {BORDER_STRONG}; "
+            f"border-radius:10px; }}"
+        )
+        root = QVBoxLayout(self)
+        root.setContentsMargins(10, 9, 10, 9)
+        root.setSpacing(6)
+
+        hdr = QLabel("⚠  NO PROJECT OPEN")
+        hdr.setStyleSheet(
+            f"color:{WARNING}; font-family:{FONT_MONO}; font-size:9.5px; "
+            f"font-weight:700; letter-spacing:0.6px; background:transparent; border:none;"
+        )
+        root.addWidget(hdr)
+
+        sub = QLabel("Save or load a QGIS project before running AeryQGIS.")
+        sub.setWordWrap(True)
+        sub.setStyleSheet(
+            f"color:{TEXT_DIM}; font-family:{FONT_SANS}; font-size:11px; "
+            f"background:transparent; border:none;"
+        )
+        root.addWidget(sub)
+
+        input_qss = (
+            f"QLineEdit {{ background:{BG_INPUT}; color:{TEXT_MAIN}; border:1px solid {BORDER_INPUT}; "
+            f"border-radius:6px; padding:4px 7px; font-family:{FONT_SANS}; font-size:10.5px; }}"
+            f"QLineEdit:focus {{ border-color:{ACCENT}; background:#ffffff; }}"
+        )
+
+        name_row = QHBoxLayout()
+        name_row.setSpacing(5)
+        name_lbl = QLabel("Name")
+        name_lbl.setFixedWidth(34)
+        name_lbl.setStyleSheet(
+            f"color:{TEXT_MUTED}; font-size:10px; font-weight:600; background:transparent; border:none;"
+        )
+        name_row.addWidget(name_lbl)
+        self._name_input = QLineEdit("my_project")
+        self._name_input.setStyleSheet(input_qss)
+        name_row.addWidget(self._name_input, 1)
+        root.addLayout(name_row)
+
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(5)
+        dir_lbl = QLabel("Dir")
+        dir_lbl.setFixedWidth(34)
+        dir_lbl.setStyleSheet(
+            f"color:{TEXT_MUTED}; font-size:10px; font-weight:600; background:transparent; border:none;"
+        )
+        dir_row.addWidget(dir_lbl)
+        self._dir_input = QLineEdit(os.path.expanduser("~/Documents"))
+        self._dir_input.setStyleSheet(input_qss)
+        dir_row.addWidget(self._dir_input, 1)
+
+        browse_btn = QPushButton("…")
+        browse_btn.setFixedSize(24, 24)
+        browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        browse_btn.setToolTip("Choose project directory")
+        browse_btn.setStyleSheet(
+            f"QPushButton {{ background:{BG_SURFACE}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
+            f"border-radius:6px; font-size:11px; padding:0; }}"
+            f"QPushButton:hover {{ border-color:{BORDER_STRONG}; color:{ACCENT}; }}"
+        )
+        browse_btn.clicked.connect(self._browse)
+        dir_row.addWidget(browse_btn)
+        root.addLayout(dir_row)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        create_btn = QPushButton("Create Project")
+        create_btn.setFixedHeight(27)
+        create_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        create_btn.setStyleSheet(
+            f"QPushButton {{ background:{ACCENT}; color:{ACCENT_FG}; border:none; "
+            f"border-radius:6px; font-family:{FONT_SANS}; font-size:10px; font-weight:700; padding:0 10px; }}"
+            f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
+        )
+        create_btn.clicked.connect(self._create_project)
+        btn_row.addWidget(create_btn)
+
+        load_btn = QPushButton("Load Existing")
+        load_btn.setFixedHeight(27)
+        load_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        load_btn.setStyleSheet(
+            f"QPushButton {{ background:{BG_SURFACE}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
+            f"border-radius:6px; font-family:{FONT_SANS}; font-size:10px; font-weight:600; padding:0 10px; }}"
+            f"QPushButton:hover {{ border-color:{BORDER_STRONG}; color:{ACCENT}; background:#ffffff; }}"
+        )
+        load_btn.clicked.connect(self._load_project)
+        btn_row.addWidget(load_btn)
+        btn_row.addStretch()
+        root.addLayout(btn_row)
+
+    def _browse(self) -> None:
+        path = QFileDialog.getExistingDirectory(self, "Select Project Directory", self._dir_input.text())
+        if path:
+            self._dir_input.setText(path)
+
+    def _create_project(self) -> None:
+        if self._resolved:
+            return
+        from qgis.core import QgsProject
+
+        self._resolved = True
+        name = self._name_input.text().strip() or "my_project"
+        base_dir = self._dir_input.text().strip() or os.path.expanduser("~/Documents")
+        project_dir = os.path.join(base_dir, name)
+        os.makedirs(project_dir, exist_ok=True)
+        project_path = os.path.join(project_dir, f"{name}.qgz")
+        proj = QgsProject.instance()
+        proj.setFileName(project_path)
+        proj.write()
+        self._on_ready(project_path)
+        self.dismiss()
+
+    def _load_project(self) -> None:
+        if self._resolved:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open QGIS Project",
+            os.path.expanduser("~"),
+            "QGIS Projects (*.qgz *.qgs)",
+        )
+        if path:
+            from qgis.core import QgsProject
+
+            self._resolved = True
+            QgsProject.instance().read(path)
+            self._on_ready(path)
+            self.dismiss()
+
+    def dismiss(self) -> None:
+        self.setVisible(False)
+        self.setParent(None)
+        self.deleteLater()
+
+
+class _ToolPill(QFrame):
+    """Collapsible warm-stone tool execution pill matching Aerynel's transcript."""
+
+    def __init__(self, tool_name: str, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.tool_name = tool_name
+        self._expanded = False
+        self.setObjectName("AeryToolPill")
+        self.setStyleSheet(
+            f"#AeryToolPill {{ background:{BG_SURFACE}; border:1px solid {BORDER}; border-radius:8px; }}"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(8, 5, 8, 5)
+        lay.setSpacing(4)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+
+        self._header_btn = QPushButton(f"TOOL  {tool_name}")
+        self._header_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._header_btn.setStyleSheet(
+            f"QPushButton {{ background:transparent; color:{TEXT_MAIN}; border:none; "
+            f"text-align:left; font-family:{FONT_MONO}; font-size:10.5px; font-weight:700; padding:0; }}"
+        )
+        self._header_btn.clicked.connect(self._toggle_details)
+        row.addWidget(self._header_btn, 1)
+
+        self._status_lbl = QLabel("⟳ RUN")
+        self._status_lbl.setStyleSheet(
+            f"color:{ACCENT}; font-family:{FONT_MONO}; font-size:9px; font-weight:700; "
+            f"background:transparent; border:none;"
+        )
+        row.addWidget(self._status_lbl)
+        lay.addLayout(row)
+
+        self._details = QLabel("")
+        self._details.setWordWrap(True)
+        self._details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self._details.setStyleSheet(
+            f"color:{TEXT_DIM}; font-family:{FONT_MONO}; font-size:9px; "
+            f"background:rgba(255,255,255,180); border:1px solid {BORDER}; border-radius:5px; padding:4px;"
+        )
+        self._details.setVisible(False)
+        lay.addWidget(self._details)
+
+    def set_done(self, details: str = "") -> None:
+        self._status_lbl.setText("✓ DONE")
+        self._status_lbl.setStyleSheet(
+            f"color:{SUCCESS}; font-family:{FONT_MONO}; font-size:9px; font-weight:700; "
+            f"background:transparent; border:none;"
+        )
+        self._details.setText(details)
+
+    def set_error(self, error_msg: str) -> None:
+        self._status_lbl.setText("✗ FAILED")
+        self._status_lbl.setStyleSheet(
+            f"color:{ERROR}; font-family:{FONT_MONO}; font-size:9px; font-weight:700; "
+            f"background:transparent; border:none;"
+        )
+        self._details.setText(error_msg)
+        self._expanded = True
+        self._details.setVisible(True)
+
+    def _toggle_details(self) -> None:
+        if not self._details.text():
+            return
+        self._expanded = not self._expanded
+        self._details.setVisible(self._expanded)
+
+
+class _PermissionCard(QFrame):
+    """Inline warm-amber approval card tuned for Aerynel's light glass theme."""
+
+    def __init__(
+        self,
+        request_id: str,
+        tool_name: str,
+        message: str,
+        on_resolve: Callable[[str, bool, bool], None],
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._request_id = request_id
+        self._on_resolve = on_resolve
+        self.setObjectName("AeryPermissionCard")
+        self.setStyleSheet(
+            f"#AeryPermissionCard {{ background:{WARNING_BG}; border:1px solid {WARNING_BORDER}; "
+            f"border-radius:10px; }}"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+
+        title = QLabel(f"Approval required · {tool_name}")
+        title.setStyleSheet(
+            f"color:{WARNING}; font-family:{FONT_SANS}; font-size:10px; font-weight:700; "
+            f"border:none; background:transparent;"
+        )
+        lay.addWidget(title)
+
+        body = QLabel(message)
+        body.setWordWrap(True)
+        body.setStyleSheet(
+            f"color:{TEXT_MAIN}; font-family:{FONT_SANS}; font-size:10px; "
+            f"border:none; background:transparent;"
+        )
+        lay.addWidget(body)
+
+        row = QHBoxLayout()
+        row.setSpacing(5)
+        self._btns: list[QPushButton] = []
+        for label, approved, always, fg, bg, bdr in (
+            ("Allow Once", True, False, ACCENT_FG, ACCENT, ACCENT),
+            ("Always Allow", True, True, TEXT_MAIN, "#eeeae2", BORDER),
+            ("Deny", False, False, ERROR, "#fee2e2", "#fca5a5"),
+        ):
+            btn = QPushButton(label)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                f"QPushButton {{ background:{bg}; color:{fg}; border:1px solid {bdr}; "
+                f"border-radius:6px; padding:3px 7px; font-size:9px; font-weight:700; }}"
+            )
+            btn.clicked.connect(
+                lambda _c=False, a=approved, al=always, lbl=label: self._decide(a, al, lbl)
+            )
+            row.addWidget(btn)
+            self._btns.append(btn)
+        row.addStretch()
+        lay.addLayout(row)
+
+    def _decide(self, approved: bool, always: bool, label: str) -> None:
+        for b in self._btns:
+            b.setEnabled(False)
+        self._on_resolve(self._request_id, approved, always)
+        status = QLabel(f"Decision: {label}")
+        status.setStyleSheet(
+            f"color:{TEXT_DIM}; font-size:9px; border:none; background:transparent;"
+        )
+        self.layout().addWidget(status)
+
+
+class AeryFloatingHud(QWidget):
+    """Top-right floating AeryQGIS capsule pill + expandable light-glass HUD card."""
+
+    def __init__(
+        self,
+        iface: Any,
+        agent: Any,
+        on_open_settings: Optional[Callable[[], None]] = None,
+        on_open_tools: Optional[Callable[[], None]] = None,
+    ):
+        parent = None
+        if iface is not None:
+            try:
+                canvas = iface.mapCanvas()
+                if isinstance(canvas, QWidget):
+                    parent = canvas
+            except Exception:
+                parent = None
+            if parent is None:
+                try:
+                    mw = iface.mainWindow()
+                    if isinstance(mw, QWidget):
+                        parent = mw
+                except Exception:
+                    parent = None
+        super().__init__(parent)
+        self.iface = iface
+        self.agent = agent
+        self._on_open_settings = on_open_settings
+        self._on_open_tools = on_open_tools
+
+        self._expanded = False
+        self._streaming_bubble: Optional[QTextBrowser] = None
+        self._streaming_card: Optional[QFrame] = None
+        self._streaming_text = ""
+        self._active_tools: dict[str, _ToolPill] = {}
+        self._attachments: list[tuple[str, str]] = []
+        self._running = False
+        self._turn_count = 0
+        self._last_tool_name: Optional[str] = None
+        self._project_guard: Optional[_ProjectGuardCard] = None
+        self._pending_project_prompt: Optional[tuple[str, list[tuple[str, str]]]] = None
+
+        self.setObjectName("AeryFloatingHud")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        self._build_ui()
+        self._connect_agent()
+
+        if parent is not None:
+            parent.installEventFilter(self)
+
+        self.refresh_provider_label()
+        self.refresh_contextual_chips()
+        self._reposition()
+        self.show()
+        self.raise_()
+
+    # ── UI Construction ────────────────────────────────────────────────────
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(CARD_GAP)
+        root.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+
+        # ── 1. Floating Capsule Pill (outer glass shell + inner rounded input) ──
+        self._pill = QFrame()
+        self._pill.setObjectName("AeryCapsulePill")
+        self._pill.setFixedSize(CAPSULE_WIDTH, CAPSULE_HEIGHT)
+        self._pill.setStyleSheet(
+            f"#AeryCapsulePill {{ background:{BG_PILL}; border:1px solid {BORDER}; "
+            f"border-radius:18px; }}"
+            f"#AeryCapsulePill:hover {{ background:{BG_PILL_HOVER}; border-color:{BORDER_STRONG}; }}"
+        )
+        _apply_shadow(self._pill, blur=18, alpha=38, y_offset=4)
+
+        pill_lay = QHBoxLayout(self._pill)
+        pill_lay.setContentsMargins(4, 4, 4, 4)
+        pill_lay.setSpacing(4)
+
+        self._pill_input_wrap = QFrame()
+        self._pill_input_wrap.setObjectName("AeryPillInputWrap")
+        self._pill_input_wrap.setFixedHeight(28)
+        self._pill_input_wrap.setStyleSheet(
+            f"#AeryPillInputWrap {{ background:{BG_INPUT}; border:1px solid {BORDER_INPUT}; "
+            f"border-radius:14px; }}"
+        )
+        inner_lay = QHBoxLayout(self._pill_input_wrap)
+        inner_lay.setContentsMargins(6, 0, 3, 0)
+        inner_lay.setSpacing(6)
+
+        self._pill_logo = QLabel()
+        self._pill_logo.setFixedSize(18, 18)
+        self._pill_logo.setStyleSheet("background:transparent; border:none;")
+        pill_pix = _render_logo_pixmap(18)
+        if not pill_pix.isNull():
+            self._pill_logo.setPixmap(pill_pix)
+        else:
+            self._pill_logo.setText("A")
+            self._pill_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._pill_logo.setStyleSheet(
+                f"background:{ACCENT}; color:#ffffff; border-radius:5px; "
+                f"font-family:{FONT_MONO}; font-size:10px; font-weight:700;"
+            )
+        inner_lay.addWidget(self._pill_logo)
+
+        self._pill_input = QLineEdit()
+        self._pill_input.setPlaceholderText("Ask AeryQGIS...")
+        self._pill_input.setStyleSheet(
+            f"QLineEdit {{ background:transparent; color:{TEXT_MAIN}; border:none; "
+            f"font-family:{FONT_SANS}; font-size:12px; font-weight:500; padding:0; }}"
+        )
+        self._pill_input.returnPressed.connect(self._on_pill_submit)
+        self._pill_input.textChanged.connect(self._update_pill_send_state)
+        inner_lay.addWidget(self._pill_input, 1)
+
+        self._pill_send_btn = QPushButton("→")
+        self._pill_send_btn.setFixedSize(22, 22)
+        self._pill_send_btn.setEnabled(False)
+        self._pill_send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._pill_send_btn.setToolTip("Execute AeryQGIS prompt")
+        self._pill_send_btn.setStyleSheet(
+            f"QPushButton {{ background:{ACCENT}; color:{ACCENT_FG}; border:none; "
+            f"border-radius:11px; font-size:11px; font-weight:800; padding:0; }}"
+            f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
+            f"QPushButton:disabled {{ background:rgba(25,134,143,96); color:rgba(248,250,252,210); }}"
+        )
+        self._pill_send_btn.clicked.connect(self._on_pill_submit)
+        inner_lay.addWidget(self._pill_send_btn)
+
+        pill_lay.addWidget(self._pill_input_wrap, 1)
+
+        self._toggle_btn = QPushButton("⌄")
+        self._toggle_btn.setFixedSize(26, 26)
+        self._toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._toggle_btn.setToolTip("Expand Assistant Transcript")
+        self._toggle_btn.setStyleSheet(
+            f"QPushButton {{ background:transparent; color:{TEXT_DIM}; border:none; "
+            f"border-radius:13px; font-size:13px; font-weight:700; padding-bottom:2px; }}"
+            f"QPushButton:hover {{ background:{BG_CHIP_HOVER}; color:{TEXT_MAIN}; }}"
+        )
+        self._toggle_btn.clicked.connect(self.toggle_expanded)
+        pill_lay.addWidget(self._toggle_btn)
+
+        root.addWidget(self._pill, 0, Qt.AlignmentFlag.AlignRight)
+
+        # ── 2. Expandable Light-Glass HUD Card ──
+        self._card = QFrame()
+        self._card.setObjectName("AeryHudCard")
+        self._card.setFixedWidth(CAPSULE_WIDTH)
+        self._card.setStyleSheet(
+            f"#AeryHudCard {{ background:{BG_CARD}; border:1px solid {BORDER}; "
+            f"border-radius:12px; }}"
+        )
+        _apply_shadow(self._card, blur=28, alpha=48, y_offset=8)
+
+        card_lay = QVBoxLayout(self._card)
+        card_lay.setContentsMargins(1, 1, 1, 1)
+        card_lay.setSpacing(0)
+
+        # Header
+        header = QFrame()
+        header.setObjectName("AeryHudHeader")
+        header.setFixedHeight(38)
+        header.setStyleSheet(
+            f"#AeryHudHeader {{ background:{BG_SURFACE}; border:none; "
+            f"border-bottom:1px solid {BORDER}; border-top-left-radius:11px; "
+            f"border-top-right-radius:11px; }}"
+        )
+        h_lay = QHBoxLayout(header)
+        h_lay.setContentsMargins(7, 0, 5, 0)
+        h_lay.setSpacing(3)
+
+        badge_lbl = QLabel()
+        badge_lbl.setFixedSize(20, 20)
+        badge_lbl.setStyleSheet("background:transparent; border:none;")
+        hdr_pix = _render_logo_pixmap(20)
+        if not hdr_pix.isNull():
+            badge_lbl.setPixmap(hdr_pix)
+        else:
+            badge_lbl.setText("A")
+            badge_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            badge_lbl.setStyleSheet(
+                f"background:{ACCENT}; color:#ffffff; border-radius:5px; "
+                f"font-family:{FONT_MONO}; font-size:11px; font-weight:700;"
+            )
+        h_lay.addWidget(badge_lbl)
+
+        self._brand_title = QLabel("AERYQGIS")
+        self._brand_title.setStyleSheet(
+            f"color:{ACCENT}; font-family:{FONT_MONO}; font-size:11px; font-weight:700; "
+            f"letter-spacing:0.5px; background:transparent; border:none;"
+        )
+        h_lay.addWidget(self._brand_title)
+        h_lay.addStretch()
+
+        self._provider_btn = QPushButton("Sign in ⌄")
+        self._provider_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._provider_btn.setMaximumWidth(106)
+        self._provider_btn.setToolTip("Switch AI provider or model")
+        self._provider_btn.setStyleSheet(
+            f"QPushButton {{ background:{BG_INPUT}; color:{TEXT_MAIN}; "
+            f"border:1px solid {BORDER_INPUT}; border-radius:6px; "
+            f"padding:2px 5px; font-family:{FONT_MONO}; font-size:9px; font-weight:600; }}"
+            f"QPushButton:hover {{ background:#ffffff; border-color:{BORDER_STRONG}; }}"
+        )
+        self._provider_btn.clicked.connect(self._open_settings)
+        h_lay.addWidget(self._provider_btn)
+
+        self._clear_btn = QPushButton()
+        self._clear_btn.setObjectName("AeryClearBtn")
+        self._clear_btn.setFixedSize(22, 22)
+        self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._clear_btn.setToolTip("Clear Chat")
+        eraser_icon = _load_svg_icon("icon_eraser.svg")
+        if not eraser_icon.isNull():
+            self._clear_btn.setIcon(eraser_icon)
+            self._clear_btn.setIconSize(QSize(14, 14))
+        else:
+            self._clear_btn.setText("↺")
+        self._clear_btn.setStyleSheet(
+            f"QPushButton {{ background:transparent; color:{TEXT_DIM}; border:none; "
+            f"border-radius:6px; font-size:12px; padding:0; }}"
+            f"QPushButton:hover {{ background:{BG_CHIP_HOVER}; color:{TEXT_MAIN}; }}"
+        )
+        self._clear_btn.clicked.connect(self._clear_conversation)
+        h_lay.addWidget(self._clear_btn)
+
+        for glyph, tip, handler in (
+            ("⚙", "AI Settings", self._open_settings),
+            ("×", "Close", self.collapse),
+        ):
+            btn = QPushButton(glyph)
+            btn.setFixedSize(21, 21)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(tip)
+            btn.setStyleSheet(
+                f"QPushButton {{ background:transparent; color:{TEXT_DIM}; border:none; "
+                f"border-radius:6px; font-size:12px; padding:0; }}"
+                f"QPushButton:hover {{ background:{BG_CHIP_HOVER}; color:{TEXT_MAIN}; }}"
+            )
+            btn.clicked.connect(handler)
+            h_lay.addWidget(btn)
+
+        card_lay.addWidget(header)
+
+        # Scrollable transcript body
+        self._scroll = QScrollArea()
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setStyleSheet(
+            "QScrollArea { background:transparent; border:none; }"
+            "QScrollBar:vertical { background:transparent; width:5px; margin:2px; }"
+            f"QScrollBar::handle:vertical {{ background:{BORDER}; border-radius:2px; min-height:24px; }}"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }"
+        )
+        self._feed_widget = QWidget()
+        self._feed_widget.setStyleSheet("background:transparent;")
+        self._feed_layout = QVBoxLayout(self._feed_widget)
+        self._feed_layout.setContentsMargins(10, 10, 10, 10)
+        self._feed_layout.setSpacing(7)
+
+        self._empty_state = self._build_empty_state()
+        self._feed_layout.addWidget(self._empty_state)
+        self._feed_layout.addStretch()
+
+        self._scroll.setWidget(self._feed_widget)
+        card_lay.addWidget(self._scroll, 1)
+
+        # Activity strip (only visible while running)
+        self._activity_lbl = QLabel("")
+        self._activity_lbl.setVisible(False)
+        self._activity_lbl.setStyleSheet(
+            f"background:{ACCENT_SOFT}; color:{ACCENT}; "
+            f"border-top:1px solid {ACCENT_SOFT_BORDER}; padding:4px 10px; "
+            f"font-family:{FONT_MONO}; font-size:9.5px; font-weight:700;"
+        )
+        card_lay.addWidget(self._activity_lbl)
+
+        # Attachment strip
+        self._attach_bar = QFrame()
+        self._attach_bar.setVisible(False)
+        self._attach_bar.setStyleSheet("background:transparent; border:none;")
+        self._attach_layout = QHBoxLayout(self._attach_bar)
+        self._attach_layout.setContentsMargins(10, 4, 10, 0)
+        self._attach_layout.setSpacing(4)
+        self._attach_layout.addStretch()
+        card_lay.addWidget(self._attach_bar)
+
+        # Footer Composer (contextual chips appear ONLY when relevant!)
+        composer = QFrame()
+        composer.setObjectName("AeryHudComposer")
+        composer.setStyleSheet(
+            f"#AeryHudComposer {{ background:{BG_SURFACE}; border:none; "
+            f"border-top:1px solid {BORDER}; border-bottom-left-radius:11px; "
+            f"border-bottom-right-radius:11px; }}"
+        )
+        footer_lay = QVBoxLayout(composer)
+        footer_lay.setContentsMargins(8, 7, 8, 8)
+        footer_lay.setSpacing(6)
+
+        self._chips_wrap = QWidget()
+        self._chips_wrap.setStyleSheet("background:transparent;")
+        self._chips_grid = QGridLayout(self._chips_wrap)
+        self._chips_grid.setContentsMargins(0, 0, 0, 0)
+        self._chips_grid.setHorizontalSpacing(4)
+        self._chips_grid.setVerticalSpacing(4)
+        self._chips_wrap.setVisible(False)
+        footer_lay.addWidget(self._chips_wrap)
+
+        # Unified full-width prompt box with attach & send tucked inside
+        self._composer_box = QFrame()
+        self._composer_box.setObjectName("AeryComposerBox")
+        self._set_composer_box_focused(False)
+        box_lay = QVBoxLayout(self._composer_box)
+        box_lay.setContentsMargins(6, 5, 6, 5)
+        box_lay.setSpacing(2)
+
+        self._composer = _ComposerInput(
+            on_submit=self._on_composer_submit,
+            on_focus_change=self._set_composer_box_focused,
+        )
+        box_lay.addWidget(self._composer)
+
+        inner_actions = QHBoxLayout()
+        inner_actions.setContentsMargins(0, 0, 0, 0)
+        inner_actions.setSpacing(4)
+
+        self._attach_btn = QPushButton()
+        self._attach_btn.setObjectName("AeryAttachBtn")
+        self._attach_btn.setFixedSize(24, 24)
+        self._attach_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._attach_btn.setToolTip("Attach image or file")
+        clip_icon = _load_svg_icon("icon_paperclip.svg")
+        if not clip_icon.isNull():
+            self._attach_btn.setIcon(clip_icon)
+            self._attach_btn.setIconSize(QSize(13, 13))
+        else:
+            self._attach_btn.setText("📎")
+        self._attach_btn.setStyleSheet(
+            f"QPushButton {{ background:transparent; color:{TEXT_DIM}; border:none; "
+            f"border-radius:7px; padding:0; }}"
+            f"QPushButton:hover {{ background:{BG_CHIP_HOVER}; color:{ACCENT}; }}"
+        )
+        self._attach_btn.clicked.connect(self._on_attach_file)
+        inner_actions.addWidget(self._attach_btn)
+        inner_actions.addStretch()
+
+        self._composer_send_btn = QPushButton()
+        self._composer_send_btn.setObjectName("AerySendBtn")
+        self._composer_send_btn.setFixedSize(24, 24)
+        self._composer_send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._composer_send_btn.setToolTip("Send command")
+        self._send_icon = _load_svg_icon("icon_send.svg")
+        if not self._send_icon.isNull():
+            self._composer_send_btn.setIcon(self._send_icon)
+            self._composer_send_btn.setIconSize(QSize(12, 12))
+        else:
+            self._composer_send_btn.setText("➤")
+        self._composer_send_btn.setStyleSheet(
+            f"QPushButton {{ background:{ACCENT}; color:{ACCENT_FG}; border:none; "
+            f"border-radius:12px; font-size:11px; font-weight:700; padding:0; }}"
+            f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
+        )
+        self._composer_send_btn.clicked.connect(self._on_composer_btn_clicked)
+        inner_actions.addWidget(self._composer_send_btn)
+
+        box_lay.addLayout(inner_actions)
+        footer_lay.addWidget(self._composer_box)
+        card_lay.addWidget(composer)
+
+        self._card.setVisible(False)
+        root.addWidget(self._card, 0, Qt.AlignmentFlag.AlignRight)
+
+    def _set_composer_box_focused(self, focused: bool) -> None:
+        border_c = ACCENT if focused else BORDER_INPUT
+        bg = "#ffffff" if focused else BG_INPUT_WHITE
+        self._composer_box.setStyleSheet(
+            f"#AeryComposerBox {{ background:{bg}; border:1px solid {border_c}; border-radius:11px; }}"
+        )
+
+    def _update_pill_send_state(self, text: str) -> None:
+        self._pill_send_btn.setEnabled(bool(text.strip()))
+
+    def _build_empty_state(self) -> QWidget:
+        box = QWidget()
+        box.setStyleSheet("background:transparent;")
+        lay = QVBoxLayout(box)
+        lay.setContentsMargins(4, 18, 4, 6)
+        lay.setSpacing(9)
+        lay.setAlignment(Qt.AlignmentFlag.AlignTop)
+
+        self._empty_logo = QLabel()
+        self._empty_logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_logo.setFixedSize(44, 44)
+        self._empty_logo.setStyleSheet("background:transparent; border:none;")
+        empty_pix = _render_logo_pixmap(44)
+        if not empty_pix.isNull():
+            self._empty_logo.setPixmap(empty_pix)
+        else:
+            self._empty_logo.setText("A")
+            self._empty_logo.setStyleSheet(
+                f"background:{ACCENT}; color:#ffffff; border-radius:12px; "
+                f"font-family:{FONT_MONO}; font-size:20px; font-weight:700;"
+            )
+        lay.addWidget(self._empty_logo, 0, Qt.AlignmentFlag.AlignHCenter)
+
+        heading = QLabel("How can I help in QGIS?")
+        heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        heading.setStyleSheet(
+            f"color:{TEXT_MAIN}; font-family:{FONT_SANS}; font-size:14px; font-weight:700;"
+        )
+        lay.addWidget(heading)
+
+        sub = QLabel("Manage layers, run processing, fetch satellite data, or style maps.")
+        sub.setWordWrap(True)
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sub.setStyleSheet(
+            f"color:{TEXT_DIM}; font-family:{FONT_SANS}; font-size:11px;"
+        )
+        lay.addWidget(sub)
+
+        lay.addSpacing(4)
+        for icon, label, prompt in QUICK_ACTIONS:
+            safe_label = label.replace("&", "&&")
+            btn = QPushButton(f"{icon}  {safe_label}")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                f"QPushButton {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; "
+                f"border:1px solid {BORDER}; border-radius:10px; padding:8px 10px; "
+                f"text-align:left; font-family:{FONT_SANS}; font-size:11.5px; font-weight:500; }}"
+                f"QPushButton:hover {{ border-color:{BORDER_STRONG}; background:#ffffff; color:{ACCENT}; }}"
+            )
+            btn.clicked.connect(lambda _c=False, p=prompt: self.send_prompt(p))
+            lay.addWidget(btn)
+        return box
+
+    # ── Contextual Chips ───────────────────────────────────────────────────
+
+    def refresh_contextual_chips(self) -> None:
+        """Rebuild footer suggestion chips strictly from live QGIS/tool context."""
+        while self._chips_grid.count():
+            item = self._chips_grid.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+
+        layers, active_layer = _read_qgis_layer_state(self.iface)
+        chips = compute_contextual_chips(
+            project_saved=_is_project_saved(),
+            layers=layers,
+            active_layer=active_layer,
+            last_tool=self._last_tool_name,
+        )
+        for idx, (label, prompt) in enumerate(chips[:3]):
+            chip = QPushButton(label.replace("&", "&&"))
+            chip.setToolTip(prompt)
+            chip.setCursor(Qt.CursorShape.PointingHandCursor)
+            chip.setStyleSheet(
+                f"QPushButton {{ background:{BG_CHIP}; color:{TEXT_DIM}; "
+                f"border:1px solid {BORDER}; border-radius:10px; padding:3px 8px; "
+                f"font-family:{FONT_SANS}; font-size:10.5px; font-weight:500; }}"
+                f"QPushButton:hover {{ background:#ffffff; color:{TEXT_MAIN}; border-color:{BORDER_STRONG}; }}"
+            )
+            chip.clicked.connect(lambda _c=False, p=prompt: self.send_prompt(p))
+            self._chips_grid.addWidget(chip, idx // 2, idx % 2)
+
+        self._chips_wrap.setVisible(bool(chips) and not self._running)
+        if self._turn_count > 0:
+            self._scroll_to_bottom_settled()
+
+    # ── Expand / Collapse / Anchoring ──────────────────────────────────────
+
+    @property
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def expand(self) -> None:
+        if not self._expanded:
+            self._expanded = True
+            self._pill.setFixedSize(CAPSULE_WIDTH, CAPSULE_HEIGHT)
+            self._card.setVisible(True)
+            self._toggle_btn.setText("⌃")
+            self._toggle_btn.setToolTip("Collapse Assistant Card")
+            self._reposition()
+            self.raise_()
+
+    def collapse(self) -> None:
+        if self._expanded:
+            self._expanded = False
+            self._card.setVisible(False)
+            self._pill.setFixedSize(CAPSULE_WIDTH, CAPSULE_HEIGHT)
+            self._toggle_btn.setText("⌄")
+            self._toggle_btn.setToolTip("Expand Assistant Transcript")
+            self._reposition()
+
+    def toggle_expanded(self) -> None:
+        if self._expanded:
+            self.collapse()
+        else:
+            self.expand()
+
+    def focus_capsule(self) -> None:
+        self.show()
+        self.raise_()
+        self._pill_input.setFocus()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        if obj is self.parent() and event.type() == QEvent.Type.Resize:
+            self._reposition()
+        return super().eventFilter(obj, event)
+
+    def _reposition(self) -> None:
+        parent = self.parentWidget()
+        width = CAPSULE_WIDTH
+        if self._expanded:
+            ph = parent.height() if parent is not None else 700
+            card_h = max(MIN_CARD_HEIGHT, min(MAX_CARD_HEIGHT, ph - CAPSULE_HEIGHT - 40))
+            self._card.setFixedHeight(card_h)
+            total_h = CAPSULE_HEIGHT + CARD_GAP + card_h
+        else:
+            total_h = CAPSULE_HEIGHT
+
+        self.setFixedSize(width, total_h)
+        if parent is not None:
+            x = max(0, parent.width() - width - ANCHOR_RIGHT_MARGIN)
+            self.move(x, ANCHOR_TOP_MARGIN)
+        self.raise_()
+
+    # ── Provider / Tools / Clear / Project Sync ────────────────────────────
+
+    def refresh_provider_label(self) -> None:
+        if self.agent is None:
+            self._provider_btn.setText("Sign in ⌄")
+            self._provider_btn.setToolTip("Sign in to an AI provider")
+            return
+        try:
+            _pid, name, model = self.agent.get_active_display()
+            short = model.split("/")[-1] if "/" in model else model
+            full = f"{name} · {short}" if short else name
+            pill_text = short or name or "Sign in"
+            if len(pill_text) > 14:
+                pill_text = pill_text[:13] + "…"
+            self._provider_btn.setText(f"{pill_text} ⌄")
+            self._provider_btn.setToolTip(f"Active: {full} (click to switch)")
+        except Exception:
+            self._provider_btn.setText("Sign in ⌄")
+            self._provider_btn.setToolTip("Sign in to an AI provider")
+
+    def _complete_project_guard(self, project_path: str) -> None:
+        """Idempotently dismiss the project guard and dispatch any queued prompt once."""
+        if self._project_guard is None and self._pending_project_prompt is None:
+            return
+        guard = self._project_guard
+        self._project_guard = None
+        pending = self._pending_project_prompt
+        self._pending_project_prompt = None
+        if guard is not None:
+            guard.dismiss()
+        if not project_path:
+            try:
+                from qgis.core import QgsProject
+                project_path = QgsProject.instance().fileName()
+            except Exception:
+                project_path = ""
+        if self.agent is not None and project_path:
+            try:
+                self.agent.start_session(os.path.dirname(project_path))
+            except Exception as exc:
+                logger.debug("hud: start_session failed: %s", exc)
+        if pending is not None:
+            self._append_system_note(
+                f"Project ready: {os.path.basename(project_path) if project_path else 'saved'}"
+            )
+            self.refresh_contextual_chips()
+            self._dispatch_prompt(pending[0], pending[1])
+        else:
+            self.refresh_contextual_chips()
+
+    def on_project_changed(self) -> None:
+        """Auto-dismiss the save/load guard and run any queued prompt once saved."""
+        if self._project_guard is not None and _is_project_saved():
+            project_path = ""
+            try:
+                from qgis.core import QgsProject
+                project_path = QgsProject.instance().fileName()
+            except Exception:
+                pass
+            self._complete_project_guard(project_path)
+            return
+        self.refresh_contextual_chips()
+
+    def _open_settings(self) -> None:
+        if callable(self._on_open_settings):
+            self._on_open_settings()
+            self.refresh_provider_label()
+            return
+        try:
+            from aery_plugin.provider_settings import AerySettingsDialog
+            dlg = AerySettingsDialog(self.window())
+            dlg.exec()
+            if self.agent is not None:
+                self.agent.reinitialize()
+            self.refresh_provider_label()
+        except Exception as exc:
+            self._append_bubble("error", f"Settings error: {exc}")
+
+    def _open_tools(self) -> None:
+        if callable(self._on_open_tools):
+            self._on_open_tools()
+            return
+        try:
+            from aery_plugin.tool_registry import ToolRegistryDialog
+            dlg = ToolRegistryDialog(parent=self.window(), registry=getattr(self.agent, "tools", None))
+            dlg.exec()
+        except Exception as exc:
+            self._append_bubble("error", f"Tool registry error: {exc}")
+
+    def _clear_conversation(self) -> None:
+        if self.agent is not None:
+            try:
+                self.agent.reset()
+            except Exception as exc:
+                logger.debug("hud: reset failed: %s", exc)
+        while self._feed_layout.count() > 2:
+            item = self._feed_layout.takeAt(1)
+            w = item.widget()
+            if w is not None:
+                w.setVisible(False)
+                w.setParent(None)
+                w.deleteLater()
+        self._empty_state.setVisible(True)
+        self._streaming_bubble = None
+        self._streaming_card = None
+        self._streaming_text = ""
+        self._active_tools.clear()
+        self._turn_count = 0
+        self._last_tool_name = None
+        self._project_guard = None
+        self._pending_project_prompt = None
+        self._set_running(False)
+        self.refresh_contextual_chips()
+
+    # ── Prompt Submission & Project Guard ──────────────────────────────────
+
+    def _on_pill_submit(self) -> None:
+        text = self._pill_input.text().strip()
+        if not text:
+            return
+        self._pill_input.clear()
+        self.expand()
+        self.send_prompt(text)
+
+    def _on_composer_submit(self) -> None:
+        text = self._composer.toPlainText().strip()
+        if not text and not self._attachments:
+            return
+        self._composer.clear()
+        self.send_prompt(text)
+
+    def _on_composer_btn_clicked(self) -> None:
+        if self._running:
+            if self.agent is not None:
+                self.agent.cancel()
+            self._set_running(False, status="Stopped")
+            return
+        self._on_composer_submit()
+
+    def _on_attach_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self.window(),
+            "Attach image for AeryQGIS",
+            os.path.expanduser("~"),
+            "Images (*.png *.jpg *.jpeg *.webp);;All files (*)",
+        )
+        if not path:
+            return
+        try:
+            with open(path, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("utf-8")
+            ext = os.path.splitext(path.lower())[1]
+            mime = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+            self._attachments.append((path, f"data:{mime};base64,{b64}"))
+            self._rebuild_attach_bar()
+        except Exception as exc:
+            self._append_bubble("error", f"Could not attach file: {exc}")
+
+    def _rebuild_attach_bar(self) -> None:
+        while self._attach_layout.count() > 1:
+            item = self._attach_layout.takeAt(0)
+            if item.widget() is not None:
+                item.widget().deleteLater()
+        for idx, (path, _uri) in enumerate(self._attachments):
+            chip = QPushButton(f"{os.path.basename(path)}  ×")
+            chip.setStyleSheet(
+                f"QPushButton {{ background:{ACCENT_SOFT}; color:{ACCENT}; "
+                f"border:1px solid {ACCENT_SOFT_BORDER}; border-radius:8px; padding:2px 6px; font-size:9px; }}"
+            )
+            chip.clicked.connect(lambda _c=False, i=idx: self._remove_attachment(i))
+            self._attach_layout.insertWidget(self._attach_layout.count() - 1, chip)
+        self._attach_bar.setVisible(bool(self._attachments))
+
+    def _remove_attachment(self, index: int) -> None:
+        if 0 <= index < len(self._attachments):
+            self._attachments.pop(index)
+            self._rebuild_attach_bar()
+
+    def send_prompt(self, text: str) -> None:
+        self.expand()
+        if self._empty_state.isVisible():
+            self._empty_state.setVisible(False)
+        self._turn_count += 1
+        images = list(self._attachments)
+        self._attachments.clear()
+        self._rebuild_attach_bar()
+
+        display = text or f"[Attached {len(images)} image(s)]"
+        self._append_bubble("user", display)
+
+        if not _is_project_saved():
+            self._pending_project_prompt = (text, images)
+            if self._project_guard is None:
+                guard = _ProjectGuardCard(on_ready=self._on_project_ready)
+                self._project_guard = guard
+                self._insert_feed_widget(guard)
+            self.refresh_contextual_chips()
+            return
+
+        self._dispatch_prompt(text, images)
+
+    def _on_project_ready(self, project_path: str) -> None:
+        self._complete_project_guard(project_path)
+
+    def _dispatch_prompt(self, text: str, images: list[tuple[str, str]]) -> None:
+        self._streaming_bubble = None
+        self._streaming_card = None
+        self._streaming_text = ""
+        self._active_tools.clear()
+        self._set_running(True, status="✻ working... · AeryQGIS Agent")
+
+        if self.agent is None:
+            self._set_running(False)
+            self._append_bubble("error", "Agent is not initialized.")
+            return
+        try:
+            if images:
+                self.agent.start_with_images(text, images)
+            else:
+                self.agent.start(text)
+        except Exception as exc:
+            self._set_running(False)
+            self._append_bubble("error", str(exc))
+
+    # ── Transcript Rendering ───────────────────────────────────────────────
+
+    def _insert_feed_widget(self, widget: QWidget) -> None:
+        self._feed_layout.insertWidget(self._feed_layout.count() - 1, widget)
+        self._scroll_to_bottom_settled()
+
+    def _scroll_to_bottom(self) -> None:
+        self._feed_layout.activate()
+        self._feed_widget.adjustSize()
+        sb = self._scroll.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
+    def _scroll_to_bottom_settled(self) -> None:
+        QTimer.singleShot(0, self._scroll_to_bottom)
+        QTimer.singleShot(50, self._scroll_to_bottom)
+
+    def _append_system_note(self, text: str) -> None:
+        lbl = QLabel(text)
+        lbl.setWordWrap(True)
+        lbl.setStyleSheet(
+            f"background:{BG_BUBBLE_SYSTEM}; color:{TEXT_DIM}; border:1px solid {BORDER}; "
+            f"border-radius:7px; padding:4px 8px; font-family:{FONT_MONO}; font-size:9px;"
+        )
+        self._insert_feed_widget(lbl)
+
+    def _append_bubble(self, role: str, text: str) -> QTextBrowser:
+        card = QFrame()
+        card.setObjectName(f"AeryTurn_{role}")
+        card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
+        if role == "user":
+            bg, border_c, label_text, label_fg = BG_BUBBLE_USER, BORDER_USER, "YOU", ACCENT
+        elif role == "error":
+            bg, border_c, label_text, label_fg = ERROR_BG, "#fca5a5", "ERROR", ERROR
+        else:
+            bg, border_c, label_text, label_fg = BG_BUBBLE_AI, BORDER, "AERYQGIS", ACCENT
+        card.setStyleSheet(
+            f"#AeryTurn_{role} {{ background:{bg}; border:1px solid {border_c}; border-radius:10px; }}"
+        )
+
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(9, 6, 9, 7)
+        lay.setSpacing(2)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        hdr = QLabel(label_text)
+        hdr.setStyleSheet(
+            f"color:{label_fg}; font-family:{FONT_MONO}; font-size:9.5px; font-weight:700; "
+            f"letter-spacing:0.8px; background:transparent; border:none;"
+        )
+        top.addWidget(hdr)
+        top.addStretch()
+
+        body = _AutoFitBubble()
+        body.setStyleSheet(
+            f"QTextBrowser {{ background:transparent; border:none; padding:0; margin:0; "
+            f"color:{TEXT_MAIN}; font-family:{FONT_SANS}; font-size:12px; }}"
+        )
+        body.document().setDefaultStyleSheet(
+            f"body {{ color:{TEXT_MAIN}; font-family:{FONT_SANS}; font-size:12px; margin:0; }}"
+        )
+        body.setHtml(_md_to_html(text))
+
+        if role == "assistant":
+            copy_btn = QPushButton("Copy")
+            copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            copy_btn.setStyleSheet(
+                f"QPushButton {{ background:transparent; color:{TEXT_MUTED}; border:none; "
+                f"border-radius:4px; padding:1px 4px; font-family:{FONT_SANS}; font-size:9.5px; }}"
+                f"QPushButton:hover {{ background:{BG_CHIP_HOVER}; color:{TEXT_MAIN}; }}"
+            )
+            copy_btn.clicked.connect(lambda _c=False, b=body, btn=copy_btn: self._copy_bubble_text(b, btn))
+            top.addWidget(copy_btn)
+            self._streaming_card = card
+
+        lay.addLayout(top)
+        lay.addWidget(body)
+        self._fit_bubble_height(body)
+        self._insert_feed_widget(card)
+        QTimer.singleShot(0, lambda b=body: self._safe_refit_bubble(b))
+        return body
+
+    def _safe_refit_bubble(self, bubble: QTextBrowser) -> None:
+        try:
+            if bubble is not None and bubble.parentWidget() is not None:
+                self._fit_bubble_height(bubble)
+                self._scroll_to_bottom()
+        except RuntimeError:
+            pass
+
+    @staticmethod
+    def _copy_bubble_text(body: QTextBrowser, btn: QPushButton) -> None:
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(body.toPlainText())
+        btn.setText("✓ Copied")
+        QTimer.singleShot(1400, lambda: btn.setText("Copy"))
+
+    def _fit_bubble_height(self, bubble: QTextBrowser) -> None:
+        doc = bubble.document()
+        max_w = max(180, CAPSULE_WIDTH - 52)
+        vp_w = bubble.viewport().width()
+        width = vp_w if (140 < vp_w <= max_w) else max_w
+        doc.setTextWidth(width)
+        doc.adjustSize()
+        if isinstance(bubble, _AutoFitBubble):
+            bubble._sync_height()
+            return
+        h = int(doc.documentLayout().documentSize().height()) + 10
+        bubble.setFixedHeight(max(22, h))
+        bubble.updateGeometry()
+        parent = bubble.parentWidget()
+        if parent is not None:
+            parent.updateGeometry()
+
+    def _append_image_preview(self, data_uri: str) -> None:
+        try:
+            b64 = data_uri.split(",", 1)[1] if "," in data_uri else data_uri
+            raw = base64.b64decode(b64)
+            pix = QPixmap()
+            if not pix.loadFromData(raw):
+                return
+            lbl = QLabel()
+            lbl.setPixmap(pix.scaledToWidth(CAPSULE_WIDTH - 36, Qt.TransformationMode.SmoothTransformation))
+            lbl.setStyleSheet(f"border:1px solid {BORDER}; border-radius:8px; padding:2px; background:#ffffff;")
+            self._insert_feed_widget(lbl)
+        except Exception:
+            pass
+
+    def _set_running(self, running: bool, status: str = "") -> None:
+        self._running = running
+        if running:
+            self._chips_wrap.setVisible(False)
+            self._activity_lbl.setText(status or "✻ working... · AeryQGIS Agent")
+            self._activity_lbl.setVisible(True)
+            self._composer_send_btn.setIcon(QIcon())
+            self._composer_send_btn.setText("■")
+            self._composer_send_btn.setToolTip("Stop execution")
+            self._composer_send_btn.setStyleSheet(
+                f"QPushButton {{ background:{ERROR}; color:#ffffff; border:none; "
+                f"border-radius:12px; font-size:10px; font-weight:800; padding:0; }}"
+            )
+        else:
+            self._activity_lbl.setVisible(False)
+            if not self._send_icon.isNull():
+                self._composer_send_btn.setText("")
+                self._composer_send_btn.setIcon(self._send_icon)
+                self._composer_send_btn.setIconSize(QSize(12, 12))
+            else:
+                self._composer_send_btn.setText("➤")
+            self._composer_send_btn.setToolTip("Send command")
+            self._composer_send_btn.setStyleSheet(
+                f"QPushButton {{ background:{ACCENT}; color:{ACCENT_FG}; border:none; "
+                f"border-radius:12px; font-size:11px; font-weight:700; padding:0; }}"
+                f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
+            )
+            self.refresh_contextual_chips()
+
+    # ── Agent Signal Slots ─────────────────────────────────────────────────
+
+    def _connect_agent(self) -> None:
+        if self.agent is None:
+            return
+        if getattr(self.agent, "agent_event", None) is not None:
+            self.agent.agent_event.connect(self._on_agent_event)
+        if getattr(self.agent, "finished", None) is not None:
+            self.agent.finished.connect(self._on_agent_finished)
+        if getattr(self.agent, "error", None) is not None:
+            self.agent.error.connect(self._on_agent_error)
+
+    @pyqtSlot(dict)
+    def _on_agent_event(self, ev: dict) -> None:
+        etype = ev.get("type", "")
+        if etype == "thinking":
+            self._set_running(True, status="✻ working... · AeryQGIS Agent")
+        elif etype == "text_chunk":
+            chunk = ev.get("text", "")
+            if not chunk:
+                return
+            self._streaming_text += chunk
+            if self._streaming_bubble is None:
+                self._streaming_bubble = self._append_bubble("assistant", self._streaming_text)
+            else:
+                self._streaming_bubble.setHtml(_md_to_html(self._streaming_text))
+                self._fit_bubble_height(self._streaming_bubble)
+            self._scroll_to_bottom()
+        elif etype == "tool_start":
+            name = ev.get("tool", "tool")
+            self._streaming_bubble = None
+            self._streaming_card = None
+            self._streaming_text = ""
+            pill = _ToolPill(name)
+            self._active_tools[name] = pill
+            self._insert_feed_widget(pill)
+            self._set_running(True, status=f"✻ Running {name}...")
+        elif etype == "tool_done":
+            name = ev.get("tool", "tool")
+            self._last_tool_name = name
+            pill = self._active_tools.pop(name, None)
+            if pill is not None:
+                pill.set_done(str(ev.get("result", "")))
+        elif etype == "tool_error":
+            name = ev.get("tool", "tool")
+            err = str(ev.get("error", "Tool error"))
+            pill = self._active_tools.pop(name, None)
+            if pill is not None:
+                pill.set_error(err)
+            else:
+                self._append_bubble("error", f"{name}: {err}")
+        elif etype == "canvas_capture":
+            b64 = ev.get("b64_data", "")
+            if b64:
+                self._append_image_preview(b64)
+        elif etype == "permission_request":
+            self._activity_lbl.setText(f"Waiting for approval: {ev.get('tool_name', '')}")
+            self._activity_lbl.setVisible(True)
+            card = _PermissionCard(
+                request_id=str(ev.get("request_id", "")),
+                tool_name=str(ev.get("tool_name", "")),
+                message=str(ev.get("message", "Allow this action?")),
+                on_resolve=lambda rid, ap, al: self.agent.resolve_permission(rid, ap, al),
+            )
+            self._insert_feed_widget(card)
+
+    @pyqtSlot(str)
+    def _on_agent_finished(self, reply: str) -> None:
+        if self._streaming_bubble is not None:
+            self._safe_refit_bubble(self._streaming_bubble)
+        self._set_running(False)
+        if reply and self._streaming_bubble is None and not self._streaming_text:
+            self._append_bubble("assistant", reply)
+        self._streaming_bubble = None
+        self._streaming_card = None
+        self._streaming_text = ""
+        self.refresh_provider_label()
+        self.refresh_contextual_chips()
+        self._scroll_to_bottom_settled()
+
+    @pyqtSlot(str)
+    def _on_agent_error(self, message: str) -> None:
+        self._set_running(False)
+        self._append_bubble("error", message)
+        self.refresh_provider_label()
+        self._scroll_to_bottom_settled()
+
+    def closeEvent(self, event) -> None:
+        parent = self.parent()
+        if parent is not None:
+            try:
+                parent.removeEventFilter(self)
+            except Exception:
+                pass
+        super().closeEvent(event)

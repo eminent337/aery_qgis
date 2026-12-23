@@ -23,41 +23,56 @@ BORDER_TECH = "#3c4a46"
 TEXT_MAIN = "#dde4e1"
 TEXT_DIM = "#bacac5"
 
-# Actual registered tools in the Python agent (17 total)
+# Fallback catalog used only if the live ToolRegistry cannot be inspected.
 REGISTERED_TOOLS = [
-    # Core tools (5)
-    ("run_qgis_code", "Execute any Python in the QGIS main thread. Full access to all QGIS/PyQt6/numpy/pandas/sklearn globals."),
-    ("get_project_context", "Snapshot all layers, CRS, extents, field schemas, raster band info, processing providers."),
-    ("capture_canvas", "Export the live map canvas as a high-DPI PNG for analysis or display."),
-    ("web_search", "Search the web via DuckDuckGo."),
-    ("web_fetch", "Fetch and parse content from a URL."),
-    # Geospatial tools (8)
-    ("export_webmap", "Export the current QGIS project as an interactive Leaflet.js web map."),
-    ("publish_geoserver", "Publish a vector or raster layer to a GeoServer REST endpoint."),
-    ("set_layer_style", "Apply visual styles (colormaps, RGB, graduated, categorized) to layers."),
-    ("multi_map_layout", "Create a single print-layout PDF with multiple map panels."),
-    ("save_map_theme", "Save the current QGIS map theme (layer visibility + renderer state)."),
-    ("load_map_theme", "Load a previously saved QGIS map theme."),
-    ("list_map_themes", "List all saved map themes in the current project."),
-    ("refresh_canvas", "Refresh the QGIS map canvas and all layers."),
-    # Graph query tools (4)
-    ("query_provenance", "Trace layer lineage: what produced it, what it was derived from."),
-    ("query_tool_chain", "Query what tools can follow a given tool in a processing pipeline."),
-    ("query_graph", "Query the project knowledge graph for spatial relationships and structure."),
-    ("query_spatial_relationships", "Query spatial relationships between layers (overlaps, contains, within, touches)."),
+    ("run_qgis_code", "Execute Python in the QGIS main thread with access to QGIS/PyQt6/numpy/pandas."),
+    ("get_project_context", "Snapshot layers, CRS, extents, field schemas, raster bands, and processing providers."),
+    ("capture_canvas", "Export the live map canvas as a PNG for analysis or display."),
 ]
+
+
+def _discover_tools(registry=None) -> list[tuple[str, str]]:
+    """Return (name, description) pairs from the live tool registry.
+
+    Accepts either a ToolRegistry instance (``list_tools``) or an iterable of
+    OpenAI-style tool dicts. Falls back to the static catalog if introspection
+    fails, so the dialog never crashes on startup.
+    """
+    try:
+        source = registry
+        if source is None:
+            from aery_plugin.tools import ToolRegistry
+            source = ToolRegistry(None, None)
+        if hasattr(source, "list_tools"):
+            raw = source.list_tools()
+        else:
+            raw = list(source)
+        rows: list[tuple[str, str]] = []
+        for item in raw:
+            fn = item.get("function", item) if isinstance(item, dict) else {}
+            name = str(fn.get("name", "")).strip()
+            if not name:
+                continue
+            desc = str(fn.get("description", "") or "").strip()
+            rows.append((name, desc or "No description provided."))
+        if rows:
+            return sorted(rows, key=lambda row: row[0])
+    except Exception:
+        pass
+    return list(REGISTERED_TOOLS)
 
 
 class ToolRegistryDialog(QDialog):
     """Tool registry dialog showing all registered agent tools."""
 
-    def __init__(self, parent: Optional[QWidget] = None, rpc=None):
+    def __init__(self, parent: Optional[QWidget] = None, rpc=None, registry=None):
         super().__init__(parent)
         self.setWindowTitle("GEOSPATIAL TOOL REGISTRY")
         self.setFixedSize(450, 580)
         self.setStyleSheet(f"background-color: {BG_BASE}; color: {TEXT_MAIN}; font-family: 'Public Sans';")
         self._build_ui()
-        self._populate(REGISTERED_TOOLS, source=f"Python agent ({len(REGISTERED_TOOLS)} tools)")
+        tools = _discover_tools(registry)
+        self._populate(tools, source=f"Live registry ({len(tools)} tools)")
 
     def _build_ui(self):
         layout = QVBoxLayout(self)

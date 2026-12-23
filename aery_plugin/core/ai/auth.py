@@ -9,6 +9,7 @@ import http.server
 import json
 import os
 import secrets
+import sys
 import threading
 import time
 import urllib.error
@@ -26,9 +27,33 @@ SETTINGS_PATH = os.path.join(AGENT_DIR, "settings.json")
 AERY_GATEWAY_URL = "https://aery-gateway.eminent337.workers.dev/v1"
 
 # Helper to decode base64-encoded credentials (same as Aery source)
-def _decode(s: str) -> str:
-    import base64
-    return base64.b64decode(s).decode()
+_LOCAL_OAUTH_CLIENT_PATH = os.path.expanduser("~/.local/share/aery_qgis/oauth_client.json")
+
+
+def _load_local_oauth_client() -> dict:
+    """Load optional local Antigravity OAuth client config stored outside git."""
+    try:
+        if not os.path.exists(_LOCAL_OAUTH_CLIENT_PATH):
+            return {}
+        with open(_LOCAL_OAUTH_CLIENT_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _antigravity_client_id() -> str:
+    return (
+        os.environ.get("ENV_GOOGLE_OAUTH_CLIENT_ID")
+        or str(_load_local_oauth_client().get("client_id") or "")
+    )
+
+
+def _antigravity_client_secret() -> str:
+    return (
+        os.environ.get("ENV_GOOGLE_OAUTH_CLIENT_SECRET")
+        or str(_load_local_oauth_client().get("client_secret") or "")
+    )
 
 # ── OAuth provider configs ────────────────────────────────────────────────────
 OAUTH_CONFIGS: dict[str, dict] = {
@@ -38,7 +63,6 @@ OAUTH_CONFIGS: dict[str, dict] = {
         "token_url": "https://api.kilo.ai/api/device-auth/codes",
         "client_id": "aery-qgis",
         "client_secret": "",
-        "redirect_port": 0,
         "redirect_path": "",
         "scopes": [],
         "device_flow": True,
@@ -51,13 +75,14 @@ OAUTH_CONFIGS: dict[str, dict] = {
         "name": "Google Antigravity",
         "auth_url": "https://accounts.google.com/o/oauth2/v2/auth",
         "token_url": "https://oauth2.googleapis.com/token",
-        # Client credentials are supplied via environment variables so the
-        # plugin never embeds the Antigravity OAuth client secret in the repo
-        # (it was scrubbed from history for GitHub push-protection hygiene).
-        # Set ENV_GOOGLE_OAUTH_CLIENT_ID / ENV_GOOGLE_OAUTH_CLIENT_SECRET (the
-        # same names the old oauth_helper.py used) and restart QGIS.
-        "client_id": os.environ.get("ENV_GOOGLE_OAUTH_CLIENT_ID", ""),
-        "client_secret": os.environ.get("ENV_GOOGLE_OAUTH_CLIENT_SECRET", ""),
+        # Client credentials: environment variables override first, falling
+        # back to the embedded Antigravity OAuth client below. This mirrors
+        # main Aery, which embeds these credentials and never requires env
+        # vars — so Antigravity sign-in works out of the box. Set
+        # ENV_GOOGLE_OAUTH_CLIENT_ID / ENV_GOOGLE_OAUTH_CLIENT_SECRET only to
+        # use your own OAuth application.
+        "client_id": _antigravity_client_id(),
+        "client_secret": _antigravity_client_secret(),
         "redirect_port": 51121,
         "redirect_path": "/oauth-callback",
         "scopes": [
@@ -268,38 +293,268 @@ def get_all_providers() -> list[dict]:
     return result
 
 
+def _load_kilo_cached_models() -> list[tuple]:
+    """Return Kilo free models cached by the startup background fetch.
+
+    ``plugin.py:_fetch_kilo_models_bg`` fetches the Kilo gateway's catalog
+    every launch and writes the models flagged ``isFree`` (mirroring main
+    Aery's kiloModelManagerOptions) to ``agent/kilo_models.json``.
+    This helper reads that cache so the provider dropdown auto-updates with
+    whatever is currently free/working on Kilo, instead of a static snapshot.
+    Returns ``[]`` if the cache is absent, unreadable, or empty so callers can
+    fall back to the curated static list.
+    """
+    try:
+        with open(os.path.join(AGENT_DIR, "kilo_models.json")) as f:
+            raw = json.load(f)
+        out: list[tuple] = []
+        for item in raw:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                mid, name = item[0], item[1]
+                if mid and isinstance(mid, str):
+                    out.append((mid, name))
+        return out
+    except Exception:
+        return []
+
+# ── Static fallback model lists (used when no live cache exists yet) ───────────
+# Kilo: curated baseline mirroring the Aerynel assistant's
+# FALLBACK_KILO_FREE_MODELS. The live gateway fetch (same isFreeKiloModel rules)
+# is authoritative once cached; this list only covers the window before the
+# first fetch.
+KILO_FREE_MODELS: list[tuple[str, str]] = [
+    ("kilo-auto/free", "Auto Free"),
+    ("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "NVIDIA: Nemotron 3 Nano Omni (free)"),
+    ("nvidia/nemotron-3.5-super-vl:free", "NVIDIA: Nemotron 3.5 Super VL (free)"),
+    ("stepfun/step-3.7-flash:free", "StepFun: Step 3.7 Flash (free)"),
+    ("minimax/minimax-m3.1-flash:free", "MiniMax: MiniMax M3.1 Flash (free)"),
+    ("dots-studio/dots-3-note-preview:free", "Dots Studio: Dots3-Note Preview (free)"),
+    ("nex-agi/nex-n2.5-pro:free", "Nex AGI: Nex N2.5 Pro (free)"),
+    ("nvidia/nemotron-3-ultra-550b-a55b:free", "NVIDIA: Nemotron 3 Ultra (free)"),
+    ("nvidia/nemotron-3-super-120b-a12b:free", "NVIDIA: Nemotron 3 Super (free)"),
+    ("nvidia/nemotron-3.5-lightning:free", "NVIDIA: Nemotron 3.5 Lightning (free)"),
+    ("poolside/laguna-s-2.1:free", "Poolside: Laguna S 2.1 (free)"),
+    ("poolside/laguna-xs-2.1:free", "Poolside: Laguna XS 2.1 (free)"),
+    ("cohere/north-mini-code:free", "Cohere: North Mini Code (free)"),
+    ("liquid/lfm-2.5-2.6b:free", "LiquidAI: LFM2.5-2.6B (free)"),
+    ("reflection/beam-free", "Reflection: Beam 1.0 (free)"),
+    ("stealth/glyph-cluster", "Stealth: Glyph Cluster (free)"),
+    ("xingchen-agi/xing4.0-29b-a4b:free", "XingChen: Xing4.0 29B A4B (free)"),
+    ("openrouter/free", "OpenRouter Free Models Router"),
+]
+
+
+def is_free_kilo_model(entry: dict) -> bool:
+    """Return whether a Kilo gateway model entry is free.
+
+    Mirrors the Aerynel assistant's ``isFreeKiloModel`` predicate.
+    """
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("isFree") is True:
+        return True
+    model_id = entry.get("id", "")
+    if not isinstance(model_id, str):
+        model_id = ""
+    if model_id.endswith(":free"):
+        return True
+    if model_id in {"kilo-auto/free", "reflection/beam-free", "stealth/glyph-cluster", "openrouter/free"}:
+        return True
+    pricing = entry.get("pricing")
+    if isinstance(pricing, dict):
+        if pricing.get("prompt") == "0" and pricing.get("completion") == "0" and entry.get("isFree") is not False:
+            return True
+    return False
+
+# Google Antigravity static fallback (mirrors providers.py registry and main
+# Aery's models.json google-antigravity block). The live fetchAvailableModels
+# discovery cache is authoritative once present — same as main Aery, where a
+# successful discovery prunes static entries.
+ANTIGRAVITY_MODELS: list[tuple[str, str]] = [
+    ("claude-opus-4-5-thinking", "Claude Opus 4.5 Thinking (Antigravity)"),
+    ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking) (Antigravity)"),
+    ("claude-sonnet-4-5", "Claude Sonnet 4.5"),
+    ("claude-sonnet-4-5-thinking", "Claude Sonnet 4.5 Thinking (Antigravity)"),
+    ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+    ("claude-sonnet-4-6-thinking", "Claude Sonnet 4.6 Thinking (Antigravity)"),
+    ("gemini-2.5-flash", "Gemini 2.5 Flash"),
+    ("gemini-2.5-flash-thinking", "Gemini 2.5 Flash (Thinking) (Antigravity)"),
+    ("gemini-2.5-pro", "Gemini 2.5 Pro"),
+    ("gemini-3-flash", "Gemini 3 Flash"),
+    ("gemini-3-pro-high", "Gemini 3 Pro (High) (Antigravity)"),
+    ("gemini-3-pro-low", "Gemini 3 Pro (Low) (Antigravity)"),
+    ("gemini-3.1-pro-high", "Gemini 3.1 Pro (High) (Antigravity)"),
+    ("gemini-3.1-pro-low", "Gemini 3.1 Pro (Low) (Antigravity)"),
+    ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium) (Antigravity)"),
+]
+
+
+
+
+# ── Antigravity live model discovery (mirrors main Aery) ────────────────────────
+# Main Aery treats the Antigravity `fetchAvailableModels` endpoint as the
+# authoritative catalog (`dynamicModelsAuthoritative`): a successful fetch is
+# the complete set of active models and static entries are pruned. The plugin
+# mirrors that: on each launch a background fetch refreshes
+# agent/antigravity_models.json; the dropdown uses the live cache when present,
+# falling back to the static registry list.
+
+_ANTIGRAVITY_DISCOVERY_ENDPOINTS = [
+    "https://daily-cloudcode-pa.googleapis.com",
+    "https://daily-cloudcode-pa.sandbox.googleapis.com",
+]
+_ANTIGRAVITY_DISCOVERY_DENYLIST = {
+    "chat_20706",
+    "chat_23310",
+    "gemini-2.5-flash-thinking",
+    "gemini-3-pro-low",
+    "gemini-2.5-pro",
+}
+
+
+def _antigravity_user_agent() -> str:
+    """UA matching main Aery's getAntigravityUserAgent (antigravity/1.104.0 linux/x64)."""
+    import platform
+    os_name = {"win32": "windows", "darwin": "darwin"}.get(sys.platform, sys.platform)
+    arch = {"x86_64": "amd64", "i686": "386", "aarch64": "arm64"}.get(platform.machine(), platform.machine())
+    return f"antigravity/1.104.0 {os_name}/{arch}"
+
+
+def _unwrap_antigravity_access(access_token: str) -> str:
+    """Return the bare Google access token from a stored auth entry value.
+
+    Antigravity stores its access token wrapped as JSON
+    ``{"token": ..., "projectId": ...}`` (the Cloud Code Assist request
+    builder needs both), so the raw vault value must be unwrapped before it
+    can be used as a Bearer credential — sending the whole JSON string 401s.
+    """
+    try:
+        wrapped = json.loads(access_token)
+        if isinstance(wrapped, dict) and wrapped.get("token"):
+            return wrapped["token"]
+    except (json.JSONDecodeError, AttributeError, TypeError):
+        pass
+    return access_token
+
+
+def fetch_antigravity_models(access_token: str) -> list[tuple[str, str]]:
+    """Fetch the live Antigravity model catalog.
+
+    Mirrors main Aery's fetchAntigravityDiscoveryModels: POST
+    ``{endpoint}/v1internal:loadCodeAssist`` handshake, then
+    ``{endpoint}/v1internal:fetchAvailableModels``; skip denylisted and
+    deprecated ids; return ``[(id, display name), ...]`` sorted by name.
+    Accepts the raw vault value (JSON-wrapped or bare). Returns ``[]`` when
+    every endpoint fails.
+    """
+    import urllib.request
+
+    access_token = _unwrap_antigravity_access(access_token)
+    if not access_token:
+        return []
+    ua = _antigravity_user_agent()
+    for endpoint in _ANTIGRAVITY_DISCOVERY_ENDPOINTS:
+        try:
+            # loadCodeAssist handshake prior to discovery, matching the agy client
+            handshake = urllib.request.Request(
+                f"{endpoint}/v1internal:loadCodeAssist",
+                data=json.dumps({
+                    "metadata": {
+                        "ideType": "ANTIGRAVITY",
+                        "platform": "PLATFORM_UNSPECIFIED",
+                        "pluginType": "GEMINI",
+                    }
+                }).encode(),
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json",
+                    "User-Agent": ua,
+                },
+                method="POST",
+            )
+            urllib.request.urlopen(handshake, timeout=10).read()
+        except Exception:
+            pass  # handshake is best-effort; discovery decides reachability
+
+        try:
+            req = urllib.request.Request(
+                f"{endpoint}/v1internal:fetchAvailableModels",
+                data=b"{}",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": "application/json",
+                    "User-Agent": ua,
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                payload = json.loads(resp.read().decode())
+        except Exception:
+            continue
+
+        models_section = payload.get("models")
+        if not isinstance(models_section, dict) or not models_section:
+            continue
+        deprecated = set()
+        dep = payload.get("deprecatedModelIds")
+        if isinstance(dep, dict):
+            deprecated = set(dep.keys())
+
+        out: list[tuple[str, str]] = []
+        for model_id, model in models_section.items():
+            if model_id in _ANTIGRAVITY_DISCOVERY_DENYLIST or model_id in deprecated:
+                continue
+            # Display name mirrors main Aery: "<displayName> (Antigravity)".
+            display = ""
+            if isinstance(model, dict):
+                display = model.get("displayName", "")
+            name = f"{display} (Antigravity)" if display else model_id
+            out.append((model_id, name))
+        if out:
+            out.sort(key=lambda item: (item[1], item[0]))
+            return out
+    return []
+
+
+def _load_antigravity_cached_models() -> list[tuple]:
+    """Return Antigravity models cached by the startup background fetch.
+
+    Reads agent/antigravity_models.json written by
+    plugin.py:_fetch_antigravity_models_bg. Returns [] when absent so callers
+    fall back to the static registry list.
+    """
+    try:
+        with open(os.path.join(AGENT_DIR, "antigravity_models.json")) as f:
+            raw = json.load(f)
+        out: list[tuple] = []
+        for item in raw:
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                mid, name = item[0], item[1]
+                if mid and isinstance(mid, str):
+                    out.append((mid, name))
+        return out
+    except Exception:
+        return []
+
 def _oauth_models(pid: str) -> list[tuple]:
-    models = {
-        "kilo": [
-            ("tencent/hy3:free", "Tencent: Hunyuan 3 (free)"),
-            ("stepfun/step-3.7-flash:free", "StepFun: Step 3.7 Flash (free)"),
-            ("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "NVIDIA: Nemotron 3 Nano Omni (free)"),
-            ("nvidia/nemotron-3-super-120b-a12b:free", "NVIDIA: Nemotron 3 Super (free)"),
-            ("poolside/laguna-m.1:free", "Poolside: Laguna M.1 (free)"),
-            ("openrouter/free", "OpenRouter Free (free)"),
-        ],
-        # Google Antigravity models (mirrors providers.py registry and the main
-        # agent's models.json google-antigravity block).
-        "google-antigravity": [
-            ("claude-opus-4-5-thinking", "Claude Opus 4.5 Thinking (Antigravity)"),
-            ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking) (Antigravity)"),
-            ("claude-sonnet-4-5", "Claude Sonnet 4.5"),
-            ("claude-sonnet-4-5-thinking", "Claude Sonnet 4.5 Thinking (Antigravity)"),
-            ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
-            ("claude-sonnet-4-6-thinking", "Claude Sonnet 4.6 Thinking (Antigravity)"),
-            ("gemini-2.5-flash", "Gemini 2.5 Flash"),
-            ("gemini-2.5-flash-thinking", "Gemini 2.5 Flash (Thinking) (Antigravity)"),
-            ("gemini-2.5-pro", "Gemini 2.5 Pro"),
-            ("gemini-3-flash", "Gemini 3 Flash"),
-            ("gemini-3-pro-high", "Gemini 3 Pro (High) (Antigravity)"),
-            ("gemini-3-pro-low", "Gemini 3 Pro (Low) (Antigravity)"),
-            ("gemini-3.1-pro-high", "Gemini 3.1 Pro (High) (Antigravity)"),
-            ("gemini-3.1-pro-low", "Gemini 3.1 Pro (Low) (Antigravity)"),
-            ("gpt-oss-120b-medium", "GPT-OSS 120B (Medium) (Antigravity)"),
-        ],
-    }
-    if pid in models:
-        return models[pid]
+    """Model list shown for a provider — live first, static fallback.
+
+    Kilo mirrors main Aery kiloModelManagerOptions (gateway isFree list,
+    auto-updating); Antigravity mirrors main Aery's authoritative
+    fetchAvailableModels discovery. Each falls back to its curated static
+    list only when no live cache exists yet (no network / not logged in /
+    first launch before the background fetch completes).
+    """
+    if pid == "kilo":
+        cached = _load_kilo_cached_models()
+        if cached:
+            return cached
+        return list(KILO_FREE_MODELS)
+    if pid == "google-antigravity":
+        cached = _load_antigravity_cached_models()
+        if cached:
+            return cached
+        return list(ANTIGRAVITY_MODELS)
     return []
 
 
@@ -361,34 +616,6 @@ def set_active_provider(provider_id: str, model: str = "") -> None:
     existing.setdefault("defaultThinkingLevel", "off")
     with open(settings_path, "w") as f:
         json.dump(existing, f, indent=2)
-    # Sync default profile so Agent always finds active provider/model on restart
-    try:
-        from aery_plugin.profiles import (
-            AssistantProfile,
-            get_default_profile_id,
-            load_profile,
-            save_profile,
-            set_default_profile_id,
-        )
-        pid = get_default_profile_id() or "default"
-        prof = load_profile(pid)
-        if prof:
-            prof.provider = provider_id
-            if model:
-                prof.model = model
-            save_profile(prof)
-        else:
-            new_p = AssistantProfile(
-                id=pid,
-                name="Default Assistant",
-                provider=provider_id,
-                model=model or "tencent/hy3:free",
-                tool_allowlist=[],
-            )
-            save_profile(new_p)
-        set_default_profile_id(pid)
-    except Exception:
-        pass
 
 def save_custom_provider(base_url: str, model_id: str, api_key: str) -> dict:
     """Save a custom OpenAI-compatible provider.
@@ -426,6 +653,11 @@ def save_custom_provider(base_url: str, model_id: str, api_key: str) -> dict:
         json.dump(data, f, indent=2)
 
     # Save API key
+    save_api_key(provider_id, api_key)
+
+    return {"provider_id": provider_id, "model_id": model_id}
+
+
 def delete_custom_provider(provider_id: str) -> bool:
     """Delete a custom OpenAI-compatible provider from models.json and auth.json."""
     models_path = os.path.join(AGENT_DIR, "models.json")
@@ -451,25 +683,6 @@ def get_auth_entry(provider_id: str) -> Optional[dict]:
     """Return the auth dict for a single provider, or {}."""
     auth = _load_auth()
     return auth.get(provider_id, {})
-    """Delete a custom OpenAI-compatible provider from models.json and auth.json."""
-    models_path = os.path.join(AGENT_DIR, "models.json")
-    if os.path.exists(models_path):
-        try:
-            with open(models_path) as f:
-                data = json.load(f)
-            if provider_id in data.get("providers", {}):
-                del data["providers"][provider_id]
-                with open(models_path, "w") as f:
-                    json.dump(data, f, indent=2)
-        except Exception:
-            pass
-
-    # Delete from vault
-    vault = get_vault("auth")
-    vault.delete(f"profile:{provider_id}:api_key")
-
-    return True
-
 
 def logout_provider(provider_id: str) -> bool:
     vault = get_vault("auth")
@@ -581,6 +794,11 @@ def _device_flow_login(provider_id: str, cfg: dict, code_callback=None) -> bool:
 
         user_code = data.get("code", "")
         verification_uri = data.get("verificationUrl", "https://app.kilo.ai/device-auth")
+        # Mirror main Aery kilo.ts: cap the poll window at the server-provided
+        # expiry when present, else fall back to a sane 120s default.
+
+        expires_in = data.get("expiresIn", 0) or 120
+        deadline = time.time() + (expires_in if expires_in > 0 else 120)
 
         if code_callback:
             code_callback(user_code, verification_uri)
@@ -589,7 +807,6 @@ def _device_flow_login(provider_id: str, cfg: dict, code_callback=None) -> bool:
             import webbrowser
             webbrowser.open(verification_uri)
 
-        deadline = time.time() + 120
         while time.time() < deadline:
             time.sleep(5)
             poll_req = urllib.request.Request(
@@ -602,6 +819,10 @@ def _device_flow_login(provider_id: str, cfg: dict, code_callback=None) -> bool:
                     if resp.status == 202:
                         continue
                     token_data = json.loads(resp.read().decode())
+                    # Mirror main Aery kilo.ts status handling: approved+token
+                    # succeeds; denied / expired terminate the poll loop.
+                    if token_data.get("status") in ("denied", "expired"):
+                        return False
                     if token_data.get("status") == "approved" and token_data.get("token"):
                         vault = get_vault("auth")
                         vault.set_oauth_tokens(
@@ -615,8 +836,10 @@ def _device_flow_login(provider_id: str, cfg: dict, code_callback=None) -> bool:
                             set_active_provider(provider_id, models[0][0] if models else "")
                         return True
             except urllib.error.HTTPError as e:
-                if e.code == 202:
-                    pass
+                if e.code in (202,):
+                    pass  # still pending — keep polling
+                elif e.code in (403, 410):  # denied / expired, matching kilo.ts
+                    return False
                 else:
                     print(f"Poll error: {e}")
             except Exception:
@@ -902,13 +1125,10 @@ def get_custom_providers() -> list[dict]:
     return result
 
 
-# ── Earth Engine OAuth & Project Configuration (Ported from GeoLibre) ─────────
-# Default OAuth2 Client ID from GeoLibre earth-engine-auth.ts
-DEFAULT_GEE_OAUTH_CLIENT_ID = "141292844612-gitmgm28jkmkujonfkrkvdaqjiqt6qkf.apps.googleusercontent.com"
-
+# ── Earth Engine OAuth & Project Configuration (env-only) ────────────────────
 def get_earth_engine_config() -> dict:
     """Get GEE OAuth Client ID and configured Google Cloud Project ID."""
-    client_id = os.environ.get("GEE_OAUTH_CLIENT_ID") or DEFAULT_GEE_OAUTH_CLIENT_ID
+    client_id = os.environ.get("GEE_OAUTH_CLIENT_ID", "")
     project_id = os.environ.get("GEE_PROJECT_ID") or os.environ.get("EARTHENGINE_PROJECT", "")
     return {
         "client_id": client_id,

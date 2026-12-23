@@ -234,6 +234,23 @@ def _serialize_algorithm(
     alg, include_parameters: bool = False
 ) -> dict[str, Any]:
     """Convert a QgsProcessingAlgorithm into a JSON-friendly dict."""
+    # QGIS 4 / PyQt6 note: helpUrl() and shortHelpString() are exposed on
+    # QgsProcessingAlgorithm. shortHelpString() is the maintained per-algorithm
+    # manual blurb (what showing the algorithm's Help/Help in the toolbox shows).
+    short_help = ""
+    try:
+        if hasattr(alg, "shortHelpString"):
+            sh = alg.shortHelpString()
+            short_help = sh.strip() if sh else ""
+    except Exception:
+        short_help = ""
+    help_url = ""
+    try:
+        if hasattr(alg, "helpUrl"):
+            hu = alg.helpUrl()
+            help_url = hu.strip() if hu else ""
+    except Exception:
+        help_url = ""
     info = {
         "id": alg.id(),
         "name": alg.displayName(),
@@ -241,6 +258,11 @@ def _serialize_algorithm(
         "description": alg.shortDescription() or "",
         "can_execute": alg.canExecute() if hasattr(alg, "canExecute") else True,
     }
+    # Manual/help text — capped to keep prompt payloads lean.
+    if short_help:
+        info["short_help"] = short_help[:2000] + ("..." if len(short_help) > 2000 else "")
+    if help_url:
+        info["help_url"] = help_url
 
     if include_parameters:
         try:
@@ -275,6 +297,54 @@ def _serialize_algorithm(
         info["output_parameters"] = outputs
 
     return info
+
+
+def get_algorithm_manual(algorithm_id: str, max_chars: int = 2000) -> dict[str, str]:
+    """Return the QGIS manual/help text for a processing algorithm.
+
+    Pulls the algorithm's ``shortHelpString`` (its help/Help blurb in the
+    Processing toolbox) and ``helpUrl`` (link to the online user-manual page)
+    straight from the installed QGIS registry, so the agent can consult the
+    manual for the tool it is about to run.
+
+    Returns a dict with zero or more of: short_help, help_url. Never raises:
+    lookup/serialization failures produce an empty dict.
+    """
+    if not algorithm_id:
+        return {}
+    try:
+        from qgis.core import QgsApplication
+        _ensure_processing_initialized()
+        registry = QgsApplication.processingRegistry()
+        if registry is None:
+            return {}
+        alg = registry.algorithmById(algorithm_id)
+        if alg is None:
+            return {}
+        return _extract_manual_fields(alg, max_chars=max_chars)
+    except Exception:
+        return {}
+
+
+def _extract_manual_fields(alg, max_chars: int = 2000) -> dict[str, str]:
+    """Extract short_help/help_url from an algorithm object directly."""
+    result: dict[str, str] = {}
+    try:
+        if hasattr(alg, "shortHelpString"):
+            sh = alg.shortHelpString()
+            if sh:
+                sh = sh.strip()
+                result["short_help"] = sh[:max_chars] + ("..." if len(sh) > max_chars else "")
+    except Exception:
+        pass
+    try:
+        if hasattr(alg, "helpUrl"):
+            hu = alg.helpUrl()
+            if hu:
+                result["help_url"] = hu.strip()
+    except Exception:
+        pass
+    return result
 
 
 # Tools exposed to the agent — follows the same format as GEOSPATIAL_TOOLS
@@ -968,13 +1038,47 @@ def chain_processing_algorithms(
                     return str(vals[0]) if vals else f"__STEP_{step_num}_NO_OUTPUT__"
             return match.group(0)
 
-        # Convert params dict to string for regex replacement, then back
-        params_str = _json.dumps(params)
-        params_str = _re.sub(r'\{([^}]+)\}', _resolve_ref, params_str)
+        # Resolve {step_N} / {prev} references per value. Non-string values
+        # (e.g. a live QgsVectorLayer passed as INPUT) pass through untouched —
+        # the old JSON round-trip crashed on them.
+        def _resolve_value(val):
+            if isinstance(val, str):
+                return _re.sub(r'\{([^}]+)\}', _resolve_ref, val)
+            if isinstance(val, list):
+                return [_resolve_value(v) for v in val]
+            if isinstance(val, dict):
+                return {k: _resolve_value(v) for k, v in val.items()}
+            return val
+
         try:
-            resolved_params = _json.loads(params_str)
-        except (_json.JSONDecodeError, TypeError):
-            errors.append({"step": i, "error": f"Failed to resolve parameter references in step {i}: {params_str}"})
+            resolved_params = {k: _resolve_value(v) for k, v in params.items()}
+        except Exception as e:
+            errors.append({"step": i, "error": f"Failed to resolve parameter references in step {i}: {e}"})
+            if not continue_on_error:
+                break
+            continue
+        # Fail fast on visibly unresolved references instead of feeding
+        # sentinels into processing.run, which reports a confusing downstream
+        # "Could not load source layer for INPUT: __STEP_N_... not found".
+        unresolved = [
+            v for v in resolved_params.values()
+            if isinstance(v, str) and "__" in v and (
+                v.startswith("__UNRESOLVED_")
+                or v.startswith("__STEP_")
+                or v.startswith("__NO_")
+                or v.startswith("__INVALID_STEP_")
+            )
+        ]
+        if unresolved:
+            errors.append({
+                "step": i,
+                "algorithm": algorithm_id,
+                "error": (
+                    f"Unresolved step reference(s) in step {i} parameters: "
+                    f"{', '.join(unresolved)}. Check the referenced step number "
+                    f"and output name (e.g. {{step_0}} or {{step_0.OUTPUT}})."
+                ),
+            })
             if not continue_on_error:
                 break
             continue
@@ -989,30 +1093,55 @@ def chain_processing_algorithms(
                 raise ValueError(f"Algorithm '{algorithm_id}' not found in processing registry.")
 
             feedback = QgsProcessingFeedback()
+            # Default unset destination parameters to temporary outputs, the
+            # same way the executor's task runner now does — otherwise
+            # 'native:buffer' etc. fail with "Could not create destination
+            # layer for OUTPUT: no value specified for parameter".
+            try:
+                for dest in alg.destinationParameterDefinitions():
+                    if resolved_params.get(dest.name(), None) is None:
+                        resolved_params[dest.name()] = "TEMPORARY_OUTPUT"
+            except Exception:
+                pass
             raw_result = _processing.run(algorithm_id, resolved_params, feedback=feedback)
 
-            # Summarize the result
+            # Summarize the result for the response, and collect raw resolvable
+            # values for later steps' {step_N} references.
             result_summary = {}
+            resolvable_outputs = {}
             if isinstance(raw_result, dict):
                 for key, val in raw_result.items():
                     if hasattr(val, "id") and hasattr(val, "name"):
+                        lyr = val
+                        # Register in the project so later steps (and the
+                        # agent) can resolve the layer by ID afterwards.
+                        try:
+                            from qgis.core import QgsProject as _QgsProject
+                            if _QgsProject.instance().mapLayer(lyr.id()) is None:
+                                _QgsProject.instance().addMapLayer(lyr)
+                        except Exception:
+                            pass
                         result_summary[key] = {
                             "kind": "layer",
-                            "id": val.id(),
-                            "name": val.name(),
-                            "type": type(val).__name__,
+                            "id": lyr.id(),
+                            "name": lyr.name(),
+                            "type": type(lyr).__name__,
                         }
-                        if hasattr(val, "featureCount"):
+                        if hasattr(lyr, "featureCount"):
                             try:
-                                result_summary[key]["feature_count"] = val.featureCount()
+                                result_summary[key]["feature_count"] = lyr.featureCount()
                             except Exception:
                                 pass
+                        # Raw, machine-resolvable value for {step_N} refs.
+                        resolvable_outputs[key] = lyr.id()
                     elif isinstance(val, (str, int, float, bool)) or val is None:
                         result_summary[key] = val
+                        resolvable_outputs[key] = val
                     else:
                         result_summary[key] = str(val)
+                        resolvable_outputs[key] = str(val)
 
-            step_outputs.append(result_summary)
+            step_outputs.append(resolvable_outputs)
             results.append({
                 "step": i,
                 "algorithm": algorithm_id,

@@ -60,8 +60,15 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
     (
         "import_error",
         re.compile(r"^ImportError:\s+(?:cannot\s+import\s+name\s+)'?([^'\s]+)'?"),
-        "Cannot import {0}. This module/class may not be available in QGIS's "
-        "Python environment or may need to be added to the preloaded globals.",
+        "Cannot import {0}. If the error reads \"cannot import name X from "
+        "'qgis.core'\", the symbol is a PyQt6 type, not a QGIS one — Qt, "
+        "QMetaType, QVariant and QFont come from PyQt6.QtCore, and QColor from "
+        "PyQt6.QtGui. Never `from qgis.core import QMetaType`. Otherwise "
+        "verify the class exists in this QGIS version's API (PyQGIS docs). "
+        "Known QGIS 4 / PyQt6 gotchas: QgsSymbolLayerList and "
+        "QgsSymbolLayerV2 do NOT exist — use QgsFillSymbol/QgsLineSymbol/"
+        "QgsMarkerSymbol.createSimple. Check discovery/help for the correct "
+        "symbol name before importing.",
     ),
     (
         "sandbox_violation",
@@ -71,12 +78,27 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
         "run_python_script) for unrestricted Python.",
     ),
     (
+        "execution_timeout",
+        re.compile(r"^(?:RuntimeError:\s+)?QGIS execution timed out after (\d+)s"),
+        "Execution exceeded the {0}s deadline. The operation is too heavy to "
+        "run whole: for remote rasters (COG over /vsicurl/, Azure/S3), "
+        "constrain the region before processing — pass TARGET_EXTENT to "
+        "gdal:warpreproject, clip to the area of interest first, or load a "
+        "smaller COG overview. For heavy vector layers, add a spatial or "
+        "attribute filter before the operation. Then retry the smaller job.",
+    ),
+    (
         "algorithm_failed",
         re.compile(r"^RuntimeError:\s+Algorithm\s+'([^']+)'\s+failed"),
-        "Algorithm {0} failed. Common causes: (1) wrong parameter types — pass "
-        "numbers as 150.0 not '150'; (2) 'OUTPUT' must be 'TEMPORARY_OUTPUT' for "
-        "memory layers, never 'memory:'; (3) layer reference needs to be "
-        "resolved from name/ID.",
+        "Algorithm {0} failed. Consult the QGIS manual for this algorithm "
+        "(its Help/Help in the Processing toolbox, or the online user-manual "
+        "page for the installed QGIS version) before retrying. Common causes: "
+        "(1) wrong parameter types — pass numbers as 150.0 not '150'; (2) "
+        "'OUTPUT' must be 'TEMPORARY_OUTPUT' for memory layers, never "
+        "'memory:'; (3) layer reference needs to be resolved from name/ID; "
+        "(4) the algorithm's own wrapper may be unreliable in this QGIS "
+        "version — check quickosm:* / native:* implementation, e.g. missing "
+        "self. on an internal helper.",
     ),
 ]
 

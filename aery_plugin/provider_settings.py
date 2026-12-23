@@ -515,9 +515,7 @@ class SessionSwitcherDialog(QDialog):
             info_col.addWidget(meta)
             row_lay.addLayout(info_col, 1)
 
-            if is_active:
-                self._list_lay.addWidget(row)
-            else:
+            if not is_active:
                 resume_btn = QPushButton("Resume")
                 resume_btn.setFixedHeight(22)
                 resume_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -528,7 +526,17 @@ class SessionSwitcherDialog(QDialog):
                 )
                 resume_btn.clicked.connect(lambda _, sid=s_id: self._switch_to_session(sid))
                 row_lay.addWidget(resume_btn)
-                self._list_lay.addWidget(row)
+            delete_btn = QPushButton("Delete")
+            delete_btn.setFixedHeight(22)
+            delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            delete_btn.setStyleSheet(
+                f"QPushButton {{ background: transparent; color: {TEXT_MUTED}; border: 1px solid {BORDER};"
+                f" border-radius: 4px; font-size: 10px; font-weight: 600; padding: 0 6px; }}"
+                f" QPushButton:hover {{ background: rgba(248, 81, 73, 0.15); color: {DANGER}; border-color: {DANGER}; }}"
+            )
+            delete_btn.clicked.connect(lambda _, sid=s_id: self._delete_session(sid))
+            row_lay.addWidget(delete_btn)
+            self._list_lay.addWidget(row)
 
         self._list_lay.addStretch()
 
@@ -545,6 +553,46 @@ class SessionSwitcherDialog(QDialog):
             return
         self.session_switched.emit(session_id)
         self.accept()
+
+    def _delete_session(self, session_id: str) -> None:
+        """Delete a saved session after user confirmation and refresh the list."""
+        if not self._project_dir:
+            QMessageBox.warning(self, "Error", "Project directory unavailable.")
+            return
+
+        reply = QMessageBox.question(
+            self,
+            "Delete Session",
+            "Are you sure you want to delete this conversation session? "
+            "This cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+
+        try:
+            from aery_plugin.session import delete_session
+            deleted = delete_session(self._project_dir, session_id)
+        except Exception as e:
+            QMessageBox.warning(self, "Error", f"Could not delete session: {e}")
+            return
+
+        if not deleted:
+            QMessageBox.warning(self, "Error", "Could not delete session: file not found.")
+            return
+
+        # If the deleted session is the active one, start a fresh session so the
+        # agent does not keep pointing at a removed conversation.
+        agent = self._agent
+        if agent is not None and getattr(agent, "_session_id", None) == session_id:
+            try:
+                agent.start_session(self._project_dir)
+                self.session_switched.emit(agent._session_id)
+            except Exception as e:
+                QMessageBox.warning(self, "Error", f"Could not start a new session: {e}")
+
+        self._populate_sessions()
 
     def _create_new_session(self) -> None:
         """Start a fresh persisted session for this project."""

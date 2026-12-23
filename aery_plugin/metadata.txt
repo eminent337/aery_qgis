@@ -1,15 +1,14 @@
 [general]
 name=Aery
-qgisMinimumVersion=3.28
+qgisMinimumVersion=4.0
 qgisMaximumVersion=4.99
-description=AI coding agent for geospatial work
-about=Embeds the Aery AI agent inside QGIS. Perform geospatial operations through natural language.
+description=Floating GeoAI assistant capsule for QGIS (Aerynel-style HUD)
 author=Aryee
 email=
-version=1.1.2
+version=2.0.0
 experimental=True
 icon=resources/icons/aery.svg
-tags=ai,agent,automation,geospatial,processing
+tags=ai,agent,automation,geospatial,processing,geoai
 homepage=https://github.com/eminent337/aery
 tracker=https://github.com/eminent337/aery/issues
 repository=https://github.com/eminent337/aery

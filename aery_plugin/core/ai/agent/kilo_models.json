@@ -1,35 +1,43 @@
 [
   [
-    "stepfun/step-3.7-flash:free",
-    "StepFun: Step 3.7 Flash (free)"
+    "kilo-auto/free",
+    "Auto Free"
   ],
   [
-    "poolside/laguna-s-2.1:free",
-    "Poolside: Laguna S 2.1 (free)"
+    "upstage/solar-mini-4-5-free",
+    "Upstage: Solar Mini 4.5 (free)"
   ],
   [
-    "tencent/hy3:free",
-    "Tencent: Hy3 (free)"
+    "prime-intellect/intellect-4:free",
+    "Prime Intellect: INTELLECT-4 (free)"
   ],
   [
-    "dots-studio/dots-3-note-preview:free",
-    "Dots Studio: Dots3-Note Preview (free)"
+    "~recursive/flint-latest:free",
+    "Recursive: Flint Latest (free)"
+  ],
+  [
+    "recursive/flint-v1.1:free",
+    "Recursive: Flint 1.1 (free)"
+  ],
+  [
+    "scaledown/toolcall:free",
+    "ScaleDown: Toolcall (free)"
+  ],
+  [
+    "liquid/lfm-3-1.7b:free",
+    "LiquidAI: LFM3-1.7B (free)"
+  ],
+  [
+    "particle-ai/particle-1:free",
+    "Particle AI: Particle-1 (free)"
+  ],
+  [
+    "nvidia/nemotron-3.5-super-vl:free",
+    "NVIDIA: Nemotron 3.5 Super VL (free)"
   ],
   [
     "nvidia/nemotron-3.5-lightning:free",
     "NVIDIA: Nemotron 3.5 Lightning (free)"
-  ],
-  [
-    "poolside/laguna-xs-2.1:free",
-    "Poolside: Laguna XS 2.1 (free)"
-  ],
-  [
-    "cohere/north-mini-code:free",
-    "Cohere: North Mini Code (free)"
-  ],
-  [
-    "nvidia/nemotron-3.5-content-safety:free",
-    "NVIDIA: Nemotron 3.5 Content Safety (free)"
   ],
   [
     "nvidia/nemotron-3-ultra-550b-a55b:free",
@@ -40,11 +48,15 @@
     "NVIDIA: Nemotron 3 Nano Omni (free)"
   ],
   [
-    "nvidia/nemotron-3-super-120b-a12b:free",
-    "NVIDIA: Nemotron 3 Super (free)"
-  ],
-  [
     "openrouter/free",
     "OpenRouter Free Models Router"
+  ],
+  [
+    "reflection/beam-contributor",
+    "Reflection: Beam 1.0 Contributor"
+  ],
+  [
+    "stealth/glyph-cluster",
+    "Glyph Cluster"
   ]
 ]

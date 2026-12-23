@@ -8,11 +8,175 @@ import asyncio
 import json
 import os
 import re
+import uuid
 from typing import Any, Callable, Optional
 from aery_plugin.logger import logger
+from aery_plugin.risk_rules import HIGH_RISK_CATEGORIES, classify_code_risks
 
-DESTRUCTIVE_TOOLS = {
-    "run_qgis_code": ["removeMapLayer", "deleteFeatures", "os.remove", "shutil.rmtree"],
+# Default number of LLM turns a sub-agent may take per task before it is
+# stopped with "Sub-agent reached maximum turns." Shared by the subagent and
+# process_workflow tool schemas and their execute paths.
+DEFAULT_SUBAGENT_MAX_TURNS = 6
+
+
+# Tools that are always destructive regardless of their arguments; these
+# always require approval in default mode.
+ALWAYS_DESTRUCTIVE_TOOLS = frozenset({
+    "remove_layer",
+    "run_shell",
+    "run_python_script",
+    "pip_install",
+})
+
+# Full working QGIS + EO toolset (35 tools; legacy unsafe/meta bloat stays excluded).
+CURATED_QGIS_TOOLS = frozenset({
+    # Inspection (5)
+    "get_project_context",
+    "get_layer_schema",
+    "capture_canvas",
+    "inspect_image",
+    "read_image",
+    # Navigation (5)
+    "zoom_to_layer",
+    "zoom_to_place",
+    "set_map_extent",
+    "pan_to",
+    "refresh_canvas",
+    # Layers, Boundaries & Cartography (13)
+    "load_basemap",
+    "fetch_place_boundary",
+    "load_layer",
+    "remove_layer",
+    "toggle_layer_visibility",
+    "set_layer_style",
+    "export_layer",
+    "multi_map_layout",
+    "save_map_theme",
+    "load_map_theme",
+    "list_map_themes",
+    "export_webmap",
+    "georeference_image",
+    # Processing (ALL 300+ native/GDAL/GRASS/SAGA algorithms) & Code (6)
+    "discover_qgis_algorithms",
+    "get_algorithm_parameters",
+    "validate_algorithm_run",
+    "run_processing_algorithm",
+    "chain_processing_algorithms",
+    "run_qgis_code",
+    # Earth Observation & Research (6)
+    "search_sentinel1_live_scenes",
+    "search_sentinel2_recent_scenes",
+    "search_stac",
+    "load_cog_layer",
+    "web_search",
+    "web_fetch",
+})
+
+# Tools that never mutate project data or execute code. In "plan" mode only
+# these are permitted; every other tool (including dynamic/custom tools) is
+# denied. Keep this list synced with registered read-only tools in tools.py.
+READ_ONLY_TOOLS = frozenset({
+    "get_project_context",
+    "present_plan",
+    "get_layer_schema",
+    "capture_canvas",
+    "read_image",
+    "inspect_image",
+    "web_search",
+    "web_fetch",
+    "search_stac",
+    "search_sentinel1_live_scenes",
+    "search_sentinel2_recent_scenes",
+    "fetch_place_boundary",
+    "discover_qgis_algorithms",
+    "validate_algorithm_run",
+    "get_algorithm_parameters",
+    "resolve_algorithm_param",
+    "summarize_processing_result",
+    "query_provenance",
+    "query_tool_chain",
+    "query_graph",
+    "query_spatial_relationships",
+    "list_map_themes",
+    "list_custom_tools",
+    "zoom_to_layer",
+    "set_map_extent",
+    "pan_to",
+    "zoom_to_place",
+    "refresh_canvas",
+})
+
+# Scoped specialist sub-agents: each profile narrows the tool surface to its
+# domain and supplies a focused system prompt. "general" keeps the full set.
+SUBAGENT_SPECIALISTS = {
+    "general": {
+        "prompt": "",
+        "tools": None,
+    },
+    "research": {
+        "prompt": (
+            "You are a read-only geospatial research specialist. Use project "
+            "inspection, web search/fetch, STAC catalog search, and processing "
+            "discovery tools to gather facts, data sources, CRS details, and "
+            "candidate datasets. Do not execute code or mutate the project; "
+            "report concise findings with source URLs and caveats."
+        ),
+        "tools": frozenset({
+            "get_project_context", "get_layer_schema", "web_search", "web_fetch",
+            "search_stac", "discover_qgis_algorithms", "get_algorithm_parameters",
+            "resolve_algorithm_param", "validate_algorithm_run",
+            "summarize_processing_result", "query_provenance", "query_tool_chain",
+            "query_graph", "query_spatial_relationships", "list_map_themes",
+            "list_custom_tools", "read_image", "inspect_image", "capture_canvas",
+        }),
+    },
+    "processing": {
+        "prompt": (
+            "You are a QGIS Processing specialist. Discover algorithms, resolve "
+            "or validate parameters before running, chain steps when needed, "
+            "and verify every output layer (feature count, extent, validity). "
+            "Report exact algorithm IDs, parameters, and output layer names."
+        ),
+        "tools": frozenset({
+            "get_project_context", "get_layer_schema", "discover_qgis_algorithms",
+            "get_algorithm_parameters", "resolve_algorithm_param",
+            "validate_algorithm_run", "run_qgis_algorithms_by_id",
+            "chain_processing_algorithms", "summarize_processing_result",
+            "run_qgis_code", "capture_canvas", "load_layer", "export_layer",
+            "set_layer_style", "remove_layer",
+        }),
+    },
+    "eoi": {
+        "prompt": (
+            "You are an Earth-observation imagery specialist. Search STAC "
+            "catalogs, load COGs, GEE tile layers, or local rasters, inspect "
+            "bands and imagery, and compute indices or rasters when requested. "
+            "State data source, collection, date range, and band assumptions; "
+            "never claim synthetic or demo imagery is real acquisition data."
+        ),
+        "tools": frozenset({
+            "get_project_context", "get_layer_schema", "search_stac",
+            "load_gee_tile_layer", "load_cog_layer", "load_layer", "read_image",
+            "inspect_image", "capture_canvas", "run_qgis_code",
+            "run_qgis_algorithms_by_id", "export_layer", "set_layer_style",
+        }),
+    },
+    "layout": {
+        "prompt": (
+            "You are a cartography and map-output specialist. Arrange the map "
+            "view, basemaps, layer visibility and styling, layouts, and exports "
+            "(images/PDF/GeoJSON/WebMap) or GeoServer publishing. Capture the "
+            "canvas to verify visual output before reporting success."
+        ),
+        "tools": frozenset({
+            "get_project_context", "multi_map_layout", "export_webmap",
+            "export_layer", "publish_geoserver", "list_map_themes",
+            "load_map_theme", "save_map_theme", "set_layer_style",
+            "toggle_layer_visibility", "zoom_to_layer", "zoom_to_place",
+            "set_map_extent", "pan_to", "refresh_canvas", "capture_canvas",
+            "load_basemap", "load_layer",
+        }),
+    },
 }
 
 PERMISSION_MODES = {"default", "acceptEdits", "bypassPermissions", "plan", "dontAsk"}
@@ -159,8 +323,10 @@ class ToolRegistry:
         # Policy engine reference for RBAC evaluation
         self._policy_name = getattr(agent, "_policy_name", None) if agent is not None else None
         self._register_core_tools()
+        self._register_eo_stac_tools()
         self._register_default_hooks()
-        self._load_custom_tools()
+        # Keep only the curated 24-tool surface active (matches Aerynel's lean design).
+        self._tools = {k: v for k, v in self._tools.items() if k in CURATED_QGIS_TOOLS}
         self._initialized = True
     def _register_default_hooks(self):
         async def pre_validate(**kwargs):
@@ -195,6 +361,7 @@ class ToolRegistry:
                 "type": "object",
                 "properties": {
                     "code": {"type": "string", "description": "Python code to execute"},
+                    "timeout": {"type": "integer", "description": "Execution timeout in seconds (default 300). Large remote-raster operations can exceed the default — constrain the extent instead of raising this when possible.", "default": 300},
                 },
                 "required": ["code"],
             },
@@ -358,6 +525,7 @@ class ToolRegistry:
                             "type": "object",
                             "properties": {
                                 "task": {"type": "string", "description": "Task description"},
+                                "specialist": {"type": "string", "description": "Optional per-step specialist"},
                             },
                             "required": ["task"],
                         },
@@ -369,16 +537,61 @@ class ToolRegistry:
                             "type": "object",
                             "properties": {
                                 "task": {"type": "string", "description": "Task description"},
+                                "specialist": {"type": "string", "description": "Optional per-task specialist"},
                             },
                             "required": ["task"],
                         },
                         "description": "Parallel tasks for parallel mode",
                     },
-                    "max_turns": {"type": "integer", "description": "Maximum turns", "default": 5},
+                    "specialist": {
+                        "type": "string",
+                        "enum": sorted(SUBAGENT_SPECIALISTS),
+                        "default": "general",
+                        "description": (
+                            "Optional scoped specialist: research (read-only "
+                            "research), processing (QGIS algorithms), eoi "
+                            "(satellite/STAC/COG/EE imagery), layout "
+                            "(maps/layouts/export/publish), or general (all tools)."
+                        ),
+                    },
+                    "max_turns": {"type": "integer", "description": "Maximum turns", "default": DEFAULT_SUBAGENT_MAX_TURNS},
                 },
                 "required": ["mode"],
             },
             "execute": self._execute_subagent,
+        })
+
+        self.register({
+            "name": "present_plan",
+            "description": (
+                "Present an ordered execution plan to the user and wait for "
+                "approval before doing state-changing work. Use for complex "
+                "multi-step or risky geospatial tasks; include concrete steps."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "Short plan title"},
+                    "summary": {"type": "string", "description": "One-sentence goal and approach"},
+                    "steps": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Ordered, concrete execution steps",
+                    },
+                    "assumptions": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Assumptions the plan relies on",
+                    },
+                    "risks": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Data loss or side-effect risks to flag",
+                    },
+                },
+                "required": ["title", "steps"],
+            },
+            "execute": self._execute_present_plan,
         })
 
         self.register({
@@ -388,7 +601,7 @@ class ToolRegistry:
                 "type": "object",
                 "properties": {
                     "task": {"type": "string", "description": "The processing task description"},
-                    "max_turns": {"type": "integer", "description": "Maximum turns", "default": 5},
+                    "max_turns": {"type": "integer", "description": "Maximum turns", "default": DEFAULT_SUBAGENT_MAX_TURNS},
                 },
                 "required": ["task"],
             },
@@ -449,12 +662,13 @@ class ToolRegistry:
         # load_cog_layer tool - stream Cloud-Optimized GeoTIFF into QGIS
         self.register({
             "name": "load_cog_layer",
-            "description": "Load a remote Cloud-Optimized GeoTIFF (COG) directly into the QGIS map canvas using /vsicurl/ streaming.",
+            "description": "Load a remote Cloud-Optimized GeoTIFF (COG) directly into the QGIS map canvas using /vsicurl/ streaming. Works with Azure blob, AWS S3 and similar object-store URLs: GDAL is pre-configured to skip directory listings and the URL is preflighted, so failures report the actual reason (expired SAS token, 404, network) instead of failing silently.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string", "description": "Direct HTTP(S) URL to the COG GeoTIFF file"},
+                    "url": {"type": "string", "description": "Direct HTTP(S) URL to the COG GeoTIFF file. For Azure blob, use the blob URL (with SAS token if the container is private)."},
                     "layer_name": {"type": "string", "description": "Display name for the layer in QGIS", "default": "Satellite COG"},
+                    "probe": {"type": "boolean", "description": "Preflight the URL with a 1-byte ranged GET before loading (default true). Set false to skip.", "default": True},
                 },
                 "required": ["url"],
             },
@@ -498,8 +712,6 @@ class ToolRegistry:
         # multi_map_layout, save_map_theme, load_map_theme, list_map_themes, refresh_canvas)
         self._register_geospatial_tools()
 
-        # Register graph query tools
-        self._register_graph_tools()
         # Register self-extension tools (AERY can register its own tools)
         self._register_self_extension_tools()
         # Register GeoLibre-inspired dedicated view/layer tools
@@ -521,12 +733,14 @@ class ToolRegistry:
         "remove_layer", "run_processing_algorithm",
         "web_search", "web_fetch", "run_qgis_algorithms_by_id",
         "subagent", "process_workflow", "get_layer_schema",
-        "load_basemap",
+        "load_basemap", "search_sentinel1_live_scenes", "search_sentinel2_recent_scenes",
+        "fetch_place_boundary",
     }
     _context_invalidating_tools = {
         "run_qgis_code", "run_processing_algorithm", "load_basemap",
         "add_layer", "remove_layer", "toggle_layer_visibility", "set_layer_style",
-        "run_qgis_algorithms_by_id",
+        "run_qgis_algorithms_by_id", "search_sentinel1_live_scenes",
+        "search_sentinel2_recent_scenes", "fetch_place_boundary",
     }
     def invalidate_project_context(self) -> None:
         """Mark the cached project snapshot stale after a project mutation."""
@@ -640,13 +854,29 @@ class ToolRegistry:
         if mode in PERMISSION_MODES:
             self._permission_mode = mode
 
+    def _permission_manager(self):
+        """Resolve the live PermissionManager (agent may attach it after init)."""
+        permissions = getattr(self, "_permissions", None)
+        if permissions is None:
+            permissions = getattr(getattr(self, "_agent", None), "permissions", None)
+        return permissions
+
     def check_permission(self, tool_name: str, params: dict, code: str = None) -> dict:
-        if self._permission_mode == "bypassPermissions":
+        mode = getattr(self, "_permission_mode", "default")
+        if mode == "bypassPermissions":
             return {"behavior": "allow"}
-        if self._permission_mode == "acceptEdits":
-            return {"behavior": "allow"}
-        if self._permission_mode == "dontAsk":
+        if mode == "dontAsk":
             return {"behavior": "deny", "message": "Tool execution blocked in dontAsk mode"}
+        if mode == "plan":
+            if tool_name in READ_ONLY_TOOLS:
+                return {"behavior": "allow"}
+            return {
+                "behavior": "deny",
+                "message": (
+                    f"Plan mode is read-only: '{tool_name}' could change the project "
+                    "or execute code."
+                ),
+            }
         # Evaluate PolicyEngine RBAC if profile has a policy
         if getattr(self, "_policy_name", None):
             try:
@@ -663,52 +893,80 @@ class ToolRegistry:
                     }
             except Exception:
                 pass  # fall through to existing permission logic
-        is_destructive = False
-        if tool_name in DESTRUCTIVE_TOOLS:
-            patterns = DESTRUCTIVE_TOOLS[tool_name]
-            check_text = code or json.dumps(params)
-            is_destructive = any(p in check_text for p in patterns)
-        # For run_qgis_code, even non-destructive code requires permission on first use
-        # unless code_approved flag is set (session-wide approval after first allow)
+        # A plan step may already have been approved by the agent's per-step
+        # gate; honour that one-shot approval so the user isn't prompted twice.
+        permissions = self._permission_manager()
+        if permissions is not None and hasattr(permissions, "consume_tool_approval"):
+            if permissions.consume_tool_approval(tool_name):
+                return {"behavior": "allow"}
+        # acceptEdits auto-approves safe edits but never destructive tools or
+        # destructive code — it is not a blanket bypass.
+        if mode == "acceptEdits":
+            destructive_code = (
+                tool_name == "run_qgis_code" and bool(classify_code_risks(code or ""))
+            )
+            if tool_name not in ALWAYS_DESTRUCTIVE_TOOLS and not destructive_code:
+                return {"behavior": "allow"}
+        # Persistent Always Allow granted for this specific tool. For
+        # run_qgis_code, only host shell execution still re-prompts so normal
+        # QGIS code (including layer edits/removals) runs without friction.
+        if (
+            permissions is not None
+            and hasattr(permissions, "is_tool_always_allowed")
+            and permissions.is_tool_always_allowed(tool_name)
+        ):
+            if tool_name != "run_qgis_code":
+                return {"behavior": "allow"}
+            risks = classify_code_risks(code or "")
+            if not any(r.get("category") == "shell_execution" for r in risks):
+                return {"behavior": "allow"}
         if tool_name == "run_qgis_code":
+            risks = classify_code_risks(code or "")
+            is_destructive = bool(risks)
+            # Even non-destructive code requires permission on first use unless
+            # the session-wide code_approved flag is set.
             if not is_destructive:
-                code_approved = getattr(self._permissions, "code_approved", False) if self._permissions else False
+                code_approved = getattr(permissions, "code_approved", False)
                 if code_approved:
                     return {"behavior": "allow"}
-                # First run_qgis_code in session: ask
                 return {
                     "behavior": "ask",
                     "tool_name": tool_name,
                     "description": "Execute Python code in QGIS (first use this session)",
                     "risk_level": "medium",
                 }
-        if not is_destructive:
-            return {"behavior": "allow"}
-        descriptions = {
-            "run_qgis_code": self._describe_qgis_code_risk(code or ""),
-        }
-        risk_level = "high" if any(p in (code or "") for p in ["removeMapLayer", "deleteFeatures", "shutil.rmtree"]) else "medium"
-        return {
-            "behavior": "ask",
-            "tool_name": tool_name,
-            "description": descriptions.get(tool_name, f"Execute {tool_name}"),
-            "risk_level": risk_level,
-        }
+            risk_level = (
+                "high"
+                if any(r["category"] in HIGH_RISK_CATEGORIES for r in risks)
+                else "medium"
+            )
+            return {
+                "behavior": "ask",
+                "tool_name": tool_name,
+                "description": self._describe_qgis_code_risk(code or ""),
+                "risk_level": risk_level,
+            }
+        if tool_name in ALWAYS_DESTRUCTIVE_TOOLS:
+            return {
+                "behavior": "ask",
+                "tool_name": tool_name,
+                "description": f"Run {tool_name}",
+                "risk_level": "high",
+            }
+        return {"behavior": "allow"}
 
     def _describe_qgis_code_risk(self, code: str) -> str:
-        indicators = []
-        if "removeMapLayer" in code:
-            indicators.append("remove layers from the project")
-        if "deleteFeatures" in code:
-            indicators.append("delete features from a layer")
-        if "os.remove" in code or "os.unlink" in code:
-            indicators.append("delete files from disk")
-        if "shutil.rmtree" in code:
-            indicators.append("delete directories")
-        if "deleteAttribute" in code:
-            indicators.append("delete attributes from a layer")
-        if indicators:
-            return "This will " + "; ".join(indicators)
+        actions = {
+            "destructive_project_change": "remove layers, features, or attributes",
+            "filesystem_delete": "delete files or directories from disk",
+            "shell_execution": "execute shell commands on the host",
+            "dynamic_code_execution": "dynamically evaluate or execute code",
+        }
+        risks = classify_code_risks(code)
+        if risks:
+            return "This may " + "; ".join(
+                actions.get(r["category"], r["message"]) for r in risks
+            )
         return "Execute Python code in QGIS"
 
     async def execute(self, name: str, params: dict, on_progress=None) -> Any:
@@ -734,7 +992,16 @@ class ToolRegistry:
         code = self._normalize_qgis4_code(code)
         # Run sync executor in thread pool to avoid blocking the event loop.
         # Forward on_progress so processing progress reaches the UI/agent loop.
-        result = await asyncio.to_thread(self.executor.execute, code, 300, on_progress)
+        timeout = int(params.get("timeout", 300))
+        try:
+            result = await asyncio.to_thread(self.executor.execute, code, timeout, on_progress)
+        except TimeoutError:
+            raise RuntimeError(
+                f"QGIS execution timed out after {timeout}s. For large remote "
+                "rasters, constrain the region first (pass a TARGET_EXTENT or "
+                "clip to an extent) and retry; for heavy vector geoprocessing, "
+                "split the input or add a spatial filter before the operation."
+            )
         if result.get("success"):
             r = result.get("result")
             return json.dumps(r, indent=2) if isinstance(r, dict) else str(r)
@@ -831,10 +1098,19 @@ result = f"Algorithm execution complete: {{out}}"
         if not self._agent or not getattr(self._agent, "_client", None):
             return "Error: No active LLM client."
         mode = params.get("mode", "single")
-        max_turns = params.get("max_turns", 5)
+        max_turns = params.get("max_turns", DEFAULT_SUBAGENT_MAX_TURNS)
+        specialist = params.get("specialist", "general") or "general"
+        if specialist not in SUBAGENT_SPECIALISTS:
+            return f"Error: Unknown specialist '{specialist}'."
         if mode == "single":
             task = params.get("task", "")
-            return await self._run_subagent_loop(task, max_turns, system_prompt=params.get("system"))
+            profile = SUBAGENT_SPECIALISTS[specialist]
+            return await self._run_subagent_loop(
+                task,
+                max_turns,
+                system_prompt=params.get("system") or (profile["prompt"] or None),
+                specialist=specialist,
+            )
         elif mode == "chain":
             chain = params.get("chain", [])
             previous = ""
@@ -843,13 +1119,33 @@ result = f"Algorithm execution complete: {{out}}"
                 task = step.get("task", "")
                 if "{previous}" in task:
                     task = task.replace("{previous}", previous)
-                res = await self._run_subagent_loop(task, max_turns)
+                step_specialist = step.get("specialist", specialist) or specialist
+                if step_specialist not in SUBAGENT_SPECIALISTS:
+                    return f"Error: Unknown specialist '{step_specialist}'."
+                profile = SUBAGENT_SPECIALISTS[step_specialist]
+                res = await self._run_subagent_loop(
+                    task,
+                    max_turns,
+                    system_prompt=profile["prompt"] or None,
+                    specialist=step_specialist,
+                )
                 previous = res
                 results.append(res)
             return "\n".join(results)
         elif mode == "parallel":
             tasks = params.get("tasks", [])
-            coros = [self._run_subagent_loop(t.get("task", ""), max_turns) for t in tasks]
+            coros = []
+            for t in tasks:
+                task_specialist = t.get("specialist", specialist) or specialist
+                if task_specialist not in SUBAGENT_SPECIALISTS:
+                    return f"Error: Unknown specialist '{task_specialist}'."
+                profile = SUBAGENT_SPECIALISTS[task_specialist]
+                coros.append(self._run_subagent_loop(
+                    t.get("task", ""),
+                    max_turns,
+                    system_prompt=profile["prompt"] or None,
+                    specialist=task_specialist,
+                ))
             results = await asyncio.gather(*coros)
             return "\n".join(results)
         else:
@@ -943,6 +1239,63 @@ result = f"Algorithm execution complete: {{out}}"
         except Exception as e:
             return f"Error executing Python script: {e}"
 
+    async def _execute_present_plan(self, params: dict) -> str:
+        title = str(params.get("title", "") or "").strip()
+        summary = str(params.get("summary", "") or "").strip()
+        raw_steps = params.get("steps") or []
+        if isinstance(raw_steps, str):
+            raw_steps = [raw_steps]
+        steps = [str(s).strip() for s in raw_steps if str(s).strip()]
+        if not title:
+            return "Error: 'title' is required."
+        if not steps:
+            return "Error: 'steps' must contain at least one step."
+        assumptions = params.get("assumptions") or []
+        risks = params.get("risks") or []
+        if isinstance(assumptions, str):
+            assumptions = [assumptions]
+        if isinstance(risks, str):
+            risks = [risks]
+        permissions = self._permission_manager()
+        if permissions is None:
+            return "Error: plan approval requires a permission manager."
+        request_id = str(uuid.uuid4())
+        permissions.register_plan_request(request_id)
+        on_event = getattr(self, "_current_on_event", None)
+        if on_event:
+            try:
+                on_event({
+                    "type": "plan_proposed",
+                    "request_id": request_id,
+                    "title": title,
+                    "summary": summary,
+                    "steps": steps,
+                    "assumptions": [str(a) for a in assumptions],
+                    "risks": [str(r) for r in risks],
+                })
+            except Exception as e:
+                logger.debug(f"plan event failed: {e}")
+        from aery_plugin.agent_dispatcher import HEADLESS_PERMISSION_TIMEOUT
+        decision = permissions.wait_for_plan(
+            request_id,
+            timeout=None if on_event else HEADLESS_PERMISSION_TIMEOUT,
+        )
+        if decision == "approve":
+            message = "Plan approved by the user. Execute the steps in order."
+        elif decision == "revise":
+            message = (
+                "The user requested changes to the plan. Ask what to revise or "
+                "present an updated plan before executing."
+            )
+        else:
+            message = "Plan denied or timed out. Do not execute the plan."
+        return json.dumps({
+            "decision": decision,
+            "title": title,
+            "steps": steps,
+            "message": message,
+        })
+
     async def _execute_process_workflow(self, params: dict) -> str:
         task = params.get("task", "")
         if not task:
@@ -965,13 +1318,87 @@ result = f"Algorithm execution complete: {{out}}"
         subagent_params = {
             "mode": "single",
             "task": task,
+            "specialist": "processing",
             "system": processing_prompt,
-            "max_turns": params.get("max_turns", 5),
+            "max_turns": params.get("max_turns", DEFAULT_SUBAGENT_MAX_TURNS),
         }
         return await self._execute_subagent(subagent_params)
-    async def _run_subagent_loop(self, task: str, max_turns: int, system_prompt: Optional[str] = None) -> str:
+    _SUBAGENT_EXCLUDED_TOOLS = frozenset({
+        "subagent", "execute_subagent", "run_spatial_subagent", "process_workflow",
+        "present_plan",
+    })
+
+    async def _authorize_subagent_tool(
+        self,
+        tool_name: str,
+        args: dict,
+        code: Optional[str],
+        on_event: Optional[Callable],
+    ) -> Optional[str]:
+        """Gate a sub-agent tool call through check_permission.
+
+        Returns an error string when the call must be blocked, or None when it
+        may proceed. Mirrors the dispatcher's approval flow (permission_request
+        event + PermissionManager wait) so sub-agents can never bypass the UI
+        approval gate.
+        """
+        perm = self.check_permission(tool_name, args, code)
+        behavior = perm.get("behavior")
+        if behavior == "deny":
+            return f"Permission denied: {perm.get('message', 'blocked by policy')}"
+        if behavior != "ask":
+            return None
+        permissions = self._permission_manager()
+        if permissions is None:
+            return (
+                f"Permission denied — tool '{tool_name}' requires approval "
+                "but no permission manager is available."
+            )
+        req_id = str(uuid.uuid4())
+        permissions.register_request(req_id, tool_name=tool_name)
+        if on_event:
+            try:
+                on_event({
+                    "type": "permission_request",
+                    "request_id": req_id,
+                    "tool_name": tool_name,
+                    "tool_use_id": "",
+                    "input": args,
+                    "description": perm.get("description", ""),
+                    "risk_level": perm.get("risk_level", "medium"),
+                    "uuid": str(uuid.uuid4()),
+                    "session_id": getattr(self._agent, "_session_id", None),
+                })
+            except Exception as e:
+                logger.debug(f"subagent permission event failed: {e}")
+        from aery_plugin.agent_dispatcher import HEADLESS_PERMISSION_TIMEOUT
+        approved = permissions.wait_for_approval(
+            request_id=req_id,
+            timeout=None if on_event else HEADLESS_PERMISSION_TIMEOUT,
+        )
+        if not approved:
+            return f"Permission denied — tool '{tool_name}' not executed."
+        if tool_name == "run_qgis_code":
+            try:
+                permissions.mark_code_approved()
+            except Exception:
+                pass
+        return None
+
+    async def _run_subagent_loop(
+        self,
+        task: str,
+        max_turns: int,
+        system_prompt: Optional[str] = None,
+        specialist: str = "general",
+    ) -> str:
+        profile = SUBAGENT_SPECIALISTS.get(specialist, SUBAGENT_SPECIALISTS["general"])
+        scope = profile["tools"]
         if system_prompt is None:
-            system_prompt = "You are a helpful sub-agent assistant. Solve the user's task."
+            system_prompt = (
+                profile["prompt"]
+                or "You are a helpful sub-agent assistant. Solve the user's task."
+            )
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": task},
@@ -980,8 +1407,14 @@ result = f"Algorithm execution complete: {{out}}"
         for t in self.list_tools():
             func = t.get("function", {})
             name = func.get("name", "")
-            if name not in ("subagent", "execute_subagent", "run_spatial_subagent"):
-                tools.append(t)
+            if name in self._SUBAGENT_EXCLUDED_TOOLS:
+                continue
+            if scope is not None and name not in scope:
+                continue
+            tools.append(t)
+        # Sub-agent tool calls must surface approval prompts on the same event
+        # channel as top-level calls (set by ToolDispatcher.execute_all).
+        on_event = getattr(self, "_current_on_event", None)
 
         for turn in range(max_turns):
             # Yield to event loop to keep UI completely responsive
@@ -1027,10 +1460,37 @@ result = f"Algorithm execution complete: {{out}}"
                     pass
                 await asyncio.sleep(0.01)
 
+                if on_event:
+                    try:
+                        on_event({
+                            "type": "subagent_tool_start",
+                            "tool": name,
+                            "params": args,
+                            "specialist": specialist,
+                        })
+                    except Exception:
+                        pass
+                denial: Optional[str] = None
                 try:
-                    result = await self.execute(name, args)
+                    code = args.get("code", "") if name == "run_qgis_code" else None
+                    denial = await self._authorize_subagent_tool(name, args, code, on_event)
+                    if denial:
+                        result = denial
+                    else:
+                        result = await self.execute(name, args)
                 except Exception as e:
                     result = f"Error: {e}"
+                if on_event:
+                    try:
+                        on_event({
+                            "type": "subagent_tool_done",
+                            "tool": name,
+                            "result": str(result)[:500],
+                            "denied": bool(denial),
+                            "specialist": specialist,
+                        })
+                    except Exception:
+                        pass
 
                 messages.append({
                     "role": "tool",
@@ -1071,7 +1531,10 @@ result = f"Algorithm execution complete: {{out}}"
             return self._project_context_cache
         result = await asyncio.to_thread(self.executor.execute, "__get_project_context__", 30)
         if result.get("success"):
-            serialized = json.dumps(result["result"], indent=2)
+            from aery_plugin.context_utils import compact_project_context
+            serialized = json.dumps(
+                compact_project_context(result["result"]), indent=2
+            )
             self._project_context_cache = serialized
             self._project_context_dirty = False
             return serialized
@@ -2192,6 +2655,330 @@ else:
 """
         return await self._execute_qgis_code({"code": code})
 
+    def _register_eo_stac_tools(self):
+        """Register zero-key Sentinel-1 RTC & Sentinel-2 L2A STAC tools."""
+        self.register({
+            "name": "search_sentinel1_live_scenes",
+            "description": (
+                "Live & historical zero-key search of Microsoft Planetary Computer STAC "
+                "(sentinel-1-rtc, 2014-present) for Sentinel-1 SAR acquisitions over a WGS84 "
+                "bbox (defaults to the current QGIS map viewport). Mounts ALL returned scenes "
+                "as toggleable TiTiler XYZ radar backscatter layers (newest ON, earlier dates "
+                "preloaded OFF), adds acquisition footprints, and returns free SAS-signed "
+                "VV/VH GeoTIFF download URLs."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "bbox": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional WGS84 bbox [west, south, east, north] (defaults to current map viewport).",
+                    },
+                    "days_back": {
+                        "type": "integer",
+                        "description": "Days back from today when year/start_date are omitted (default 45).",
+                        "default": 45,
+                    },
+                    "year": {
+                        "type": "integer",
+                        "description": "Optional calendar year (2014-2030) for historical passes.",
+                    },
+                    "start_date": {
+                        "type": "string",
+                        "description": "Optional ISO start date (YYYY-MM-DD).",
+                    },
+                    "end_date": {
+                        "type": "string",
+                        "description": "Optional ISO end date (YYYY-MM-DD).",
+                    },
+                    "orbit_state": {
+                        "type": "string",
+                        "enum": ["ascending", "descending"],
+                        "description": "Optional pass direction filter.",
+                    },
+                    "polarization": {
+                        "type": "string",
+                        "enum": ["vv", "vh"],
+                        "description": "Radar polarization to render as live tiles (default 'vv').",
+                        "default": "vv",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of scenes to return (default 5, max 20).",
+                        "default": 5,
+                    },
+                    "add_radar_layer": {
+                        "type": "boolean",
+                        "description": "Mount all returned scenes as toggleable XYZ radar layers (newest ON).",
+                        "default": True,
+                    },
+                    "add_footprints_to_map": {
+                        "type": "boolean",
+                        "description": "Add real acquisition footprint polygons as a GeoJSON layer.",
+                        "default": True,
+                    },
+                    "include_download_urls": {
+                        "type": "boolean",
+                        "description": "Fetch a free keyless SAS token and attach signed VV/VH GeoTIFF URLs.",
+                        "default": True,
+                    },
+                },
+            },
+            "execute": self._execute_search_sentinel1_live_scenes,
+        })
+
+        self.register({
+            "name": "search_sentinel2_recent_scenes",
+            "description": (
+                "Fast zero-key live & historical search of Earth Search STAC v1 "
+                "(sentinel-2-l2a, 2015-present) for cloud-filtered Sentinel-2 L2A COG scenes "
+                "over a WGS84 bbox (defaults to the current QGIS map viewport). Returns scene "
+                "IDs, timestamps, cloud %, EPSG, direct COG URLs (visual, SCL, red, green, "
+                "blue, nir, swir16), adds footprint polygons, and can optionally load the "
+                "newest visual COG."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "bbox": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 4,
+                        "maxItems": 4,
+                        "description": "Optional WGS84 bbox [west, south, east, north] (defaults to current map viewport).",
+                    },
+                    "days_back": {
+                        "type": "integer",
+                        "description": "Days back from today when year/start_date are omitted (default 30).",
+                        "default": 30,
+                    },
+                    "year": {
+                        "type": "integer",
+                        "description": "Optional calendar year (2015-2030) for historical scenes.",
+                    },
+                    "start_date": {
+                        "type": "string",
+                        "description": "Optional ISO start date (YYYY-MM-DD).",
+                    },
+                    "end_date": {
+                        "type": "string",
+                        "description": "Optional ISO end date (YYYY-MM-DD).",
+                    },
+                    "max_cloud_pct": {
+                        "type": "number",
+                        "description": "Maximum eo:cloud_cover percentage (default 35).",
+                        "default": 35,
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of scenes to return (default 5, max 20).",
+                        "default": 5,
+                    },
+                    "add_footprints_to_map": {
+                        "type": "boolean",
+                        "description": "Add scene footprint polygons as a GeoJSON layer.",
+                        "default": True,
+                    },
+                    "load_newest_visual": {
+                        "type": "boolean",
+                        "description": "Optionally load the newest visual COG via /vsicurl/.",
+                        "default": False,
+                    },
+                },
+            },
+            "execute": self._execute_search_sentinel2_recent_scenes,
+        })
+
+        self.register({
+            "name": "fetch_place_boundary",
+            "description": (
+                "Fetch a real OpenStreetMap polygon boundary for a place name (city, district, "
+                "town, country, etc.) via Nominatim, save it as GeoJSON in the project folder, "
+                "add it as a styled vector layer in QGIS, and zoom the map to it. Automatically "
+                "falls back to the parent administrative boundary (e.g. municipal district) when "
+                "OSM only stores a town as a point node, and clearly discloses geometry_source."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "place": {
+                        "type": "string",
+                        "description": "Place name to boundary-fetch, e.g. 'Gbawe, Ghana' or 'Accra, Ghana'.",
+                    },
+                    "layer_name": {
+                        "type": "string",
+                        "description": "Optional custom name for the added boundary layer.",
+                    },
+                    "color": {
+                        "type": "string",
+                        "description": "Optional hex outline/fill color (default '#19868f').",
+                        "default": "#19868f",
+                    },
+                },
+                "required": ["place"],
+            },
+            "execute": self._execute_fetch_place_boundary,
+        })
+
+    async def _execute_fetch_place_boundary(self, params: dict) -> str:
+        from aery_plugin import eo_stac
+
+        place = str(params.get("place") or "").strip()
+        if not place:
+            raise ValueError("place is required")
+        layer_name = params.get("layer_name")
+        color = str(params.get("color") or "#19868f")
+        boundary_data = await asyncio.to_thread(eo_stac.fetch_place_boundary_geojson, place)
+
+        if self.executor is None:
+            return json.dumps({
+                k: v for k, v in boundary_data.items() if k != "feature_collection"
+            }, indent=2)
+
+        code = (
+            "from aery_plugin.eo_stac import mount_place_boundary_in_qgis\n"
+            f"result = mount_place_boundary_in_qgis({boundary_data!r}, "
+            f"layer_name={layer_name!r}, color_hex={color!r}, iface=iface)\n"
+        )
+        return await self._execute_qgis_code({"code": code})
+
+    async def _resolve_eo_bbox(self, bbox_param: Any) -> list[float]:
+        if isinstance(bbox_param, (list, tuple)) and len(bbox_param) == 4:
+            return [float(v) for v in bbox_param]
+        code = (
+            "from aery_plugin.eo_stac import get_canvas_wgs84_bbox\n"
+            "result = {'bbox': get_canvas_wgs84_bbox(iface)}\n"
+        )
+        raw = await self._execute_qgis_code({"code": code})
+        parsed = json.loads(raw) if isinstance(raw, str) and raw.strip().startswith("{") else {}
+        bbox = parsed.get("bbox")
+        if isinstance(bbox, list) and len(bbox) == 4:
+            return [float(v) for v in bbox]
+        raise ValueError(
+            "No bounding box available. Provide bbox [west, south, east, north] "
+            "or zoom to an area on the map canvas first."
+        )
+
+    async def _execute_search_sentinel1_live_scenes(self, params: dict) -> str:
+        from aery_plugin import eo_stac
+
+        bbox = await self._resolve_eo_bbox(params.get("bbox"))
+        pol = str(params.get("polarization") or "vv").lower()
+        scenes = await asyncio.to_thread(
+            eo_stac.search_sentinel1_rtc_scenes,
+            bbox,
+            days_back=int(params.get("days_back", 45)),
+            year=params.get("year"),
+            start_date=params.get("start_date"),
+            end_date=params.get("end_date"),
+            orbit_state=params.get("orbit_state"),
+            polarization=pol,
+            limit=int(params.get("limit", 5)),
+        )
+
+        sas_token = None
+        if params.get("include_download_urls", True) and scenes:
+            try:
+                tok = await asyncio.to_thread(eo_stac.fetch_sentinel1_sas_token)
+                sas_token = tok.get("token")
+            except Exception as exc:
+                logger.debug("eo_stac: SAS token fetch failed: %s", exc)
+
+        mount_info: dict[str, Any] = {}
+        add_radar = bool(params.get("add_radar_layer", True))
+        add_fp = bool(params.get("add_footprints_to_map", True))
+        if scenes and (add_radar or add_fp) and self.executor is not None:
+            code = (
+                "from aery_plugin.eo_stac import mount_sentinel1_layers_in_qgis\n"
+                f"result = mount_sentinel1_layers_in_qgis({scenes!r}, "
+                f"polarization={pol!r}, add_radar_layer={add_radar!r}, "
+                f"add_footprints_to_map={add_fp!r}, bbox={bbox!r}, iface=iface)\n"
+            )
+            raw = await self._execute_qgis_code({"code": code})
+            try:
+                mount_info = json.loads(raw) if isinstance(raw, str) else {}
+            except Exception:
+                mount_info = {}
+
+        out_scenes = []
+        for s in scenes:
+            assets = s.get("assets") or {}
+            out_scenes.append({
+                "id": s.get("id"),
+                "datetime": s.get("datetime"),
+                "platform": s.get("platform"),
+                "orbitState": s.get("orbitState"),
+                "relativeOrbit": s.get("relativeOrbit"),
+                "polarizations": s.get("polarizations"),
+                "bbox": s.get("bbox"),
+                "tileUrl": s.get("tileUrl"),
+                "downloadUrls": {
+                    "vv": eo_stac.sign_sentinel1_asset_url(assets["vv"], sas_token) if assets.get("vv") and sas_token else None,
+                    "vh": eo_stac.sign_sentinel1_asset_url(assets["vh"], sas_token) if assets.get("vh") and sas_token else None,
+                },
+            })
+
+        return json.dumps({
+            "bbox": bbox,
+            "area_km": eo_stac.box_side_km(bbox),
+            "count": len(out_scenes),
+            "scenes": out_scenes,
+            **mount_info,
+        }, indent=2)
+
+    async def _execute_search_sentinel2_recent_scenes(self, params: dict) -> str:
+        from aery_plugin import eo_stac
+
+        bbox = await self._resolve_eo_bbox(params.get("bbox"))
+        scenes = await asyncio.to_thread(
+            eo_stac.search_sentinel2_l2a_scenes,
+            bbox,
+            days_back=int(params.get("days_back", 30)),
+            year=params.get("year"),
+            start_date=params.get("start_date"),
+            end_date=params.get("end_date"),
+            max_cloud_pct=float(params.get("max_cloud_pct", 35.0)),
+            limit=int(params.get("limit", 5)),
+        )
+
+        mount_info: dict[str, Any] = {}
+        add_fp = bool(params.get("add_footprints_to_map", True))
+        load_vis = bool(params.get("load_newest_visual", False))
+        if scenes and (add_fp or load_vis) and self.executor is not None:
+            code = (
+                "from aery_plugin.eo_stac import mount_sentinel2_layers_in_qgis\n"
+                f"result = mount_sentinel2_layers_in_qgis({scenes!r}, "
+                f"add_footprints_to_map={add_fp!r}, load_newest_visual={load_vis!r}, "
+                f"bbox={bbox!r}, iface=iface)\n"
+            )
+            raw = await self._execute_qgis_code({"code": code})
+            try:
+                mount_info = json.loads(raw) if isinstance(raw, str) else {}
+            except Exception:
+                mount_info = {}
+
+        out_scenes = [
+            {
+                "id": s.get("id"),
+                "datetime": s.get("datetime"),
+                "cloudCover": s.get("cloudCover"),
+                "epsg": s.get("epsg"),
+                "bbox": s.get("bbox"),
+                "assets": s.get("assets"),
+            }
+            for s in scenes
+        ]
+        return json.dumps({
+            "bbox": bbox,
+            "area_km": eo_stac.box_side_km(bbox),
+            "count": len(out_scenes),
+            "scenes": out_scenes,
+            **mount_info,
+        }, indent=2)
+
     async def _execute_search_stac(self, params: dict) -> str:
         from aery_plugin.geospatial_tools import search_stac
         collection = params.get("collection", "sentinel-2-l2a")
@@ -2205,10 +2992,16 @@ else:
     async def _execute_load_cog_layer(self, params: dict) -> str:
         url = params["url"]
         layer_name = params.get("layer_name", "Satellite COG")
+        probe = params.get("probe", True)
         code = f"""
 from aery_plugin.geospatial_tools import load_cog_layer
-res = load_cog_layer({repr(url)}, {repr(layer_name)}, iface=iface)
-result = f"COG layer loaded: {{res.get('layer_name')}} (CRS: {{res.get('crs')}})" if res.get("success") else f"Failed: {{res.get('error')}}"
+res = load_cog_layer({repr(url)}, {repr(layer_name)}, iface=iface, probe={repr(bool(probe))})
+if res.get("success"):
+    result = f"COG layer loaded: {{res.get('layer_name')}} (CRS: {{res.get('crs')}})"
+else:
+    result = f"Failed: {{res.get('error')}}"
+if res.get("detail"):
+    result += f" — {{res.get('detail')}}"
 """
         return await self._execute_qgis_code({"code": code})
 
@@ -2503,7 +3296,7 @@ result = {{"resolved": resolved, "is_memory": is_memory}}
         # Fallback to standard in-process run
         code = f"""
 import processing
-from qgis.core import QgsProject
+from qgis.core import QgsProject, QgsVectorLayer, QgsRasterLayer
 def layer_from_ref(name):
     for l in QgsProject.instance().mapLayers().values():
         if l.name() == name or l.id() == name:
@@ -2518,11 +3311,45 @@ for k, v in alg_params.items():
         resolved[k] = v
 res = processing.run({repr(algorithm)}, resolved)
 out = {{}}
+added = []
 for k, v in res.items():
     if hasattr(v, 'id'):
-        out[k] = v.id()
+        lyr = v
+        # Register the output in the project if it is a map layer and not
+        # already present, so downstream lookups by ID / name succeed.
+        try:
+            is_raster = isinstance(lyr, QgsRasterLayer)
+            is_vec = isinstance(lyr, QgsVectorLayer) or hasattr(lyr, 'dataProvider')
+            if (is_vec or is_raster) and lyr.isValid():
+                existing = QgsProject.instance().mapLayer(lyr.id())
+                if existing is None:
+                    QgsProject.instance().addMapLayer(lyr)
+                    added.append(lyr.id())
+        except Exception:
+            pass
+        out[k] = lyr.id()
     else:
         out[k] = str(v)
+QgsProject.instance().refreshEmbeddedLayers()
 result = f"Algorithm execution complete: {{out}}"
 """
-        return await self._execute_qgis_code({"code": code})
+        result = await self._execute_qgis_code({"code": code})
+        # Consult the QGIS manual for this algorithm and append its help/helpURL
+        # so the model learns the tool's documented contract at the call site.
+        try:
+            from aery_plugin.processing_discovery import get_algorithm_manual
+        except Exception:
+            get_algorithm_manual = None  # type: ignore[assignment]
+        if get_algorithm_manual:
+            try:
+                manual = get_algorithm_manual(algorithm, max_chars=600)
+                if manual:
+                    parts = [result]
+                    if manual.get("short_help"):
+                        parts.append(f"Manual: {manual['short_help']}")
+                    if manual.get("help_url"):
+                        parts.append(f"Manual docs URL: {manual['help_url']}")
+                    result = "\n".join(parts)
+            except Exception:
+                pass
+        return result

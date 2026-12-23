@@ -199,6 +199,8 @@ def _extract_error_message(error_text: str) -> str:
     """Extract a clean error message from API error response."""
     try:
         parsed = json.loads(error_text)
+        if isinstance(parsed, list) and parsed:
+            parsed = parsed[0]
         if isinstance(parsed, dict):
             err_obj = parsed.get("error", {})
             msg = err_obj.get("message", "")
@@ -303,7 +305,16 @@ class OpenAIClient(LLMClientBase):
                 if self._client is None:
                     self._client = httpx.AsyncClient(timeout=120)
                 async with self._client.stream("POST", url, json=payload, headers=headers, timeout=120) as resp:
-                    resp.raise_for_status()
+                    if resp.status_code >= 400:
+                        body = (await resp.aread()).decode("utf-8", errors="replace")
+                        error_msg = _extract_error_message(body)
+                        retryable = _is_retryable(resp.status_code) or _is_retryable_text(body)
+                        if retryable and attempt < max_retries:
+                            server_delay = _extract_retry_delay(body)
+                            actual_delay = max(server_delay, delay)
+                            await asyncio.sleep(actual_delay)
+                            continue
+                        raise APIError(error_msg or f"HTTP {resp.status_code}", resp.status_code, retryable=retryable)
                     rate_info = _extract_rate_limit_info(dict(resp.headers))
                     received_any = False
                     malformed_count = 0
@@ -510,7 +521,16 @@ class AnthropicClient(LLMClientBase):
                 if self._client is None:
                     self._client = httpx.AsyncClient(timeout=120)
                 async with self._client.stream("POST", url, json=payload, headers=headers, timeout=120) as resp:
-                    resp.raise_for_status()
+                    if resp.status_code >= 400:
+                        body = (await resp.aread()).decode("utf-8", errors="replace")
+                        error_msg = _extract_error_message(body)
+                        retryable = _is_retryable(resp.status_code) or _is_retryable_text(body)
+                        if retryable and attempt < max_retries:
+                            server_delay = _extract_retry_delay(body)
+                            actual_delay = max(server_delay, delay)
+                            await asyncio.sleep(actual_delay)
+                            continue
+                        raise APIError(error_msg or f"HTTP {resp.status_code}", resp.status_code, retryable=retryable)
                     rate_info = _extract_rate_limit_info(dict(resp.headers))
                     received_any = False
                     malformed_count = 0
@@ -713,8 +733,11 @@ class GeminiClient(LLMClientBase):
                                 "args": args,
                             }
                         }
-                        if tc.get("thought_signature"):
-                            fc_part["thought_signature"] = tc["thought_signature"]
+                        sig = tc.get("thoughtSignature") or tc.get("thought_signature")
+                        if sig:
+                            fc_part["thoughtSignature"] = sig
+                        elif AntigravityClient._requires_thought_signature(model):
+                            fc_part["thoughtSignature"] = "skip_thought_signature_validator"
                         parts.append(fc_part)
                 if msg["role"] == "tool":
                     fname = msg.get("tool_name", "") or msg.get("tool_call_id", "").rsplit("_", 1)[0]
@@ -795,9 +818,9 @@ class GeminiClient(LLMClientBase):
         content = candidate.get("content", {})
         parts = content.get("parts", [])
 
-        # Probe thought_signature at all levels (candidate, content, part)
-        ts_candidate = candidate.get("thought_signature", "")
-        ts_content = content.get("thought_signature", "")
+        # Probe thoughtSignature/thought_signature at all levels (candidate, content, part)
+        ts_candidate = candidate.get("thoughtSignature") or candidate.get("thought_signature") or ""
+        ts_content = content.get("thoughtSignature") or content.get("thought_signature") or ""
         ts_fallback = ts_candidate or ts_content or ""
 
         text = ""
@@ -808,7 +831,12 @@ class GeminiClient(LLMClientBase):
             if "functionCall" in part:
                 fc = part["functionCall"]
                 # Use part-level ts first, then fallback to candidate/content level
-                ts = part.get("thought_signature", "") or ts_fallback or self._stream_pending_ts
+                ts = (
+                    part.get("thoughtSignature")
+                    or part.get("thought_signature")
+                    or ts_fallback
+                    or self._stream_pending_ts
+                )
                 fc_name = fc.get("name", "")
                 tc_entry = {
                     "id": fc_name + "_" + secrets.token_hex(4),
@@ -821,7 +849,7 @@ class GeminiClient(LLMClientBase):
                     tc_entry["thought_signature"] = ts
                 tool_calls.append(tc_entry)
             # Store any thought_signature for cross-chunk persistence
-            part_ts = part.get("thought_signature", "")
+            part_ts = part.get("thoughtSignature") or part.get("thought_signature") or ""
             if part_ts:
                 self._stream_pending_ts = part_ts
 
@@ -1118,11 +1146,20 @@ class AntigravityClient(LLMClientBase):
     delta.tool_calls) so ``agent.py`` can consume it unchanged.
     """
 
+    # Cloud Code Assist endpoint failover, mirroring main Aery's
+    # ANTIGRAVITY_ENDPOINT_FALLBACKS: prod first, sandbox second. A 404/5xx
+    # on the primary role over to the fallback (the gateway occasionally
+    # moves models between these while discovery catches up).
+    _ENDPOINT_FALLBACKS = (
+        "https://daily-cloudcode-pa.googleapis.com",
+        "https://daily-cloudcode-pa.sandbox.googleapis.com",
+    )
+
     def __init__(
         self,
         api_key: str,
         project_id: str = "",
-        base_url: str = "https://daily-cloudcode-pa.sandbox.googleapis.com",
+        base_url: str = "https://daily-cloudcode-pa.googleapis.com",
     ):
         self.api_key = api_key
         self.project_id = project_id
@@ -1163,7 +1200,30 @@ class AntigravityClient(LLMClientBase):
         return f"-{random.SystemRandom().randrange(9_000_000_000_000_000_000)}"
 
     @staticmethod
-    def _convert_messages(messages: list[dict]) -> tuple[list[dict], dict]:
+    def _supports_multimodal_function_response(model: str) -> bool:
+        """Gemini 3+ (and Claude/GPT-OSS behind Cloud Code Assist) accept
+        images nested inside ``functionResponse.parts``; Gemini < 3 needs a
+        separate user image turn. Mirrors ``supportsMultimodalFunctionResponse``
+        in the main agent's google-shared.ts."""
+        import re as _re
+        m = _re.match(r"^gemini(?:-live)?-(\d+)", (model or "").lower())
+        if m:
+            return int(m.group(1)) >= 3
+        return True
+
+    @staticmethod
+    def _requires_thought_signature(model: str) -> bool:
+        """Gemini 3+ requires thoughtSignature on functionCall parts."""
+        import re as _re
+        low = (model or "").lower()
+        if "claude" in low or "gpt-" in low:
+            return False
+        m = _re.match(r"^gemini(?:-live)?-(\d+)", low)
+        if m:
+            return int(m.group(1)) >= 3
+        return False
+
+    def _convert_messages(self, messages: list[dict], model: str = "") -> tuple[list[dict], dict]:
         """OpenAI-format messages -> Google contents (role user/model + parts).
 
         Returns ``(contents, tool_id_to_name)`` where the second value maps
@@ -1209,7 +1269,13 @@ class AntigravityClient(LLMClientBase):
                     call_name = fn.get("name", "")
                     if call_id:
                         tool_id_to_name[call_id] = call_name
-                    parts.append({"functionCall": {"id": call_id, "name": call_name, "args": args}})
+                    fc_part: dict = {"functionCall": {"id": call_id, "name": call_name, "args": args}}
+                    sig = tc.get("thought_signature") or tc.get("thoughtSignature")
+                    if sig:
+                        fc_part["thoughtSignature"] = sig
+                    elif self._requires_thought_signature(model):
+                        fc_part["thoughtSignature"] = "skip_thought_signature_validator"
+                    parts.append(fc_part)
                 if not parts:
                     continue
                 contents.append({"role": "model", "parts": parts})
@@ -1231,22 +1297,41 @@ class AntigravityClient(LLMClientBase):
                             mime, data = _split_data_uri(url)
                             if data:
                                 image_parts.append({"inlineData": {"mimeType": mime or "image/png", "data": data}})
+                # Mirror main Aery google-shared.ts: shrink oversized inline
+                # images BEFORE they reach the wire — Cloud Code Assist 400s
+                # on multi-megabyte inline payloads.
+                from aery_plugin.image_resize import resize_image_data_uri
+                resized_parts = []
+                for part in image_parts:
+                    uri = "data:{0};base64,{1}".format(part["inlineData"]["mimeType"], part["inlineData"]["data"])
+                    new_uri = resize_image_data_uri(uri)
+                    mime2, data2 = _split_data_uri(new_uri)
+                    if data2:
+                        resized_parts.append({"inlineData": {"mimeType": mime2 or "image/png", "data": data2}})
+                image_parts = resized_parts
+
+                has_images = bool(image_parts)
+                # Gemini 3+ / Claude accept images nested inside
+                # functionResponse.parts; the response text notes the image.
+                response_value = "\n".join(text_parts) if text_parts else (
+                    "(see attached image)" if has_images else ""
+                )
                 part = {
                     "functionResponse": {
                         "id": tool_call_id,
                         "name": tool_name,
-                        "response": {"output": "\n".join(text_parts)},
+                        "response": {"output": response_value},
                     }
                 }
+                if has_images and self._supports_multimodal_function_response(model):
+                    part["functionResponse"]["parts"] = image_parts
                 if contents and contents[-1]["role"] == "user" and any(
                     "functionResponse" in p for p in contents[-1]["parts"]
                 ):
                     contents[-1]["parts"].append(part)
                 else:
                     contents.append({"role": "user", "parts": [part]})
-                # Tool-result images go in a separate user turn (universally
-                # accepted shape, mirrors the main agent's Gemini<3 path).
-                if image_parts:
+                if has_images and not self._supports_multimodal_function_response(model):
                     contents.append({"role": "user", "parts": [{"text": "Tool result image:"}, *image_parts]})
         return contents, tool_id_to_name
 
@@ -1258,7 +1343,7 @@ class AntigravityClient(LLMClientBase):
         ]
         system_text = "\n".join(system_texts).strip()
 
-        contents, _tool_map = self._convert_messages(messages)
+        contents, _tool_map = self._convert_messages(messages, model=model)
         generation_config: dict = {}
         temperature = kwargs.get("temperature")
         if temperature is not None:
@@ -1334,6 +1419,7 @@ class AntigravityClient(LLMClientBase):
                     retryable=_is_retryable(resp.status_code) or _is_retryable_text(body),
                 )
             tool_index = 0
+            pending_sig = ""
             async for line in resp.aiter_lines():
                 line = line.strip()
                 if not line or line.startswith(":") or line.startswith("event:") or line.startswith("id:") or line.startswith("retry:"):
@@ -1351,12 +1437,18 @@ class AntigravityClient(LLMClientBase):
                 parts = ((candidate.get("content") or {}).get("parts")) or []
                 has_function_call = False
                 for part in parts:
+                    part_sig = part.get("thoughtSignature") or part.get("thought_signature") or ""
+                    if part_sig:
+                        pending_sig = part_sig
+                    if part.get("thought") is True:
+                        # Internal thinking part — never leak into visible chat text
+                        continue
                     if part.get("text") is not None and str(part.get("text", "")) != "":
                         yield {"choices": [{"delta": {"content": part["text"]}}]}
                     if part.get("functionCall"):
                         has_function_call = True
                         fc = part["functionCall"]
-                        tc = {
+                        tc: dict = {
                             "index": tool_index,
                             "id": fc.get("id", ""),
                             "function": {
@@ -1364,6 +1456,9 @@ class AntigravityClient(LLMClientBase):
                                 "arguments": json.dumps(fc.get("args") or {}, ensure_ascii=False),
                             },
                         }
+                        sig = part_sig or pending_sig
+                        if sig:
+                            tc["thought_signature"] = sig
                         tool_index += 1
                         yield {"choices": [{"delta": {"tool_calls": [tc]}}]}
                 if candidate.get("finishReason"):
@@ -1371,23 +1466,47 @@ class AntigravityClient(LLMClientBase):
                     yield {"choices": [{"delta": {}, "finish_reason": reason}]}
 
     async def chat_stream(self, messages: list[dict], model: str, max_tokens: int = 8192, **kwargs) -> Any:
-        """Yield OpenAI-style streaming chunks for the Cloud Code Assist API."""
+        """Yield OpenAI-style streaming chunks for the Cloud Code Assist API.
+
+        Tries the configured ``base_url`` first, then the Cloud Code Assist
+        endpoint fallbacks (mirroring main Aery's
+        ANTIGRAVITY_ENDPOINT_FALLBACKS): a 404/5xx on one endpoint rolls over
+        to the next, so models the gateway serves from a different host still
+        stream instead of surfacing a hard 404.
+        """
         payload = self._build_payload(messages, model, max_tokens, **kwargs)
-        url = f"{self.base_url}/v1internal:streamGenerateContent?alt=sse"
         headers = self._request_headers()
+
+        endpoints: list[str] = []
+        for ep in (self.base_url, *self._ENDPOINT_FALLBACKS):
+            ep = ep.rstrip("/")
+            if ep not in endpoints:
+                endpoints.append(ep)
+
         max_retries = 3
         delay = 2.0
-        for attempt in range(max_retries + 1):
-            try:
-                async for chunk in self._stream_sse(url, payload, headers):
-                    yield chunk
-                return
-            except APIError as e:
-                if e.retryable and attempt < max_retries:
-                    await asyncio.sleep(delay)
-                    delay *= 2
-                    continue
-                raise
+        last_error: Optional[APIError] = None
+        for ep_index, base in enumerate(endpoints):
+            url = f"{base}/v1internal:streamGenerateContent?alt=sse"
+            for attempt in range(max_retries + 1):
+                try:
+                    async for chunk in self._stream_sse(url, payload, headers):
+                        yield chunk
+                    return
+                except APIError as e:
+                    last_error = e
+                    # Endpoint-level failure (model moved / gateway 5xx):
+                    # roll to the next host; 429 throttling retries in place.
+                    endpoint_bad = e.status_code in (404, 501, 502, 503, 504)
+                    if endpoint_bad and ep_index < len(endpoints) - 1:
+                        break
+                    if e.retryable and attempt < max_retries:
+                        await asyncio.sleep(delay)
+                        delay *= 2
+                        continue
+                    raise
+        if last_error is not None:
+            raise last_error
 
     async def chat(self, messages: list[dict], model: str, max_tokens: int = 8192, **kwargs) -> dict:
         """Non-streaming: consume the SSE stream and assemble an OpenAI-style
@@ -1406,6 +1525,8 @@ class AntigravityClient(LLMClientBase):
                 existing = tool_calls[idx]
                 if tc.get("id"):
                     existing["id"] = tc["id"]
+                if tc.get("thought_signature"):
+                    existing["thought_signature"] = tc["thought_signature"]
                 fn = tc.get("function") or {}
                 if fn.get("name"):
                     existing["function"]["name"] += fn["name"]
@@ -1523,6 +1644,13 @@ def _resolve_api_key(provider_id: str, auth_entry: dict) -> str:
         # No expiry field — use access token as-is (some providers don't track expiry)
         return access
 
+    raise APIError(
+        f"Provider '{provider_id}' is not authenticated or has no API key. "
+        "Configure it in Settings → Provider & Credentials.",
+        status_code=401,
+        retryable=False,
+    )
+
 
 _OAUTH_API_CONFIGS: dict[str, dict] = {
     "kilo": {
@@ -1546,6 +1674,11 @@ _OAUTH_API_CONFIGS: dict[str, dict] = {
         "endpoint": "/v1/messages",
     },
     "google-antigravity": {
+        "base_url": "https://daily-cloudcode-pa.googleapis.com",
+        "api_type": "google",
+        "endpoint": "/v1internal:streamGenerateContent",
+    },
+    "google-gemini-cli": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
         "api_type": "google",
         "endpoint": "/v1beta/models",
