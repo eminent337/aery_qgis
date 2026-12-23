@@ -553,27 +553,6 @@ class QGISCodeExecutor(QObject):
                         else:
                             # Return as data URL so LLM can see it as image (multimodal) not confusing raw base64 text
                             response = {"id": req_id, "success": True, "result": f"data:image/png;base64,{b64}"}
-                    elif code.startswith("__tool__:"):
-                        # Typed tool dispatch (GeoLibre-style main-thread tools).
-                        # Format: __tool__:<name>:<json params>
-                        try:
-                            _rest = code[len("__tool__:"):]
-                            _name, _params_json = _rest.split(":", 1)
-                            _params = json.loads(_params_json)
-                            from aery_plugin.tools_new import create_tools
-                            _tool_map = {t.name: t for t in create_tools()}
-                            _tool = _tool_map.get(_name)
-                            if _tool is None:
-                                response = {"id": req_id, "success": False, "error": f"Unknown typed tool: {_name}"}
-                            else:
-                                _result = _tool.handler(_params, None)
-                                response = {"id": req_id, "success": True, "result": _result}
-                        except Exception as _te:
-                            import traceback as _tb2
-                            response = {
-                                "id": req_id, "success": False,
-                                "error": f"Typed tool failed: {_te}\n{_tb2.format_exc()}",
-                            }
                     elif code == "__ask_user__":
                         # Forward run_id so the answer can be tied back to the triggering turn
                         qp = {**metadata.get("params", {}), "run_id": metadata.get("run_id")}
@@ -1178,12 +1157,7 @@ class QGISCodeExecutor(QObject):
         automatically prioritized in _priority_queue for zero-lag responsiveness.
         """
         if priority is None:
-            priority = (
-                code in ("__capture_canvas__", "__get_project_context__")
-                or code.startswith("__tool__:capture_canvas")
-                or code.startswith("__tool__:zoom_to_")
-                or code.startswith("__tool__:set_layer_visibility")
-            )
+            priority = code in ("__capture_canvas__", "__get_project_context__")
         result_queue: queue.Queue = queue.Queue()
         entry = ("direct", code, result_queue, {
             "method": "run_code",

@@ -389,11 +389,13 @@ def test_curated_tool_registry_surface():
 
     reg = ToolRegistry(executor=None, iface=None, agent=None)
     names = set(reg._tools.keys())
-    assert len(names) == 37
+    assert len(names) == 39
     assert names == CURATED_QGIS_TOOLS
 
     for required in (
         "fetch_place_boundary",
+        "geocode_place",
+        "draw_polygon_layer",
         "compute_satellite_swath_footprint",
         "convert_geodetic_height",
         "chain_processing_algorithms",
@@ -427,6 +429,8 @@ def test_curated_tool_registry_surface():
         "compute_satellite_swath_footprint",
         "convert_geodetic_height",
         "fetch_place_boundary",
+        "geocode_place",
+        "draw_polygon_layer",
     ):
         schema = reg._tools[eo_tool]["parameters"]
         assert schema["type"] == "object"
@@ -562,12 +566,199 @@ def test_fetch_place_boundary_fallback_logic(monkeypatch):
         }]
 
     monkeypatch.setattr(eo_stac, "_nominatim_query_geojson", fake_nominatim)
+    monkeypatch.setattr(eo_stac, "_overpass_query_place_polygon", lambda *a, **kw: None)
     res = eo_stac.fetch_place_boundary_geojson("Gbawe, Ghana")
     assert res["geometry_source"] == "parent_admin_boundary"
+    assert res["is_exact_match"] is False
+    assert res["found_exact_boundary"] is False
     assert res["geometry_type"] == "Polygon"
     assert "Weija-Gbawe" in res["matched_name"]
     assert res["feature_collection"]["type"] == "FeatureCollection"
     assert len(calls) == 2
+
+
+def test_fetch_place_boundary_rejects_poi_prefers_admin_and_supports_overpass(monkeypatch):
+    from aery_plugin import eo_stac
+
+    # 1) Hotel / building POI polygon must be rejected in favor of real boundary/place polygon
+    poi_and_admin = [
+        {
+            "properties": {
+                "display_name": "Gbawe Lodge, Gbawe, Ghana",
+                "name": "Gbawe Lodge",
+                "category": "tourism",
+                "type": "hotel",
+            },
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[-0.31, 5.58], [-0.309, 5.58], [-0.309, 5.581], [-0.31, 5.581], [-0.31, 5.58]]],
+            },
+        },
+        {
+            "properties": {
+                "display_name": "Gbawe, Greater Accra Region, Ghana",
+                "name": "Gbawe",
+                "category": "boundary",
+                "type": "administrative",
+            },
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[-0.33, 5.56], [-0.29, 5.56], [-0.29, 5.60], [-0.33, 5.60], [-0.33, 5.56]]],
+            },
+        },
+    ]
+    monkeypatch.setattr(eo_stac, "_nominatim_query_geojson", lambda q, limit=5, timeout=15.0: poi_and_admin)
+    monkeypatch.setattr(eo_stac, "_overpass_query_place_polygon", lambda *a, **kw: None)
+    res_admin = eo_stac.fetch_place_boundary_geojson("Gbawe, Ghana", allow_parent_fallback=False)
+    assert res_admin["found_exact_boundary"] is True
+    assert res_admin["is_exact_match"] is True
+    assert res_admin["geometry_source"] == "exact_osm_boundary"
+    assert res_admin["matched_name"].startswith("Gbawe, Greater Accra")
+
+    # 2) Only POI + Point -> Overpass Pass 1.5 supplies exact named-area polygon
+    poi_and_point = [
+        poi_and_admin[0],
+        {
+            "properties": {
+                "display_name": "Gbawe, Weija-Gbawe Municipal District, Ghana",
+                "category": "place",
+                "type": "town",
+                "address": {"county": "Weija-Gbawe Municipal District", "country": "Ghana"},
+            },
+            "geometry": {"type": "Point", "coordinates": [-0.3128, 5.5849]},
+        },
+    ]
+    monkeypatch.setattr(eo_stac, "_nominatim_query_geojson", lambda q, limit=5, timeout=15.0: poi_and_point)
+    monkeypatch.setattr(
+        eo_stac,
+        "_overpass_query_place_polygon",
+        lambda name, lat, lon, timeout=8.0: {
+            "place": name,
+            "matched_name": "Gbawe",
+            "geometry_source": "overpass_area_boundary",
+            "geometry_type": "Polygon",
+            "bbox": [-0.33, 5.56, -0.29, 5.60],
+            "feature_collection": {
+                "type": "FeatureCollection",
+                "features": [{
+                    "type": "Feature",
+                    "properties": {"query_place": name, "matched_name": "Gbawe", "geometry_source": "overpass_area_boundary"},
+                    "geometry": {
+                        "type": "Polygon",
+                        "coordinates": [[[-0.33, 5.56], [-0.29, 5.56], [-0.29, 5.60], [-0.33, 5.60], [-0.33, 5.56]]],
+                    },
+                }],
+            },
+        },
+    )
+    res_ov = eo_stac.fetch_place_boundary_geojson("Gbawe, Ghana", allow_parent_fallback=False)
+    assert res_ov["found_exact_boundary"] is True
+    assert res_ov["is_exact_match"] is True
+    assert res_ov["geometry_source"] == "overpass_area_boundary"
+
+
+def test_fetch_place_boundary_no_silent_parent_when_disabled(monkeypatch):
+    from aery_plugin import eo_stac
+
+    calls = []
+
+    def fake_nominatim(q, limit=5, timeout=15.0):
+        calls.append(q)
+        return [{
+            "properties": {
+                "display_name": "Gbawe, Weija-Gbawe Municipal District, Greater Accra Region, Ghana",
+                "category": "place",
+                "type": "town",
+                "address": {"county": "Weija-Gbawe Municipal District", "country": "Ghana"},
+            },
+            "bbox": [-0.33, 5.56, -0.29, 5.60],
+            "geometry": {"type": "Point", "coordinates": [-0.3128, 5.5849]},
+        }]
+
+    monkeypatch.setattr(eo_stac, "_nominatim_query_geojson", fake_nominatim)
+    monkeypatch.setattr(eo_stac, "_overpass_query_place_polygon", lambda *a, **kw: None)
+    res = eo_stac.fetch_place_boundary_geojson("Gbawe, Ghana", allow_parent_fallback=False)
+    assert res["found_exact_boundary"] is False
+    assert res["is_exact_match"] is False
+    assert res["feature_collection"] is None
+    assert res["geometry_source"] == "none"
+    assert res["query_point"] == {"lon": -0.3128, "lat": 5.5849}
+    assert "Weija-Gbawe Municipal District, Ghana" in res["parent_admin_options"]
+    assert len(calls) == 1  # must NOT silently fetch parent admin boundary
+
+
+def test_geocode_place_and_draw_polygon_layer_in_qgis(qgis_app, tmp_path, monkeypatch):
+    from aery_plugin import eo_stac
+
+    monkeypatch.setattr(
+        eo_stac,
+        "_nominatim_geocode",
+        lambda q, limit=5, viewbox=None, timeout=15.0: [{
+            "properties": {
+                "name": "Gbawe Zero",
+                "display_name": "Gbawe Zero, Accra, Ghana",
+                "category": "highway",
+                "type": "bus_stop",
+                "osm_type": "node",
+                "address": {"town": "Gbawe", "country": "Ghana"},
+            },
+            "bbox": [-0.315, 5.582, -0.311, 5.586],
+            "geometry": {"type": "Point", "coordinates": [-0.313, 5.584]},
+        }],
+    )
+    cands = eo_stac.geocode_place_candidates("Gbawe Zero", limit=3, viewbox=[-0.4, 5.5, -0.2, 5.7])
+    assert len(cands) == 1
+    assert cands[0]["lat"] == 5.584 and cands[0]["lon"] == -0.313
+    assert cands[0]["address"] == {"town": "Gbawe", "country": "Ghana"}
+
+    # Validation checks
+    with pytest.raises(ValueError, match="at least 3"):
+        eo_stac.build_custom_polygon_geojson([[-0.3, 5.5], [-0.2, 5.5]], "Bad Ring")
+    with pytest.raises(ValueError, match=r"\[lon, lat\]"):
+        eo_stac.build_custom_polygon_geojson(
+            [[190.0, 5.5], [190.1, 5.5], [190.1, 5.6]], "Out of range", crs="EPSG:4326"
+        )
+    with pytest.raises(ValueError, match="at least 3"):
+        eo_stac.build_custom_polygon_geojson(
+            [[-0.3, 5.5], [-0.3, 5.5], [-0.2, 5.5]], "Duplicate"
+        )
+
+    # Open ring auto-closes cleanly
+    open_ring = [[-0.32, 5.57], [-0.30, 5.57], [-0.30, 5.59], [-0.32, 5.59]]
+    poly = eo_stac.build_custom_polygon_geojson(
+        open_ring,
+        layer_name="Gbawe Approx AOI",
+        crs="EPSG:4326",
+        source_note="Derived from surrounding landmarks",
+        boundary_type="approximate_landmark_derived",
+    )
+    saved_ring = poly["feature_collection"]["features"][0]["geometry"]["coordinates"][0]
+    assert saved_ring[0] == saved_ring[-1]
+    assert poly["vertex_count"] == 4
+
+    # Mount inside a saved project, test dashed style, area_km2, and replace_existing=True
+    proj = QgsProject.instance()
+    proj.clear()
+    proj_file = tmp_path / "poly_test.qgz"
+    proj.setFileName(str(proj_file))
+    proj.write()
+
+    m1 = eo_stac.mount_custom_polygon_in_qgis(
+        poly, layer_name="Gbawe Approx AOI", color_hex="#d97706", dashed=True, replace_existing=True
+    )
+    assert m1["dashed"] is True
+    assert m1["area_km2"] > 1.0
+    assert m1["perimeter_km"] > 4.0
+    assert m1["replaced_previous"] == 0
+    assert m1["path"].startswith(str(tmp_path))
+
+    # Re-mount same name -> replaces without duplicating
+    m2 = eo_stac.mount_custom_polygon_in_qgis(
+        poly, layer_name="Gbawe Approx AOI", color_hex="#19868f", dashed=False, replace_existing=True
+    )
+    assert m2["dashed"] is False
+    assert m2["replaced_previous"] == 1
+    assert len([l for l in proj.mapLayers().values() if l.name() == "Gbawe Approx AOI"]) == 1
 
 
 def test_run_qgis_code_always_allow_persists_across_runs_and_resets(tmp_path):

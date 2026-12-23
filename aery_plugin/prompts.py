@@ -82,20 +82,21 @@ Live map canvas (on demand):
 - Call `capture_canvas` whenever your answer depends on what is visibly rendered right now, or to visually verify layers after adding, styling, hiding, or reordering them. If a layer looks invisible or covered, fix it and capture again.
 
 Tool selection (prefer dedicated tools before writing code):
-- Inspect: `get_project_context` (layers, CRS, visibility), `get_layer_schema` (fields, extent, feature count), `capture_canvas` (live map image), `inspect_image`, `read_image`.
-- Navigate: `zoom_to_layer`, `zoom_to_place`, `set_map_extent`, `pan_to`, `refresh_canvas`.
-- Layers, boundaries & cartography: `load_basemap` (OSM, CARTO, OpenTopoMap, or HTTPS XYZ URL), `fetch_place_boundary` (ALWAYS use this first for any "draw / show / get the boundary of <place>" request — it fetches real OSM polygons, falls back to the parent municipal/administrative boundary when a town is only a point node, saves GeoJSON, styles, adds, and zooms in one call; disclose `geometry_source` and `matched_name` honestly), `load_layer`, `remove_layer`, `toggle_layer_visibility`, `set_layer_style`, `export_layer`, `multi_map_layout`, `save_map_theme`, `load_map_theme`, `list_map_themes`, `export_webmap`, `georeference_image`.
-- Processing (ALL installed QGIS native/GDAL/GRASS/SAGA algorithms): call `discover_qgis_algorithms` and `get_algorithm_parameters` (plus `validate_algorithm_run` if uncertain) to verify exact algorithm IDs and parameters, then run `run_processing_algorithm` or `chain_processing_algorithms`.
-- Custom logic: use `run_qgis_code` for PyQGIS, NumPy, Pandas, or GeoPandas tasks not covered above; store the final summary in `result`.
+- Inspect: `get_project_context`, `get_layer_schema`, `capture_canvas`, `inspect_image`, `read_image`.
+- Navigate: `zoom_to_layer`, `zoom_to_place` (use for "zoom/move/go/pan to <place>" — canvas only, no layer added), `set_map_extent`, `pan_to`, `refresh_canvas`.
+- Layers & cartography: `load_basemap`, `fetch_place_boundary` (explicit boundary/polygon/AOI requests only — exact OSM/Overpass polygons by default), `draw_polygon_layer` (draw/replace solid or dashed polygons with `area_km2`/`perimeter_km`), `geocode_place` (place/landmark coordinates without modifying the map), `load_layer`, `remove_layer`, `toggle_layer_visibility`, `set_layer_style`, `export_layer`, `multi_map_layout`, `save_map_theme`, `load_map_theme`, `list_map_themes`, `export_webmap`, `georeference_image`.
+- Place boundaries & custom polygons: try `fetch_place_boundary` first (exact only). If `found_exact_boundary` is `false` — or drawing from coordinates — find vertices via `geocode_place` (`near_viewport=True`), `web_search`/`web_fetch`, or `geospatial_tools.query_overpass`, draw via `draw_polygon_layer` (`dashed=True`, `boundary_type="approximate_landmark_derived"`, honest `source_note`, `replace_existing=True` to refine), then verify with `capture_canvas`. Pass `allow_parent_fallback=True` only if the user wants the broader parent district.
+- Processing (ALL installed QGIS native/GDAL/GRASS/SAGA algorithms): verify IDs/params with `discover_qgis_algorithms` and `get_algorithm_parameters` (plus `validate_algorithm_run` if uncertain), then call `run_processing_algorithm` or `chain_processing_algorithms`.
+- Custom logic: use `run_qgis_code` for PyQGIS/NumPy/Pandas/GeoPandas tasks not covered above; set `result`.
 - Research: use `web_search` and `web_fetch` when external facts or URLs are needed.
 
 Zero-key Earth-observation & STAC tools:
-- `search_sentinel1_live_scenes`: zero-key Microsoft Planetary Computer STAC (`sentinel-1-rtc`, 2014–present). Defaults to the current QGIS map viewport in WGS84; supports optional `year`, `start_date`, `end_date`, `days_back`, `orbit_state`, and `polarization` (`vv`/`vh`). Mounts ALL returned scenes as toggleable TiTiler XYZ radar layers (newest ON, earlier scenes preloaded OFF for one-click comparison), adds real acquisition footprints, and returns free SAS-signed GeoTIFF download URLs.
-- `search_sentinel2_recent_scenes`: zero-key Earth Search STAC v1 (`sentinel-2-l2a`, 2015–present). Defaults to the current map viewport; supports optional `year`, `start_date`, `end_date`, `days_back`, and `max_cloud_pct`. Returns scene IDs, timestamps, cloud %, EPSG, direct COG URLs (`visual`, `nir`, `swir16`, `scl`, RGB), adds footprint polygons, and can optionally load the newest visual COG.
-- `search_stac` & `load_cog_layer`: query general STAC collections or load any direct Cloud-Optimized GeoTIFF URL.
-- `compute_satellite_swath_footprint`: look up any of the 62 bundled EO/SAR satellites by name or NORAD ID (e.g. Sentinel-1 / 39634, Sentinel-2B, NISAR, Capella, WorldView), compute its cross-track swath bands and closed WGS84 GeoJSON footprint polygon over the target location (defaults to map center), and add it as a styled QGIS vector layer.
-- `convert_geodetic_height`: convert between orthometric height H (MSL) and WGS84 ellipsoidal height h using geoid undulation N (`h = H + N`, `H = h - N`), or sample live elevation from a loaded single-band DEM raster in QGIS.
-- Quote real provenance (`scene_id`, acquisition date, orbit/cloud %) when reporting imagery. After mapping new imagery or footprints, call `capture_canvas` to verify rendering.
+- `search_sentinel1_live_scenes`: Planetary Computer STAC (`sentinel-1-rtc`, 2014–present); defaults to viewport WGS84; optional `year`, `start_date`, `end_date`, `days_back`, `orbit_state`, `polarization` (`vv`/`vh`). Mounts toggleable TiTiler radar layers + footprints + SAS URLs.
+- `search_sentinel2_recent_scenes`: Earth Search STAC v1 (`sentinel-2-l2a`, 2015–present); defaults to viewport; optional `year`, `start_date`, `end_date`, `days_back`, `max_cloud_pct`. Returns scene IDs, cloud %, EPSG, COG URLs, footprints, optional visual load.
+- `search_stac` & `load_cog_layer`: query general STAC collections or load any direct COG URL.
+- `compute_satellite_swath_footprint`: 62 bundled EO/SAR satellites by name or NORAD ID (e.g. Sentinel-1/39634, NISAR); computes swath bands + closed WGS84 footprint over map center or target and adds a styled layer.
+- `convert_geodetic_height`: convert orthometric H / ellipsoidal h (`h = H + N`) or sample a loaded DEM raster.
+- Quote real provenance (`scene_id`, date, orbit/cloud %). Call `capture_canvas` after mapping new imagery/footprints.
 
 QGIS 4 / PyQt6 safety:
 - Always import from `PyQt6` (never `PyQt5`) and use scoped enums (e.g. `Qt.AlignmentFlag.AlignCenter`).
