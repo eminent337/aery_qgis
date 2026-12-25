@@ -33,6 +33,7 @@ CURATED_QGIS_TOOLS = frozenset({
     # Layers, Boundaries & Cartography (20)
     "load_basemap",
     "fetch_place_boundary",
+    "fetch_osm_features",
     "draw_polygon_layer",
     "load_layer",
     "load_ogc_layer",

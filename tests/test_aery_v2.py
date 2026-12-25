@@ -391,12 +391,13 @@ def test_curated_tool_registry_surface():
 
     reg = ToolRegistry(executor=None, iface=None, agent=None)
     names = set(reg._tools.keys())
-    assert len(names) == 51
+    assert len(names) == 52
     assert names == CURATED_QGIS_TOOLS
 
     for required in (
         "reorder_layers",
         "create_hillshade_layer",
+        "fetch_osm_features",
         "query_features",
         "open_3d_terrain_view",
         "export_processing_model",
@@ -3612,3 +3613,147 @@ def test_run2_fixes_async_memory_layers_multiline_imports_and_session_vars():
     assert classify(ImportError("cannot import name 'processing' from 'qgis.core'"))["category"] == "processing_import_from_core"
     assert classify(ImportError("cannot import name 'QWKB' from 'qgis.core'"))["category"] == "qwkb_import_error"
     assert classify(TypeError("QgsProcessingUtils.mapLayerFromString(): not enough arguments"))["category"] == "maplayerfromstring_args"
+
+
+def test_run3_label_formatting_and_classifier_hints():
+    """Regression test for Project 1 Run 3: formatted numeric labels with halo, plus labeling/export classifier hints."""
+    from PyQt6.QtCore import QMetaType
+    from qgis.core import QgsFeature, QgsField, QgsGeometry, QgsProject, QgsVectorLayer
+    from aery_plugin.error_classifier import classify
+    from aery_plugin.tool_pro_gis import apply_pro_layer_style
+
+    proj = QgsProject.instance()
+    vl = QgsVectorLayer("Polygon?crs=EPSG:32630", "Solar Parcels Label Test", "memory")
+    assert vl.isValid()
+    vl.dataProvider().addAttributes([
+        QgsField("name", QMetaType.Type.QString),
+        QgsField("area_ha", QMetaType.Type.Double),
+    ])
+    vl.updateFields()
+    f = QgsFeature(vl.fields())
+    f.setGeometry(QgsGeometry.fromWkt("POLYGON((0 0, 1000 0, 1000 1000, 0 1000, 0 0))"))
+    f.setAttributes(["Parcel A", 42787.141225837484])
+    vl.dataProvider().addFeatures([f])
+    proj.addMapLayer(vl)
+    try:
+        # Double *_ha field -> rounded expression with ' ha' unit + crisp 9pt white halo
+        res_num = apply_pro_layer_style("Solar Parcels Label Test", mode="keep", label_field="area_ha")
+        assert res_num["success"] is True
+        assert vl.labelsEnabled() is True
+        s = vl.labeling().settings()
+        assert s.isExpression is True
+        assert s.fieldName == 'format_number("area_ha", 1) || \' ha\''
+        assert s.format().size() == 9.0
+        assert s.format().buffer().enabled() is True
+
+        # String field -> plain field name with halo
+        res_str = apply_pro_layer_style("Solar Parcels Label Test", mode="keep", label_field="name")
+        assert res_str["success"] is True
+        s2 = vl.labeling().settings()
+        assert s2.isExpression is False
+        assert s2.fieldName == "name"
+        assert s2.format().buffer().enabled() is True
+
+        # Custom expression -> accepted with isExpression=True
+        expr = "round(\"area_ha\", 0) || ' ha'"
+        res_expr = apply_pro_layer_style("Solar Parcels Label Test", mode="keep", label_field=expr)
+        assert res_expr["success"] is True
+        s3 = vl.labeling().settings()
+        assert s3.isExpression is True
+        assert s3.fieldName == expr
+    finally:
+        proj.removeMapLayer(vl.id())
+
+    assert classify(AttributeError("'QgsVectorLayerSimpleLabeling' object has no attribute 'setFormat'"))["category"] == "simple_labeling_setformat"
+    assert classify(RuntimeError("Algorithm 'native:savevectorlayer' not found in QGIS Processing registry."))["category"] == "savevectorlayer_not_found"
+
+
+def test_fetch_osm_features_all_geom_types_boundary_clip_and_utm_reproject(monkeypatch):
+    """fetch_osm_features preserves Point+Line+Polygon, clips strictly to study boundary, and reprojects to target CRS."""
+    from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature, QgsGeometry, QgsProject, QgsVectorLayer
+    import aery_plugin.geospatial_tools as geo_tools
+    from aery_plugin.prompts import build_system_prompt
+    from aery_plugin.tool_pro_gis import _build_osm_overpass_ql, fetch_osm_features
+
+    # Build square study boundary around (0.0..0.1, 5.8..5.9) in EPSG:4326
+    proj = QgsProject.instance()
+    bl = QgsVectorLayer("Polygon?crs=EPSG:4326", "OSM Study Boundary", "memory")
+    assert bl.isValid()
+    bf = QgsFeature()
+    b_geom = QgsGeometry.fromWkt("POLYGON((0.0 5.8, 0.1 5.8, 0.1 5.9, 0.0 5.9, 0.0 5.8))")
+    bf.setGeometry(b_geom)
+    bl.dataProvider().addFeatures([bf])
+    proj.addMapLayer(bl)
+
+    mock_data = {
+        "elements": [
+            # River line crossing from outside west (-0.05) through inside to outside east (0.15)
+            {"type": "node", "id": 1, "lon": -0.05, "lat": 5.85},
+            {"type": "node", "id": 2, "lon": 0.05, "lat": 5.85},
+            {"type": "node", "id": 3, "lon": 0.15, "lat": 5.85},
+            {"type": "way", "id": 100, "nodes": [1, 2, 3], "tags": {"waterway": "river", "name": "Test River"}},
+            # Lake polygon strictly inside
+            {"type": "node", "id": 10, "lon": 0.02, "lat": 5.82},
+            {"type": "node", "id": 11, "lon": 0.04, "lat": 5.82},
+            {"type": "node", "id": 12, "lon": 0.04, "lat": 5.84},
+            {"type": "node", "id": 13, "lon": 0.02, "lat": 5.84},
+            {"type": "way", "id": 200, "nodes": [10, 11, 12, 13, 10], "tags": {"natural": "water", "name": "Inner Pond"}},
+            # Lake polygon strictly outside (must be dropped)
+            {"type": "node", "id": 20, "lon": 0.20, "lat": 5.82},
+            {"type": "node", "id": 21, "lon": 0.22, "lat": 5.82},
+            {"type": "node", "id": 22, "lon": 0.22, "lat": 5.84},
+            {"type": "node", "id": 23, "lon": 0.20, "lat": 5.84},
+            {"type": "way", "id": 201, "nodes": [20, 21, 22, 23, 20], "tags": {"natural": "water", "name": "Outer Pond"}},
+            # Tagged point inside & outside
+            {"type": "node", "id": 300, "lon": 0.05, "lat": 5.87, "tags": {"natural": "water", "name": "Inner Spring"}},
+            {"type": "node", "id": 301, "lon": 0.25, "lat": 5.87, "tags": {"natural": "water", "name": "Outer Spring"}},
+        ]
+    }
+    monkeypatch.setattr(geo_tools, "query_overpass", lambda query, timeout=60: mock_data)
+
+    added_ids = [bl.id()]
+    try:
+        res = fetch_osm_features(
+            category="water",
+            boundary_layer="OSM Study Boundary",
+            layer_name="Test Water",
+            clip_to_boundary=True,
+            target_crs="EPSG:32630",
+        )
+        assert res["success"] is True
+        assert res["clipped_to_boundary"] is True
+        assert res["crs"] == "EPSG:32630"
+        by_type = {entry["geometry_type"]: entry for entry in res["layers"]}
+        assert set(by_type.keys()) == {"Point", "LineString", "Polygon"}
+        added_ids.extend(entry["layer_id"] for entry in res["layers"])
+
+        # Transform boundary to EPSG:32630 (with tiny 1m tolerance for float clipping)
+        xf = QgsCoordinateTransform(
+            QgsCoordinateReferenceSystem("EPSG:4326"),
+            QgsCoordinateReferenceSystem("EPSG:32630"),
+            proj.transformContext(),
+        )
+        b_utm = QgsGeometry(b_geom)
+        b_utm.transform(xf)
+        b_tol = b_utm.buffer(1.0, 4)
+
+        for gkind, entry in by_type.items():
+            lyr = proj.mapLayer(entry["layer_id"])
+            assert lyr is not None and lyr.crs().authid() == "EPSG:32630"
+            assert lyr.featureCount() == 1, f"Expected 1 clipped {gkind} feature, got {lyr.featureCount()}"
+            feat = next(lyr.getFeatures())
+            assert feat.geometry().isGeosValid()
+            assert b_tol.contains(feat.geometry()), f"{gkind} leaked outside study boundary!"
+    finally:
+        for lid in added_ids:
+            if proj.mapLayer(lid) is not None:
+                proj.removeMapLayer(lid)
+
+    # Custom tag_filter QL generation
+    ql = _build_osm_overpass_ql((5.8, -0.1, 6.0, 0.1), tag_filter="amenity=hospital|clinic")
+    assert 'nwr["amenity"~"^(hospital|clinic)$"](5.800000,-0.100000,6.000000,0.100000);' in ql
+
+    # System prompt references fetch_osm_features and stays under 6000 chars even with project context
+    prompt = build_system_prompt("2 layers loaded")
+    assert "fetch_osm_features" in prompt
+    assert len(prompt) < 6000, f"System prompt exceeded 6000 chars: {len(prompt)}"

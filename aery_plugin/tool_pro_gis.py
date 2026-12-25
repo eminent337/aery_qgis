@@ -183,7 +183,7 @@ def apply_pro_layer_style(
     iface=None,
 ) -> dict[str, Any]:
     """Apply professional symbology to both vector and raster layers in QGIS 4."""
-    from PyQt6.QtGui import QColor
+    from PyQt6.QtGui import QColor, QFont
     from qgis.core import (
         QgsCategorizedSymbolRenderer,
         QgsClassificationEqualInterval,
@@ -199,6 +199,8 @@ def apply_pro_layer_style(
         QgsSingleBandPseudoColorRenderer,
         QgsSingleSymbolRenderer,
         QgsStyle,
+        QgsTextBufferSettings,
+        QgsTextFormat,
         QgsVectorLayer,
         QgsVectorLayerSimpleLabeling,
     )
@@ -378,14 +380,48 @@ def apply_pro_layer_style(
         _apply_blend_mode(layer, blend_mode)
 
         if label_field:
-            if label_field in layer.fields().names():
+            lf_raw = str(label_field).strip()
+            field_names = layer.fields().names()
+            pls = None
+            if lf_raw in field_names:
                 pls = QgsPalLayerSettings()
-                pls.fieldName = label_field
+                fld = layer.fields().field(lf_raw)
+                ftype = (fld.typeName() or "").lower()
+                if ftype in ("double", "real", "float", "numeric", "decimal"):
+                    pls.isExpression = True
+                    lf_low = lf_raw.lower()
+                    if lf_low.endswith("_ha"):
+                        pls.fieldName = f'format_number("{lf_raw}", 1) || \' ha\''
+                    elif lf_low.endswith("_km"):
+                        pls.fieldName = f'format_number("{lf_raw}", 1) || \' km\''
+                    elif lf_low.endswith("_m"):
+                        pls.fieldName = f'format_number("{lf_raw}", 1) || \' m\''
+                    else:
+                        pls.fieldName = f'format_number("{lf_raw}", 1)'
+                else:
+                    pls.isExpression = False
+                    pls.fieldName = lf_raw
+            elif any(tok in lf_raw for tok in ("(", "||", '"', "'")):
+                pls = QgsPalLayerSettings()
+                pls.isExpression = True
+                pls.fieldName = lf_raw
+            else:
+                notes.append(f"Label field '{label_field}' not found.")
+
+            if pls is not None:
+                tf = QgsTextFormat()
+                tf.setFont(QFont("Sans Serif", 9))
+                tf.setSize(9.0)
+                tf.setColor(QColor("#111827"))
+                buf = QgsTextBufferSettings()
+                buf.setEnabled(True)
+                buf.setSize(1.0)
+                buf.setColor(QColor("#ffffff"))
+                tf.setBuffer(buf)
+                pls.setFormat(tf)
                 pls.enabled = True
                 layer.setLabeling(QgsVectorLayerSimpleLabeling(pls))
                 layer.setLabelsEnabled(True)
-            else:
-                notes.append(f"Label field '{label_field}' not found.")
 
         layer.triggerRepaint()
         if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
@@ -882,6 +918,454 @@ def register_pro_gis_tools(registry: Any) -> None:
         },
         "execute": _run_helper("create_hillshade_layer", {}, has_iface=True),
     })
+
+    registry.register({
+        "name": "fetch_osm_features",
+        "description": (
+            "Fetch OpenStreetMap vector features (via Overpass with mirror failover) for a preset "
+            "category (roads, all_roads, power, water, rivers, buildings, settlements, places, "
+            "hospitals, schools, mining) OR a custom tag_filter (e.g. 'amenity=hospital|clinic'). "
+            "Preserves ALL geometry types (Points + Lines + Polygons — never drops linear rivers or "
+            "point villages), clips strictly to boundary_layer (zero spill outside study area), and "
+            "optionally reprojects to target_crs (e.g. 'EPSG:32630'). Always prefer this over writing "
+            "manual Overpass parsers in run_qgis_code."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "description": "Preset OSM category.",
+                    "enum": [
+                        "", "roads", "all_roads", "power", "water", "rivers",
+                        "buildings", "settlements", "places", "hospitals", "schools", "mining",
+                    ],
+                    "default": "",
+                },
+                "boundary_layer": {
+                    "type": "string",
+                    "description": "Polygon layer name or ID defining the study area (used for bbox and clipping).",
+                    "default": "",
+                },
+                "bbox": {
+                    "type": "array",
+                    "description": "Optional [west, south, east, north] in EPSG:4326 if no boundary_layer is given.",
+                    "items": {"type": "number"},
+                },
+                "tag_filter": {
+                    "type": "string",
+                    "description": "Optional custom OSM tag filter (e.g. 'amenity=hospital|clinic' or 'landuse=industrial').",
+                    "default": "",
+                },
+                "layer_name": {"type": "string", "description": "Optional base layer name.", "default": ""},
+                "clip_to_boundary": {"type": "boolean", "default": True},
+                "target_crs": {"type": "string", "description": "Optional output CRS (e.g. 'EPSG:32630').", "default": ""},
+                "timeout": {"type": "integer", "default": 60},
+            },
+        },
+        "execute": _run_helper("fetch_osm_features", {}, has_iface=True),
+    })
+
+
+_OSM_CATEGORY_CLAUSES: dict[str, list[str]] = {
+    "roads": ['way["highway"~"^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link)$"]({bb});'],
+    "all_roads": ['way["highway"]({bb});'],
+    "power": [
+        'way["power"~"^(line|minor_line|cable)$"]({bb});',
+        'nwr["power"~"^(substation|plant|generator|tower)$"]({bb});',
+    ],
+    "water": [
+        'way["waterway"~"^(river|stream|canal|drain)$"]({bb});',
+        'nwr["natural"~"^(water|wetland)$"]({bb});',
+        'wr["water"]({bb});',
+        'way["landuse"="reservoir"]({bb});',
+    ],
+    "rivers": ['way["waterway"~"^(river|stream|canal|drain)$"]({bb});'],
+    "buildings": ['wr["building"]({bb});'],
+    "settlements": [
+        'node["place"~"^(city|town|village|hamlet|suburb|neighbourhood)$"]({bb});',
+        'wr["landuse"="residential"]({bb});',
+        'wr["building"]({bb});',
+    ],
+    "places": ['node["place"~"^(city|town|village|hamlet|suburb|neighbourhood)$"]({bb});'],
+    "hospitals": ['nwr["amenity"~"^(hospital|clinic|doctors|health_post)$"]({bb});'],
+    "schools": ['nwr["amenity"~"^(school|college|university|kindergarten)$"]({bb});'],
+    "mining": [
+        'nwr["landuse"="quarry"]({bb});',
+        'nwr["man_made"="mineshaft"]({bb});',
+        'nwr["industrial"="mine"]({bb});',
+    ],
+}
+
+
+def _build_osm_overpass_ql(
+    bbox_swne: tuple[float, float, float, float],
+    category: str = "",
+    tag_filter: str = "",
+    timeout: int = 60,
+) -> str:
+    """Build an Overpass QL query preserving nodes, ways, and relations."""
+    s, w, n, e = bbox_swne
+    bb = f"{s:.6f},{w:.6f},{n:.6f},{e:.6f}"
+    cat = str(category or "").strip().lower()
+    clauses: list[str] = []
+    if cat in _OSM_CATEGORY_CLAUSES:
+        clauses.extend(tpl.format(bb=bb) for tpl in _OSM_CATEGORY_CLAUSES[cat])
+    elif cat:
+        raise ValueError(
+            f"Unknown OSM category '{category}'. Valid: {sorted(_OSM_CATEGORY_CLAUSES.keys())} or pass tag_filter."
+        )
+
+    raw_tf = str(tag_filter or "").strip()
+    if raw_tf:
+        for part in re.split(r"[;,]+", raw_tf):
+            p = part.strip()
+            if not p:
+                continue
+            if "=" in p:
+                k, v = p.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if not k:
+                    continue
+                if "|" in v:
+                    clauses.append(f'nwr["{k}"~"^({v})$"]({bb});')
+                elif v in ("*", ""):
+                    clauses.append(f'nwr["{k}"]({bb});')
+                else:
+                    clauses.append(f'nwr["{k}"="{v}"]({bb});')
+            else:
+                clauses.append(f'nwr["{p}"]({bb});')
+
+    if not clauses:
+        raise ValueError("Provide either 'category' or 'tag_filter' for fetch_osm_features.")
+
+    body = "\n  ".join(clauses)
+    to = max(25, min(180, int(timeout or 60)))
+    return f"[out:json][timeout:{to}];\n(\n  {body}\n);\nout body;\n>;\nout skel qt;"
+
+
+def _stitch_relation_outer_rings(member_ways: list[list[tuple[float, float]]]) -> list[list[tuple[float, float]]]:
+    """Assemble closed outer polygon rings from relation member way coordinate lists."""
+    rings: list[list[tuple[float, float]]] = []
+    open_segs: list[list[tuple[float, float]]] = []
+    for seg in member_ways:
+        if len(seg) < 2:
+            continue
+        if len(seg) >= 4 and seg[0] == seg[-1]:
+            rings.append(seg)
+        else:
+            open_segs.append(list(seg))
+
+    while open_segs:
+        cur = open_segs.pop(0)
+        changed = True
+        while changed and cur[0] != cur[-1]:
+            changed = False
+            for idx, seg in enumerate(open_segs):
+                if cur[-1] == seg[0]:
+                    cur.extend(seg[1:])
+                    open_segs.pop(idx)
+                    changed = True
+                    break
+                if cur[-1] == seg[-1]:
+                    cur.extend(reversed(seg[:-1]))
+                    open_segs.pop(idx)
+                    changed = True
+                    break
+                if cur[0] == seg[-1]:
+                    cur = seg[:-1] + cur
+                    open_segs.pop(idx)
+                    changed = True
+                    break
+                if cur[0] == seg[0]:
+                    cur = list(reversed(seg[1:])) + cur
+                    open_segs.pop(idx)
+                    changed = True
+                    break
+        if len(cur) >= 4 and cur[0] == cur[-1]:
+            rings.append(cur)
+    return rings
+
+
+def _parse_overpass_elements(elements: list[dict[str, Any]], default_category: str = "") -> dict[str, list[dict[str, Any]]]:
+    """Parse Overpass JSON into typed point/line/polygon records without dropping any geometry type."""
+    nodes: dict[int, tuple[float, float]] = {}
+    ways: dict[int, dict[str, Any]] = {}
+    for el in elements or []:
+        etype = el.get("type")
+        eid = el.get("id")
+        if etype == "node" and eid is not None and "lon" in el and "lat" in el:
+            nodes[int(eid)] = (float(el["lon"]), float(el["lat"]))
+        elif etype == "way" and eid is not None:
+            ways[int(eid)] = el
+
+    points: list[dict[str, Any]] = []
+    lines: list[dict[str, Any]] = []
+    polygons: list[dict[str, Any]] = []
+
+    def _pick_tag(tags: dict[str, Any]) -> str:
+        for k in ("highway", "waterway", "natural", "water", "power", "amenity", "landuse", "building", "place", "man_made", "industrial"):
+            if k in tags and tags[k] not in (None, ""):
+                return f"{k}={tags[k]}"
+        return ""
+
+    for el in elements or []:
+        etype = el.get("type")
+        tags = el.get("tags") or {}
+        if not tags:
+            continue
+        osm_id = f"{etype}/{el.get('id')}"
+        name = str(tags.get("name") or tags.get("name:en") or "").strip()
+        osm_tag = _pick_tag(tags)
+        meta = {"osm_id": osm_id, "name": name, "category": default_category, "osm_tag": osm_tag}
+
+        if etype == "node" and "lon" in el and "lat" in el:
+            points.append({**meta, "coords": (float(el["lon"]), float(el["lat"]))})
+        elif etype == "way":
+            pts = [nodes[int(nid)] for nid in (el.get("nodes") or []) if int(nid) in nodes]
+            if len(pts) < 2:
+                continue
+            is_closed = len(pts) >= 4 and pts[0] == pts[-1]
+            is_linear_only = (
+                ("highway" in tags and str(tags.get("area") or "").lower() != "yes")
+                or ("waterway" in tags and str(tags.get("area") or "").lower() != "yes")
+                or (str(tags.get("power") or "") in ("line", "minor_line", "cable"))
+            )
+            if is_closed and not is_linear_only:
+                polygons.append({**meta, "rings": [pts]})
+            else:
+                lines.append({**meta, "coords": pts})
+        elif etype == "relation" and str(tags.get("type") or "") in ("multipolygon", "boundary"):
+            outer_ways: list[list[tuple[float, float]]] = []
+            for mem in el.get("members") or []:
+                if mem.get("type") == "way" and mem.get("role", "outer") in ("outer", ""):
+                    w_el = ways.get(int(mem.get("ref", -1)))
+                    if w_el is not None:
+                        w_pts = [nodes[int(nid)] for nid in (w_el.get("nodes") or []) if int(nid) in nodes]
+                        if len(w_pts) >= 2:
+                            outer_ways.append(w_pts)
+            rings = _stitch_relation_outer_rings(outer_ways)
+            if rings:
+                polygons.append({**meta, "rings": rings})
+
+    return {"Point": points, "LineString": lines, "Polygon": polygons}
+
+
+def _extract_matching_geometry(geom, want_type):
+    """Extract only parts matching ``want_type`` (Qgis.GeometryType) after polygon clipping."""
+    from qgis.core import Qgis, QgsGeometry
+
+    if geom is None or geom.isNull() or geom.isEmpty():
+        return None
+    if geom.type() == want_type:
+        return geom
+    if geom.isMultipart() or geom.wkbType() == 7:  # GeometryCollection = 7
+        try:
+            parts = geom.asGeometryCollection()
+            matched = [p for p in parts if p is not None and not p.isEmpty() and p.type() == want_type]
+            if not matched:
+                return None
+            out = QgsGeometry.collectGeometry(matched)
+            if out is not None and not out.isEmpty() and out.type() == want_type:
+                return out
+        except Exception:
+            return None
+    return None
+
+
+def fetch_osm_features(
+    category: str = "",
+    boundary_layer: str = "",
+    bbox: Optional[list[float]] = None,
+    tag_filter: str = "",
+    layer_name: str = "",
+    clip_to_boundary: bool = True,
+    target_crs: str = "",
+    timeout: int = 60,
+    iface=None,
+) -> dict[str, Any]:
+    """Fetch OSM vectors via Overpass, preserve all geometry types, clip to boundary, and optionally reproject."""
+    from PyQt6.QtCore import QMetaType
+    from qgis.core import (
+        Qgis,
+        QgsCoordinateReferenceSystem,
+        QgsCoordinateTransform,
+        QgsFeature,
+        QgsField,
+        QgsGeometry,
+        QgsPointXY,
+        QgsProject,
+        QgsVectorLayer,
+    )
+    from aery_plugin.geospatial_tools import auto_order_layers, query_overpass
+
+    proj = QgsProject.instance()
+    wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+    boundary_geom_4326 = None
+
+    if boundary_layer:
+        bl = _find_layer(boundary_layer, vector_only=True)
+        if bl is None:
+            raise ValueError(f"Boundary layer '{boundary_layer}' not found.")
+        b_crs = bl.crs()
+        xf_to_4326 = (
+            QgsCoordinateTransform(b_crs, wgs84, proj.transformContext())
+            if b_crs.isValid() and b_crs != wgs84
+            else None
+        )
+        geoms = []
+        for feat in bl.getFeatures():
+            g = QgsGeometry(feat.geometry())
+            if g.isNull() or g.isEmpty():
+                continue
+            if xf_to_4326 is not None:
+                g.transform(xf_to_4326)
+            geoms.append(g)
+        if not geoms:
+            raise ValueError(f"Boundary layer '{bl.name()}' has no valid geometries.")
+        boundary_geom_4326 = QgsGeometry.unaryUnion(geoms) if len(geoms) > 1 else geoms[0]
+        if not boundary_geom_4326.isGeosValid():
+            boundary_geom_4326 = boundary_geom_4326.makeValid()
+        rect = boundary_geom_4326.boundingBox()
+        west, south, east, north = rect.xMinimum(), rect.yMinimum(), rect.xMaximum(), rect.yMaximum()
+    elif bbox and len(bbox) == 4:
+        west, south, east, north = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
+    elif iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
+        canvas = iface.mapCanvas()
+        ext = canvas.extent()
+        c_crs = canvas.mapSettings().destinationCrs()
+        if c_crs.isValid() and c_crs != wgs84:
+            ext = QgsCoordinateTransform(c_crs, wgs84, proj.transformContext()).transformBoundingBox(ext)
+        west, south, east, north = ext.xMinimum(), ext.yMinimum(), ext.xMaximum(), ext.yMaximum()
+    else:
+        raise ValueError("Provide boundary_layer, bbox=[west, south, east, north], or an active map canvas.")
+
+    if (east - west) > 3.0 or (north - south) > 3.0:
+        raise ValueError(
+            f"Study bbox ({west:.3f},{south:.3f},{east:.3f},{north:.3f}) exceeds 3.0 degrees; "
+            "zoom in or use a smaller boundary layer to avoid Overpass timeouts."
+        )
+
+    eff_cat = str(category or "").strip().lower()
+    ql = _build_osm_overpass_ql((south, west, north, east), category=eff_cat, tag_filter=tag_filter, timeout=timeout)
+    data = query_overpass(ql, timeout=max(30, int(timeout or 60)))
+    elements = (data or {}).get("elements") or []
+    parsed = _parse_overpass_elements(elements, default_category=eff_cat or str(tag_filter or "custom").strip())
+
+    out_crs_str = str(target_crs or "").strip() or "EPSG:4326"
+    out_crs = QgsCoordinateReferenceSystem(out_crs_str)
+    if not out_crs.isValid():
+        raise ValueError(f"Invalid target_crs '{out_crs_str}'.")
+    xf_out = (
+        QgsCoordinateTransform(wgs84, out_crs, proj.transformContext())
+        if out_crs != wgs84
+        else None
+    )
+
+    clip_on = bool(clip_to_boundary and boundary_geom_4326 is not None and not boundary_geom_4326.isEmpty())
+
+    def _build_qgs_records(gkind: str) -> list[tuple[dict[str, Any], Any]]:
+        recs = parsed[gkind]
+        out: list[tuple[dict[str, Any], Any]] = []
+        want_type = (
+            Qgis.GeometryType.Point if gkind == "Point"
+            else Qgis.GeometryType.Line if gkind == "LineString"
+            else Qgis.GeometryType.Polygon
+        )
+        for rec in recs:
+            if gkind == "Point":
+                lon, lat = rec["coords"]
+                g = QgsGeometry.fromPointXY(QgsPointXY(lon, lat))
+            elif gkind == "LineString":
+                g = QgsGeometry.fromPolylineXY([QgsPointXY(x, y) for x, y in rec["coords"]])
+            else:
+                rings = rec["rings"]
+                if len(rings) == 1:
+                    g = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in rings[0]]])
+                else:
+                    g = QgsGeometry.fromMultiPolygonXY([[[QgsPointXY(x, y) for x, y in r]] for r in rings])
+            if g is None or g.isNull() or g.isEmpty():
+                continue
+            if gkind == "Polygon" and not g.isGeosValid():
+                g = g.makeValid()
+            if clip_on:
+                if not g.intersects(boundary_geom_4326):
+                    continue
+                if gkind == "Point":
+                    clipped = g
+                else:
+                    clipped = _extract_matching_geometry(g.intersection(boundary_geom_4326), want_type)
+                if clipped is None or clipped.isEmpty():
+                    continue
+                g = clipped
+            if xf_out is not None:
+                g.transform(xf_out)
+            out.append((rec, g))
+        return out
+
+    built = {
+        "Point": _build_qgs_records("Point"),
+        "LineString": _build_qgs_records("LineString"),
+        "Polygon": _build_qgs_records("Polygon"),
+    }
+    non_empty = [k for k in ("Point", "LineString", "Polygon") if built[k]]
+    base_name = str(layer_name or "").strip() or (
+        f"OSM {eff_cat.replace('_', ' ').title()}" if eff_cat else f"OSM {tag_filter}"
+    )
+    multi_suffix = {"Point": "Points", "LineString": "Lines", "Polygon": "Polygons"}
+    uri_geom = {"Point": "Point", "LineString": "MultiLineString", "Polygon": "MultiPolygon"}
+
+    created_layers: list[dict[str, Any]] = []
+    for gkind in non_empty:
+        title = base_name if len(non_empty) == 1 else f"{base_name} ({multi_suffix[gkind]})"
+        vl = QgsVectorLayer(f"{uri_geom[gkind]}?crs={out_crs.authid()}", title, "memory")
+        if not vl.isValid():
+            continue
+        prov = vl.dataProvider()
+        prov.addAttributes([
+            QgsField("osm_id", QMetaType.Type.QString),
+            QgsField("name", QMetaType.Type.QString),
+            QgsField("category", QMetaType.Type.QString),
+            QgsField("osm_tag", QMetaType.Type.QString),
+        ])
+        vl.updateFields()
+        feats = []
+        for rec, g in built[gkind]:
+            f = QgsFeature(vl.fields())
+            f.setGeometry(g)
+            f.setAttributes([rec["osm_id"], rec["name"], rec["category"], rec["osm_tag"]])
+            feats.append(f)
+        prov.addFeatures(feats)
+        vl.updateExtents()
+        proj.addMapLayer(vl)
+        created_layers.append({
+            "layer_name": vl.name(),
+            "layer_id": vl.id(),
+            "geometry_type": gkind,
+            "feature_count": vl.featureCount(),
+            "crs": out_crs.authid(),
+        })
+
+    if created_layers:
+        try:
+            auto_order_layers(iface=None)
+        except Exception:
+            pass
+        if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
+            iface.mapCanvas().refresh()
+
+    total_feats = sum(c["feature_count"] for c in created_layers)
+    return {
+        "success": True,
+        "category": eff_cat or None,
+        "tag_filter": tag_filter or None,
+        "raw_elements": len(elements),
+        "total_features": total_feats,
+        "clipped_to_boundary": clip_on,
+        "crs": out_crs.authid(),
+        "layers": created_layers,
+    }
 
 
 def create_hillshade_layer(

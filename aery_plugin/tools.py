@@ -117,12 +117,12 @@ class ToolRegistry:
         "run_gee_script", "evaluate_gee_expression", "inspect_gee_pixel",
         "search_gee_catalog", "export_gee_to_drive", "manage_gee_tasks",
         "query_features", "open_3d_terrain_view", "export_processing_model", "load_ogc_layer",
-        "create_hillshade_layer",
+        "create_hillshade_layer", "fetch_osm_features",
     })
     _context_invalidating_tools = frozenset({
         "run_qgis_code", "run_processing_algorithm", "load_basemap",
         "remove_layer", "reorder_layers", "toggle_layer_visibility", "set_layer_style",
-        "create_hillshade_layer",
+        "create_hillshade_layer", "fetch_osm_features",
         "search_sentinel1_live_scenes", "search_sentinel2_recent_scenes",
         "compute_satellite_swath_footprint", "fetch_place_boundary",
         "draw_polygon_layer", "load_layer", "load_ogc_layer", "load_cog_layer", "georeference_image",

@@ -46,6 +46,16 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
         "QGIS raster/vector renderers have no .className() attribute. Use renderer.type() or type(renderer).__name__.",
     ),
     (
+        "simple_labeling_setformat",
+        re.compile(r".*QgsVectorLayerSimpleLabeling.*has no attribute 'setFormat'.*", re.I),
+        "Call setFormat(text_format) on QgsPalLayerSettings, not QgsVectorLayerSimpleLabeling (or use set_layer_style(..., label_field=...)).",
+    ),
+    (
+        "savevectorlayer_not_found",
+        re.compile(r".*Algorithm 'native:savevectorlayer' not found.*", re.I),
+        "There is no 'native:savevectorlayer' algorithm; use the export_layer tool or 'native:savefeatures'.",
+    ),
+    (
         "blend_mode_type_mismatch",
         re.compile(r".*setBlendMode.*unexpected type.*BlendMode.*", re.I),
         "QgsMapLayer.setBlendMode() requires QPainter.CompositionMode (or QgsPainting.getCompositionMode(Qgis.BlendMode.X)), not Qgis.BlendMode directly. Prefer set_layer_style(layer_name=..., blend_mode='multiply'/'normal').",
