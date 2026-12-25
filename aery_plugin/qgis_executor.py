@@ -225,6 +225,24 @@ def _build_globals() -> dict[str, Any]:
                 g[name] = getattr(qg, name)
     except ImportError:
         pass
+    # ── QGIS 3D ──
+    try:
+        import qgis._3d as q3d
+        d3_classes = [
+            "Qgs3D", "Qgs3DMapCanvas", "Qgs3DMapSettings", "Qgs3DMapScene",
+            "Qgs3DMapExportSettings", "Qgs3DMapTool", "Qgs3DTypes",
+            "QgsDemTerrainSettings", "QgsFlatTerrainSettings",
+            "QgsOnlineDemTerrainSettings", "QgsMeshTerrainSettings",
+            "QgsQuantizedMeshTerrainSettings", "QgsAbstractTerrainSettings",
+            "QgsCameraController", "QgsCameraPose", "QgsLayoutItem3DMap",
+            "QgsPhongMaterialSettings", "QgsDirectionalLightSettings",
+            "QgsPointLightSettings", "QgsSunLightSettings",
+        ]
+        for name in d3_classes:
+            if hasattr(q3d, name):
+                g[name] = getattr(q3d, name)
+    except ImportError:
+        pass
     # ── PyQt6 ──
     try:
         from PyQt6.QtCore import Qt, QVariant, QDate, QDateTime
@@ -284,6 +302,7 @@ def _build_globals() -> dict[str, Any]:
             search_stac as _search_stac,
             load_cog_layer as _load_cog_layer,
             zoom_canvas_to_layer as _zoom_canvas_to_layer,
+            auto_order_layers as _auto_order_layers,
             get_gee_tile_url as _get_gee_tile_url,
             load_gee_tile_layer as _load_gee_tile_layer,
             resolve_layer as _resolve_layer,
@@ -309,6 +328,7 @@ def _build_globals() -> dict[str, Any]:
             "search_stac": _search_stac,
             "load_cog_layer": _load_cog_layer,
             "zoom_canvas_to_layer": _zoom_canvas_to_layer,
+            "auto_order_layers": _auto_order_layers,
             "get_gee_tile_url": _get_gee_tile_url,
             "load_gee_tile_layer": _load_gee_tile_layer,
             "resolve_layer": _resolve_layer,
@@ -430,6 +450,39 @@ def _process_question(req_id: str, result_queue: queue.Queue, params: dict) -> d
     return response
 
 
+_SESSION_PROCESSING_STEPS: list[dict[str, Any]] = []
+_MAX_RECORDED_STEPS = 50
+
+
+def record_processing_step(algorithm: str, parameters: dict, results: Optional[dict] = None) -> None:
+    """Record a successfully executed processing step for `.model3` export."""
+    clean_params: dict[str, Any] = {}
+    for k, v in (parameters or {}).items():
+        if isinstance(v, (str, int, float, bool)) or v is None:
+            clean_params[k] = v
+        elif hasattr(v, "name") and callable(v.name):
+            clean_params[k] = str(v.name())
+        elif hasattr(v, "source") and callable(v.source):
+            clean_params[k] = str(v.source())
+        else:
+            clean_params[k] = str(v)
+    _SESSION_PROCESSING_STEPS.append({
+        "algorithm_id": str(algorithm),
+        "parameters": clean_params,
+        "outputs": {k: str(v) for k, v in (results or {}).items()},
+    })
+    if len(_SESSION_PROCESSING_STEPS) > _MAX_RECORDED_STEPS:
+        del _SESSION_PROCESSING_STEPS[:-_MAX_RECORDED_STEPS]
+
+
+def get_recorded_processing_steps() -> list[dict[str, Any]]:
+    return [dict(s) for s in _SESSION_PROCESSING_STEPS]
+
+
+def clear_recorded_processing_steps() -> None:
+    _SESSION_PROCESSING_STEPS.clear()
+
+
 def _ensure_safe_gdal_supported_rasters() -> None:
     """Pre-populate QGIS GdalUtils raster format caches while skipping broken optional drivers.
 
@@ -506,7 +559,15 @@ def _prepare_gdal_processing_params(algorithm: str, alg, parameters: dict, ctx, 
 
     params = dict(parameters or {})
     alg_id = (algorithm or "").strip()
-    if not alg_id.lower().startswith("gdal:"):
+    alg_low = alg_id.lower()
+    _native_terrain_algs = (
+        "native:slope",
+        "native:hillshade",
+        "native:aspect",
+        "native:ruggednessindex",
+    )
+    is_native_terrain = alg_low in _native_terrain_algs
+    if not alg_low.startswith("gdal:") and not is_native_terrain:
         return params
 
     proj = QgsProject.instance()
@@ -523,7 +584,42 @@ def _prepare_gdal_processing_params(algorithm: str, alg, parameters: dict, ctx, 
                 params[key] = hit
 
     _resolve_layer_param("INPUT")
+    if is_native_terrain:
+        inp = params.get("INPUT")
+        if (
+            isinstance(inp, QgsRasterLayer)
+            and inp.crs().isValid()
+            and inp.crs().isGeographic()
+            and params.get("Z_FACTOR") in (None, "", 1, 1.0)
+        ):
+            params["Z_FACTOR"] = 1.0 / 111120.0
+        return params
     _resolve_layer_param("MASK")
+
+    # 0) Normalize remote COG URLs (sign Planetary Computer Azure Blob URLs + /vsicurl/)
+    inp = params.get("INPUT")
+    if isinstance(inp, str) and inp.strip().startswith(("http://", "https://", "/vsicurl/")):
+        try:
+            from aery_plugin.geospatial_tools import (
+                _configure_gdal_vsicurl,
+                sign_planetary_computer_url,
+            )
+            _configure_gdal_vsicurl()
+            raw_url = inp.strip()
+            if raw_url.startswith("/vsicurl/"):
+                raw_url = raw_url[len("/vsicurl/"):]
+            signed = sign_planetary_computer_url(raw_url)
+            vsi_uri = f"/vsicurl/{signed}"
+            remote_rl = QgsRasterLayer(vsi_uri, "remote_cog", "gdal")
+            params["INPUT"] = remote_rl if remote_rl.isValid() else vsi_uri
+        except Exception:
+            pass
+    elif isinstance(inp, QgsRasterLayer) and str(inp.source()).startswith("/vsicurl/"):
+        try:
+            from aery_plugin.geospatial_tools import _configure_gdal_vsicurl
+            _configure_gdal_vsicurl()
+        except Exception:
+            pass
 
     # 1) Reject live XYZ/WMS tile streams (e.g. GEE layers) passed into gdal:* algorithms.
     inp = params.get("INPUT")
@@ -536,6 +632,16 @@ def _prepare_gdal_processing_params(algorithm: str, alg, parameters: dict, ctx, 
 
     # 2) Auto-reproject mismatched MASK vector CRS for gdal:cliprasterbymasklayer.
     if alg_id.lower() == "gdal:cliprasterbymasklayer":
+        if params.get("NODATA") in (None, ""):
+            _nd = None
+            if isinstance(inp, QgsRasterLayer) and inp.isValid():
+                try:
+                    _prov = inp.dataProvider()
+                    if _prov is not None and _prov.sourceHasNoDataValue(1):
+                        _nd = float(_prov.sourceNoDataValue(1))
+                except Exception:
+                    _nd = None
+            params["NODATA"] = _nd if _nd is not None else -9999.0
         msk = params.get("MASK")
         if (
             isinstance(inp, QgsRasterLayer)
@@ -564,6 +670,24 @@ def _prepare_gdal_processing_params(algorithm: str, alg, parameters: dict, ctx, 
                         params["MASK"] = res_dict["OUTPUT"]
                 elif isinstance(reproj_res, dict) and reproj_res.get("OUTPUT") is not None:
                     params["MASK"] = reproj_res["OUTPUT"]
+
+    # 2b) Guard: set proper meters-per-degree SCALE on geographic DEMs for GDAL terrain tools.
+    _terrain_algs = (
+        "gdal:slope",
+        "gdal:hillshade",
+        "gdal:aspect",
+        "gdal:roughness",
+        "gdal:triterrainruggednessindex",
+        "gdal:tpitopographicpositionindex",
+    )
+    if (
+        alg_id.lower() in _terrain_algs
+        and isinstance(inp, QgsRasterLayer)
+        and inp.crs().isValid()
+        and inp.crs().isGeographic()
+        and params.get("SCALE") in (None, "", 1, 1.0)
+    ):
+        params["SCALE"] = 111120.0
 
     # 3) Ensure GDAL raster destinations always point to a real .tif path with an existing parent dir.
     is_gdal_raster_out = alg_id.lower() == "gdal:cliprasterbymasklayer"
@@ -813,9 +937,25 @@ class QGISCodeExecutor(QObject):
                                 threading.current_thread(),
                             )
                             _sys_mod.stdout = _tee
+                            _pre_project_path = ""
+                            _pre_project_crs = None
+                            try:
+                                _p = QgsProject.instance()
+                                _pre_project_path = _p.fileName() or ""
+                                _pre_project_crs = _p.crs()
+                            except Exception:
+                                pass
                             try:
                                 exec(code, exec_ns, exec_ns)
                             finally:
+                                try:
+                                    _p = QgsProject.instance()
+                                    if _pre_project_path and not (_p.fileName() or ""):
+                                        _p.setFileName(_pre_project_path)
+                                    if _pre_project_crs is not None and _pre_project_crs.isValid() and not _p.crs().isValid():
+                                        _p.setCrs(_pre_project_crs)
+                                except Exception:
+                                    pass
                                 try:
                                     _tee.flush()
                                 except Exception:
@@ -1019,6 +1159,10 @@ class QGISCodeExecutor(QObject):
                         f"Algorithm '{algorithm}' reported success but output file was not created: "
                         f"{out_val}. Log: {_format_processing_failure(algorithm, feedback=fb, results=results)}"
                     )
+            try:
+                record_processing_step(algorithm, parameters, results)
+            except Exception:
+                pass
             return results
         finally:
             if was_running and self._timer is not None:

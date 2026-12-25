@@ -328,7 +328,7 @@ class _GeeCodeEditor(QPlainTextEdit):
         if popup is not None:
             popup.setStyleSheet(
                 f"QListView {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; "
-                f"border:1px solid {BORDER_STRONG}; font-family:{FONT_MONO}; font-size:10px; }}"
+                f"border:1px solid {BORDER_STRONG}; font-family:{FONT_MONO}; font-size:11.5px; }}"
                 f"QListView::item:selected {{ background:{ACCENT_SOFT}; color:{ACCENT}; }}"
             )
 
@@ -910,7 +910,7 @@ class _GeeScriptBrowserDialog(QDialog):
         self._tabs = QTabWidget()
         self._tabs.setStyleSheet(
             f"QTabWidget::pane {{ border:1px solid {BORDER}; background:{BG_INPUT_WHITE}; border-radius:6px; }}"
-            f"QTabBar::tab {{ background:{BG_INPUT}; color:{TEXT_DIM}; padding:5px 12px; font-size:10px; font-weight:600; }}"
+            f"QTabBar::tab {{ background:{BG_INPUT}; color:{TEXT_DIM}; padding:5px 12px; font-size:11px; font-weight:600; }}"
             f"QTabBar::tab:selected {{ background:{BG_INPUT_WHITE}; color:{ACCENT}; }}"
         )
 
@@ -924,7 +924,7 @@ class _GeeScriptBrowserDialog(QDialog):
         self._search_input.setFixedHeight(26)
         self._search_input.setStyleSheet(
             f"QLineEdit {{ background:{BG_CARD}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
-            f"border-radius:6px; padding:0 8px; font-size:10.5px; }}"
+            f"border-radius:6px; padding:0 8px; font-size:12px; }}"
             f"QLineEdit:focus {{ border-color:{ACCENT}; background:{BG_INPUT_WHITE}; }}"
         )
         self._search_input.textChanged.connect(self._filter_preexisting)
@@ -933,7 +933,7 @@ class _GeeScriptBrowserDialog(QDialog):
         self._pre_list = QListWidget()
         self._pre_list.setStyleSheet(
             f"QListWidget {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
-            f"border-radius:6px; font-size:10.5px; }}"
+            f"border-radius:6px; font-size:12px; }}"
             f"QListWidget::item {{ padding:5px 7px; border-bottom:1px solid {BG_CARD}; }}"
             f"QListWidget::item:selected {{ background:{ACCENT_SOFT}; color:{ACCENT}; font-weight:600; }}"
         )
@@ -958,7 +958,7 @@ class _GeeScriptBrowserDialog(QDialog):
         self._delete_saved_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._delete_saved_btn.setStyleSheet(
             f"QPushButton {{ background:{ERROR_BG}; color:{ERROR}; border:1px solid {ERROR_BORDER}; "
-            f"border-radius:6px; padding:0 10px; font-size:10px; font-weight:600; }}"
+            f"border-radius:6px; padding:0 10px; font-size:11px; font-weight:600; }}"
         )
         self._delete_saved_btn.clicked.connect(self._delete_selected_saved)
         saved_actions.addWidget(self._delete_saved_btn)
@@ -974,7 +974,7 @@ class _GeeScriptBrowserDialog(QDialog):
         self._local_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._local_btn.setStyleSheet(
             f"QPushButton {{ background:{BG_INPUT}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
-            f"border-radius:6px; padding:0 10px; font-size:10px; font-weight:600; }}"
+            f"border-radius:6px; padding:0 10px; font-size:11px; font-weight:600; }}"
             f"QPushButton:hover {{ border-color:{ACCENT}; color:{ACCENT}; }}"
         )
         self._local_btn.clicked.connect(self._pick_local_file)
@@ -986,7 +986,7 @@ class _GeeScriptBrowserDialog(QDialog):
         cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         cancel_btn.setStyleSheet(
             f"QPushButton {{ background:{BG_INPUT_WHITE}; color:{TEXT_DIM}; border:1px solid {BORDER}; "
-            f"border-radius:6px; padding:0 12px; font-size:10px; font-weight:600; }}"
+            f"border-radius:6px; padding:0 12px; font-size:11px; font-weight:600; }}"
         )
         cancel_btn.clicked.connect(self.reject)
         footer.addWidget(cancel_btn)
@@ -996,7 +996,7 @@ class _GeeScriptBrowserDialog(QDialog):
         load_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         load_btn.setStyleSheet(
             f"QPushButton {{ background:{ACCENT}; color:{ACCENT_FG}; border:none; "
-            f"border-radius:6px; padding:0 14px; font-size:10px; font-weight:700; }}"
+            f"border-radius:6px; padding:0 14px; font-size:11px; font-weight:700; }}"
             f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
         )
         load_btn.clicked.connect(self._accept_selected)
@@ -1148,7 +1148,7 @@ class _GeeProjectGuardBanner(QFrame):
         hdr = QLabel("⚠  NO PROJECT OPEN — Save or load a QGIS project once before running GEE.")
         hdr.setWordWrap(True)
         hdr.setStyleSheet(
-            f"color:#b45309; font-family:{FONT_MONO}; font-size:9px; font-weight:700; "
+            f"color:#b45309; font-family:{FONT_MONO}; font-size:10.5px; font-weight:700; "
             f"background:transparent; border:none;"
         )
         root.addWidget(hdr)
@@ -1157,13 +1157,13 @@ class _GeeProjectGuardBanner(QFrame):
         self._err_lbl.setWordWrap(True)
         self._err_lbl.setVisible(False)
         self._err_lbl.setStyleSheet(
-            f"color:{ERROR}; font-family:{FONT_SANS}; font-size:9.5px; background:transparent; border:none;"
+            f"color:{ERROR}; font-family:{FONT_SANS}; font-size:11px; background:transparent; border:none;"
         )
         root.addWidget(self._err_lbl)
 
         input_qss = (
             f"QLineEdit {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
-            f"border-radius:5px; padding:2px 6px; font-family:{FONT_SANS}; font-size:10px; }}"
+            f"border-radius:5px; padding:2px 6px; font-family:{FONT_SANS}; font-size:11.5px; }}"
             f"QLineEdit:focus {{ border-color:{ACCENT}; }}"
         )
         fields = QHBoxLayout()
@@ -1185,7 +1185,7 @@ class _GeeProjectGuardBanner(QFrame):
         browse_btn.setToolTip("Choose project directory")
         browse_btn.setStyleSheet(
             f"QPushButton {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
-            f"border-radius:5px; font-size:10px; padding:0; }}"
+            f"border-radius:5px; font-size:11px; padding:0; }}"
             f"QPushButton:hover {{ border-color:{ACCENT}; color:{ACCENT}; }}"
         )
         browse_btn.clicked.connect(self._browse)
@@ -1199,7 +1199,7 @@ class _GeeProjectGuardBanner(QFrame):
         create_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         create_btn.setStyleSheet(
             f"QPushButton {{ background:{ACCENT}; color:{ACCENT_FG}; border:none; "
-            f"border-radius:5px; font-family:{FONT_SANS}; font-size:9.5px; font-weight:700; padding:0 10px; }}"
+            f"border-radius:5px; font-family:{FONT_SANS}; font-size:11px; font-weight:700; padding:0 10px; }}"
             f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
         )
         create_btn.clicked.connect(self._create_project)
@@ -1210,7 +1210,7 @@ class _GeeProjectGuardBanner(QFrame):
         load_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         load_btn.setStyleSheet(
             f"QPushButton {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
-            f"border-radius:5px; font-family:{FONT_SANS}; font-size:9.5px; font-weight:600; padding:0 10px; }}"
+            f"border-radius:5px; font-family:{FONT_SANS}; font-size:11px; font-weight:600; padding:0 10px; }}"
             f"QPushButton:hover {{ border-color:{ACCENT}; color:{ACCENT}; }}"
         )
         load_btn.clicked.connect(self._load_existing)
@@ -1320,7 +1320,7 @@ class GeeStudioWidget(QWidget):
 
         # Clean top bar: script title + AI status indicator on left, Load / Save on right
         topbar = QFrame()
-        topbar.setFixedHeight(32)
+        topbar.setFixedHeight(34)
         topbar.setStyleSheet(
             f"QFrame {{ background:{BG_CARD}; border:none; border-bottom:1px solid {BORDER}; }}"
         )
@@ -1330,28 +1330,28 @@ class GeeStudioWidget(QWidget):
 
         self._script_title_lbl = QLabel("Untitled.py")
         self._script_title_lbl.setStyleSheet(
-            f"color:{TEXT_DIM}; font-family:{FONT_MONO}; font-size:9.5px; font-weight:600; "
+            f"color:{TEXT_DIM}; font-family:{FONT_MONO}; font-size:11px; font-weight:600; "
             f"border:none; background:transparent;"
         )
         tb_lay.addWidget(self._script_title_lbl)
 
         self._ai_status_lbl = QLabel("")
-        self._ai_status_lbl.setFixedHeight(20)
+        self._ai_status_lbl.setFixedHeight(22)
         self._ai_status_lbl.setVisible(False)
         self._ai_status_lbl.setStyleSheet(
             f"color:{ACCENT}; background:{ACCENT_SOFT}; border:1px solid {ACCENT_SOFT_BORDER}; "
-            f"border-radius:6px; padding:0 7px; font-family:{FONT_MONO}; font-size:9px; font-weight:700;"
+            f"border-radius:6px; padding:0 7px; font-family:{FONT_MONO}; font-size:10.5px; font-weight:700;"
         )
         tb_lay.addWidget(self._ai_status_lbl)
         tb_lay.addStretch()
 
         file_btn_qss = (
             f"QPushButton {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
-            f"border-radius:6px; padding:0 9px; font-family:{FONT_SANS}; font-size:9.5px; font-weight:600; }}"
+            f"border-radius:6px; padding:0 9px; font-family:{FONT_SANS}; font-size:11px; font-weight:600; }}"
             f"QPushButton:hover {{ border-color:{ACCENT}; color:{ACCENT}; background:{BG_CHIP_HOVER}; }}"
         )
         self._load_btn = QPushButton("Load")
-        self._load_btn.setFixedHeight(22)
+        self._load_btn.setFixedHeight(24)
         self._load_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._load_btn.setToolTip("Load Pre-existing, Saved, or Local script (Ctrl+O)")
         self._load_btn.setStyleSheet(file_btn_qss)
@@ -1359,7 +1359,7 @@ class GeeStudioWidget(QWidget):
         tb_lay.addWidget(self._load_btn)
 
         self._save_btn = QPushButton("Save")
-        self._save_btn.setFixedHeight(22)
+        self._save_btn.setFixedHeight(24)
         self._save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._save_btn.setToolTip("Save to Saved Scripts or Local File (Ctrl+S)")
         self._save_btn.setStyleSheet(file_btn_qss)
@@ -1380,21 +1380,21 @@ class GeeStudioWidget(QWidget):
         ai_bar.setSpacing(4)
         self._ide_ai_input = QLineEdit()
         self._ide_ai_input.setPlaceholderText("Ask AI to write, edit, convert JS→Py, or type /ndvi, /lulc…")
-        self._ide_ai_input.setFixedHeight(26)
+        self._ide_ai_input.setFixedHeight(28)
         self._ide_ai_input.setStyleSheet(
             f"QLineEdit {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:1px solid {ACCENT_SOFT_BORDER}; "
-            f"border-radius:6px; padding:0 8px; font-family:{FONT_SANS}; font-size:10.5px; }}"
+            f"border-radius:6px; padding:0 8px; font-family:{FONT_SANS}; font-size:12px; }}"
             f"QLineEdit:focus {{ border-color:{ACCENT}; }}"
         )
         self._ide_ai_input.returnPressed.connect(self._on_ide_ai_submit)
         ai_bar.addWidget(self._ide_ai_input, 1)
 
         self._ide_ai_btn = QPushButton("Ask AI")
-        self._ide_ai_btn.setFixedHeight(26)
+        self._ide_ai_btn.setFixedHeight(28)
         self._ide_ai_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._ide_ai_btn.setStyleSheet(
             f"QPushButton {{ background:{ACCENT}; color:{ACCENT_FG}; border:none; "
-            f"border-radius:6px; padding:0 10px; font-family:{FONT_SANS}; font-size:10px; font-weight:700; }}"
+            f"border-radius:6px; padding:0 10px; font-family:{FONT_SANS}; font-size:11px; font-weight:700; }}"
             f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
         )
         self._ide_ai_btn.clicked.connect(self._on_ide_ai_submit)
@@ -1418,14 +1418,14 @@ class GeeStudioWidget(QWidget):
         self._error_summary_lbl = QLabel("")
         self._error_summary_lbl.setWordWrap(True)
         self._error_summary_lbl.setStyleSheet(
-            f"color:{ERROR}; font-family:{FONT_SANS}; font-size:10px; font-weight:600; border:none; background:transparent;"
+            f"color:{ERROR}; font-family:{FONT_SANS}; font-size:11px; font-weight:600; border:none; background:transparent;"
         )
         eb_lay.addWidget(self._error_summary_lbl, 1)
         self._fix_ai_btn = QPushButton("Fix with AI")
-        self._fix_ai_btn.setFixedHeight(22)
+        self._fix_ai_btn.setFixedHeight(24)
         self._fix_ai_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._fix_ai_btn.setStyleSheet(
-            f"QPushButton {{ background:{ERROR}; color:#ffffff; border:none; border-radius:5px; padding:0 9px; font-size:9.5px; font-weight:700; }}"
+            f"QPushButton {{ background:{ERROR}; color:#ffffff; border:none; border-radius:5px; padding:0 9px; font-size:11px; font-weight:700; }}"
         )
         self._fix_ai_btn.clicked.connect(self.fix_code_with_ai)
         eb_lay.addWidget(self._fix_ai_btn)
@@ -1438,8 +1438,9 @@ class GeeStudioWidget(QWidget):
         self._editor.setPlaceholderText("# Write a comment describing what to map or analyze — press Tab to accept AI suggestions…")
         self._editor.setStyleSheet(
             f"QPlainTextEdit {{ background:#fcfcfa; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
-            f"border-radius:6px; padding:4px; font-family:{FONT_MONO}; font-size:10px; }}"
+            f"border-radius:6px; padding:4px; font-family:{FONT_MONO}; font-size:12px; }}"
         )
+        self._editor._update_line_number_area_width(0)
         self._editor.auto_suggest_requested.connect(self._on_auto_suggest_requested)
         self._editor.ghost_changed.connect(self._on_ghost_changed)
         self._highlighter = _PythonGeeHighlighter(self._editor.document())
@@ -1452,7 +1453,7 @@ class GeeStudioWidget(QWidget):
         self._ghost_preview.setMaximumHeight(96)
         self._ghost_preview.setStyleSheet(
             f"QPlainTextEdit {{ background:{ACCENT_SOFT}; color:{TEXT_DIM}; border:1px solid {ACCENT_SOFT_BORDER}; "
-            f"border-radius:6px; padding:4px 6px; font-family:{FONT_MONO}; font-size:9.5px; }}"
+            f"border-radius:6px; padding:4px 6px; font-family:{FONT_MONO}; font-size:11px; }}"
         )
         lay.addWidget(self._ghost_preview)
 
@@ -1460,18 +1461,18 @@ class GeeStudioWidget(QWidget):
         self._bottom_tabs.setMinimumHeight(96)
         self._bottom_tabs.setStyleSheet(
             f"QTabWidget::pane {{ border:1px solid {BORDER}; background:{BG_INPUT_WHITE}; border-radius:6px; }}"
-            f"QTabBar::tab {{ background:{BG_INPUT}; color:{TEXT_DIM}; padding:4px 10px; font-size:10px; font-weight:600; }}"
+            f"QTabBar::tab {{ background:{BG_INPUT}; color:{TEXT_DIM}; padding:4px 10px; font-size:11px; font-weight:600; }}"
             f"QTabBar::tab:selected {{ background:{BG_INPUT_WHITE}; color:{ACCENT}; }}"
         )
 
         # Run button placed at the far right end of Console | Inspector tab bar
         self._run_btn = QPushButton("▶ Run")
-        self._run_btn.setFixedHeight(23)
+        self._run_btn.setFixedHeight(25)
         self._run_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._run_btn.setToolTip("Run script on live QGIS canvas (Ctrl+Enter)")
         self._run_btn.setStyleSheet(
             f"QPushButton {{ background:{ACCENT}; color:{ACCENT_FG}; border:none; "
-            f"border-radius:6px; padding:0 12px; margin-bottom:2px; font-family:{FONT_SANS}; font-size:10.5px; font-weight:700; }}"
+            f"border-radius:6px; padding:0 12px; margin-bottom:2px; font-family:{FONT_SANS}; font-size:11.5px; font-weight:700; }}"
             f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
         )
         self._run_btn.clicked.connect(self.run_editor_script)
@@ -1482,7 +1483,7 @@ class GeeStudioWidget(QWidget):
         self._console.setPlaceholderText("Run output, print() stats, and QGIS layer confirmations appear here.")
         self._console.setStyleSheet(
             f"QPlainTextEdit {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:none; "
-            f"padding:5px; font-family:{FONT_MONO}; font-size:9.5px; }}"
+            f"padding:5px; font-family:{FONT_MONO}; font-size:11px; }}"
         )
         self._bottom_tabs.addTab(self._console, "Console")
 
@@ -1494,23 +1495,23 @@ class GeeStudioWidget(QWidget):
         insp_hdr.setSpacing(5)
         self._inspect_btn = QPushButton("Click Map")
         self._inspect_btn.setCheckable(True)
-        self._inspect_btn.setFixedHeight(21)
+        self._inspect_btn.setFixedHeight(24)
         self._inspect_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._inspect_btn.setToolTip("Click anywhere on the QGIS canvas to inspect GEE band values")
         self._inspect_btn.setStyleSheet(
             f"QPushButton {{ background:{BG_INPUT}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
-            f"border-radius:5px; padding:0 8px; font-size:9.5px; font-weight:600; }}"
+            f"border-radius:5px; padding:0 8px; font-size:11px; font-weight:600; }}"
             f"QPushButton:checked {{ background:{ACCENT_SOFT}; color:{ACCENT}; border-color:{ACCENT}; }}"
         )
         self._inspect_btn.toggled.connect(self._toggle_inspect_tool)
         insp_hdr.addWidget(self._inspect_btn)
 
         pick_btn = QPushButton("Inspect Map Center")
-        pick_btn.setFixedHeight(21)
+        pick_btn.setFixedHeight(24)
         pick_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         pick_btn.setStyleSheet(
             f"QPushButton {{ background:{BG_INPUT}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
-            f"border-radius:5px; padding:0 8px; font-size:9.5px; font-weight:600; }}"
+            f"border-radius:5px; padding:0 8px; font-size:11px; font-weight:600; }}"
         )
         pick_btn.clicked.connect(self._inspect_map_center)
         insp_hdr.addWidget(pick_btn)
@@ -1522,7 +1523,7 @@ class GeeStudioWidget(QWidget):
         self._inspector_out.setPlaceholderText("Toggle Click Map and click the QGIS canvas to sample active GEE layers.")
         self._inspector_out.setStyleSheet(
             f"QPlainTextEdit {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:none; "
-            f"font-family:{FONT_MONO}; font-size:9.5px; }}"
+            f"font-family:{FONT_MONO}; font-size:11px; }}"
         )
         insp_lay.addWidget(self._inspector_out, 1)
         self._bottom_tabs.addTab(insp_wrap, "Inspector")
@@ -1612,7 +1613,7 @@ class GeeStudioWidget(QWidget):
         menu = QMenu(self)
         menu.setStyleSheet(
             f"QMenu {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:1px solid {BORDER_STRONG}; "
-            f"border-radius:6px; padding:4px; font-family:{FONT_SANS}; font-size:10.5px; }}"
+            f"border-radius:6px; padding:4px; font-family:{FONT_SANS}; font-size:11.5px; }}"
             f"QMenu::item {{ padding:5px 12px; border-radius:4px; }}"
             f"QMenu::item:selected {{ background:{ACCENT_SOFT}; color:{ACCENT}; }}"
         )

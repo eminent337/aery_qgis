@@ -574,15 +574,16 @@ def mount_gee_results_in_qgis(run_result: dict[str, Any], iface: Any = None) -> 
     replaced = 0
     errors: list[str] = []
 
+    has_layers = bool(run_result.get("layers"))
     proj_crs = proj.crs()
-    if not proj_crs.isValid() or not proj_crs.authid() or (was_empty and proj_crs.authid() == "EPSG:4326"):
+    if not proj_crs.isValid() or not proj_crs.authid() or (proj_crs.authid() == "EPSG:4326" and (was_empty or has_layers)):
         proj_crs = QgsCoordinateReferenceSystem("EPSG:3857")
         proj.setCrs(proj_crs)
 
     canvas = iface.mapCanvas() if iface is not None and hasattr(iface, "mapCanvas") else None
     if canvas is not None:
         dst_crs = canvas.mapSettings().destinationCrs()
-        if not dst_crs.isValid() or not dst_crs.authid() or (was_empty and dst_crs.authid() == "EPSG:4326"):
+        if not dst_crs.isValid() or not dst_crs.authid() or (dst_crs.authid() == "EPSG:4326" and (was_empty or has_layers)):
             canvas.setDestinationCrs(proj_crs)
         canvas.setRenderFlag(True)
 
@@ -603,7 +604,7 @@ def mount_gee_results_in_qgis(run_result: dict[str, Any], iface: Any = None) -> 
                 replaced += 1
 
         encoded_url = raw_url.replace("&", "%26")
-        uri = f"type=xyz&url={encoded_url}&zmin=0&zmax=19"
+        uri = f"type=xyz&url={encoded_url}&zmin=0&zmax=22&crs=EPSG:3857"
         layer = QgsRasterLayer(uri, name, "wms")
         if not layer.isValid():
             errors.append(f"Failed to mount GEE layer '{name}': {layer.error().summary()}")
@@ -620,6 +621,13 @@ def mount_gee_results_in_qgis(run_result: dict[str, Any], iface: Any = None) -> 
         mounted.append(layer.name())
         mounted_objs.append(layer)
 
+    if mounted_objs:
+        try:
+            from aery_plugin.geospatial_tools import auto_order_layers
+            auto_order_layers(iface=None)
+        except Exception:
+            pass
+
     if canvas is not None:
         # Flush QgsLayerTreeMapCanvasBridge's deferred first-layer setCanvasLayers/auto-extent
         # before applying our target CRS and tight ROI extent.
@@ -633,10 +641,14 @@ def mount_gee_results_in_qgis(run_result: dict[str, Any], iface: Any = None) -> 
 
         wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
         dst_crs = canvas.mapSettings().destinationCrs()
-        if not dst_crs.isValid() or not dst_crs.authid():
-            dst_crs = proj_crs if proj_crs.isValid() and proj_crs.authid() else QgsCoordinateReferenceSystem("EPSG:3857")
+        if not dst_crs.isValid() or not dst_crs.authid() or (mounted_objs and dst_crs.authid() == "EPSG:4326"):
+            dst_crs = QgsCoordinateReferenceSystem("EPSG:3857") if mounted_objs else (
+                proj_crs if proj_crs.isValid() and proj_crs.authid() else QgsCoordinateReferenceSystem("EPSG:3857")
+            )
             proj.setCrs(dst_crs)
             canvas.setDestinationCrs(dst_crs)
+        elif mounted_objs and proj.crs().authid() == "EPSG:4326":
+            proj.setCrs(dst_crs)
         tx = QgsCoordinateTransform(wgs84, dst_crs, proj) if wgs84 != dst_crs else None
 
         target_rect: Optional[QgsRectangle] = None

@@ -220,8 +220,12 @@ _JSON_TYPE_CHECKS = {
 def validate_tool_args(schema: Optional[dict], args: Any) -> Optional[str]:
     """Validate tool call arguments against its JSON Schema parameters.
 
+    Coerces common LLM serialization quirks (JSON-stringified arrays/objects,
+    numeric/boolean strings) in place before checking types.
     Returns ``None`` when valid, or an ``[invalid_arguments] ...`` error string.
     """
+    import json
+
     if not isinstance(args, dict):
         return "[invalid_arguments] Tool arguments must be a JSON object."
     if not isinstance(schema, dict):
@@ -232,13 +236,38 @@ def validate_tool_args(schema: Optional[dict], args: Any) -> Optional[str]:
             return f"[invalid_arguments] Missing required parameter '{key}'."
     props = schema.get("properties")
     if isinstance(props, dict):
-        for key, value in args.items():
+        for key, value in list(args.items()):
             if value is None or key not in props:
                 continue
             spec = props[key]
             if not isinstance(spec, dict):
                 continue
             expected_type = spec.get("type")
+            if isinstance(value, str) and isinstance(expected_type, str):
+                s = value.strip()
+                if expected_type in ("array", "object") and s.startswith(("[", "{")):
+                    try:
+                        parsed = json.loads(s)
+                        if _JSON_TYPE_CHECKS[expected_type](parsed):
+                            args[key] = parsed
+                            value = parsed
+                    except Exception:
+                        pass
+                elif expected_type == "integer" and re.fullmatch(r"[+-]?\d+", s):
+                    try:
+                        args[key] = int(s)
+                        value = args[key]
+                    except Exception:
+                        pass
+                elif expected_type == "number":
+                    try:
+                        args[key] = float(s)
+                        value = args[key]
+                    except Exception:
+                        pass
+                elif expected_type == "boolean" and s.lower() in ("true", "false"):
+                    args[key] = s.lower() == "true"
+                    value = args[key]
             if isinstance(expected_type, str) and expected_type in _JSON_TYPE_CHECKS:
                 if not _JSON_TYPE_CHECKS[expected_type](value):
                     return (

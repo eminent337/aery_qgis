@@ -21,8 +21,8 @@ import os
 import re
 from typing import Any, Callable, Optional
 
-from PyQt6.QtCore import QEvent, QObject, QSize, Qt, QTimer, pyqtSlot
-from PyQt6.QtGui import QColor, QIcon, QKeyEvent, QPixmap, QTextOption
+from PyQt6.QtCore import QBuffer, QByteArray, QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt6.QtGui import QColor, QIcon, QImage, QKeyEvent, QPixmap, QTextOption
 from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -34,6 +34,7 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QRubberBand,
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
@@ -307,18 +308,97 @@ class _AutoFitBubble(QTextBrowser):
                 parent.updateGeometry()
 
 
+class CanvasRegionCapture(QObject):
+    """Drag-rectangle event filter on a QGIS map canvas to capture a PNG region."""
+
+    finished = pyqtSignal(object)
+    cancelled = pyqtSignal()
+
+    def __init__(self, widget: QWidget, parent: Optional[QObject] = None):
+        super().__init__(parent)
+        self.widget = widget
+        self.origin = QPoint()
+        self.rubber_band: Optional[QRubberBand] = None
+        self.active = False
+        self._prior_mouse_tracking: Optional[bool] = None
+
+    def start(self) -> None:
+        self.widget.installEventFilter(self)
+        try:
+            self._prior_mouse_tracking = bool(self.widget.hasMouseTracking())
+        except Exception:
+            self._prior_mouse_tracking = None
+        self.widget.setMouseTracking(True)
+        self.widget.setCursor(Qt.CursorShape.CrossCursor)
+        self.widget.setFocus()
+
+    def stop(self) -> None:
+        try:
+            self.widget.removeEventFilter(self)
+        except Exception:
+            pass
+        try:
+            self.widget.unsetCursor()
+            if self._prior_mouse_tracking is not None:
+                self.widget.setMouseTracking(self._prior_mouse_tracking)
+                self._prior_mouse_tracking = None
+        except Exception:
+            pass
+        if self.rubber_band is not None:
+            self.rubber_band.hide()
+            self.rubber_band.deleteLater()
+            self.rubber_band = None
+        self.active = False
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is not self.widget:
+            return False
+        et = event.type()
+        if et == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self.stop()
+            self.cancelled.emit()
+            return True
+        if et == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            self.origin = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            self.rubber_band = QRubberBand(QRubberBand.Shape.Rectangle, self.widget)
+            self.rubber_band.setGeometry(QRect(self.origin, QSize()))
+            self.rubber_band.show()
+            self.active = True
+            return True
+        if et == QEvent.Type.MouseMove and self.active and self.rubber_band is not None:
+            cur = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            self.rubber_band.setGeometry(QRect(self.origin, cur).normalized())
+            return True
+        if et == QEvent.Type.MouseButtonRelease and self.active and event.button() == Qt.MouseButton.LeftButton:
+            cur = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            rect = QRect(self.origin, cur).normalized()
+            self.stop()
+            if rect.width() >= 4 and rect.height() >= 4:
+                self.finished.emit(rect)
+            else:
+                self.cancelled.emit()
+            return True
+        return False
+
+
 class _ComposerInput(QTextEdit):
-    """Borderless auto-growing input nested inside the unified composer box."""
+    """Borderless auto-growing input with clipboard image paste and prompt history."""
 
     def __init__(
         self,
         on_submit: Callable[[], None],
         on_focus_change: Optional[Callable[[bool], None]] = None,
+        on_image_pasted: Optional[Callable[[Any], None]] = None,
+        on_history_prev: Optional[Callable[[], None]] = None,
+        on_history_next: Optional[Callable[[], None]] = None,
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
         self._on_submit = on_submit
         self._on_focus_change = on_focus_change
+        self._on_image_pasted = on_image_pasted
+        self._on_history_prev = on_history_prev
+        self._on_history_next = on_history_next
         self.setAcceptRichText(False)
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -334,6 +414,14 @@ class _ComposerInput(QTextEdit):
     def _autosize(self) -> None:
         doc_h = int(self.document().size().height()) + 8
         self.setFixedHeight(max(38, min(88, doc_h)))
+
+    def insertFromMimeData(self, source) -> None:
+        if source is not None and source.hasImage() and self._on_image_pasted is not None:
+            self._on_image_pasted(source.imageData())
+            if source.hasText():
+                super().insertFromMimeData(source)
+            return
+        super().insertFromMimeData(source)
 
     def focusInEvent(self, event) -> None:
         if self._on_focus_change:
@@ -351,6 +439,19 @@ class _ComposerInput(QTextEdit):
                 event.accept()
                 self._on_submit()
                 return
+        if event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            if event.key() == Qt.Key.Key_Up and self._on_history_prev is not None:
+                cur = self.textCursor()
+                if cur.blockNumber() == 0:
+                    self._on_history_prev()
+                    event.accept()
+                    return
+            if event.key() == Qt.Key.Key_Down and self._on_history_next is not None:
+                cur = self.textCursor()
+                if cur.blockNumber() >= self.document().blockCount() - 1:
+                    self._on_history_next()
+                    event.accept()
+                    return
         super().keyPressEvent(event)
 
 
@@ -705,6 +806,9 @@ class AeryFloatingHud(QWidget):
         self._streaming_text = ""
         self._active_tools: dict[str, _ToolPill] = {}
         self._attachments: list[tuple[str, str]] = []
+        self._prompt_history: list[str] = []
+        self._history_index: Optional[int] = None
+        self._region_capture: Optional[CanvasRegionCapture] = None
         self._running = False
         self._turn_count = 0
         self._last_tool_name: Optional[str] = None
@@ -1016,6 +1120,9 @@ class AeryFloatingHud(QWidget):
         self._composer = _ComposerInput(
             on_submit=self._on_composer_submit,
             on_focus_change=self._set_composer_box_focused,
+            on_image_pasted=self._on_clipboard_image,
+            on_history_prev=self._history_prev,
+            on_history_next=self._history_next,
         )
         box_lay.addWidget(self._composer)
 
@@ -1041,6 +1148,32 @@ class AeryFloatingHud(QWidget):
         )
         self._attach_btn.clicked.connect(self._on_attach_file)
         inner_actions.addWidget(self._attach_btn)
+
+        self._region_btn = QPushButton("⌖")
+        self._region_btn.setObjectName("AeryRegionBtn")
+        self._region_btn.setFixedSize(24, 24)
+        self._region_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._region_btn.setToolTip("Capture map region (drag rectangle; Esc cancels)")
+        self._region_btn.setStyleSheet(
+            f"QPushButton {{ background:transparent; color:{TEXT_DIM}; border:none; "
+            f"border-radius:7px; padding:0; font-size:13px; }}"
+            f"QPushButton:hover {{ background:{BG_CHIP_HOVER}; color:{ACCENT}; }}"
+        )
+        self._region_btn.clicked.connect(self._start_region_capture)
+        inner_actions.addWidget(self._region_btn)
+
+        self._mode_btn = QPushButton("Ask")
+        self._mode_btn.setObjectName("AeryModeBtn")
+        self._mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._mode_btn.setToolTip("Permission mode: Ask before edits & execution")
+        self._mode_btn.setStyleSheet(
+            f"QPushButton {{ background:{BG_INPUT}; color:{TEXT_MAIN}; "
+            f"border:1px solid {BORDER_INPUT}; border-radius:6px; "
+            f"padding:2px 6px; font-family:{FONT_MONO}; font-size:9px; font-weight:700; }}"
+            f"QPushButton:hover {{ background:#ffffff; border-color:{BORDER_STRONG}; }}"
+        )
+        self._mode_btn.clicked.connect(self._cycle_permission_mode)
+        inner_actions.addWidget(self._mode_btn)
         inner_actions.addStretch()
 
         self._composer_send_btn = QPushButton()
@@ -1381,8 +1514,8 @@ class AeryFloatingHud(QWidget):
             self._append_system_note("Project profile cleared.")
 
     def _cycle_permission_mode(self) -> None:
-        """Cycle permission mode: plan -> ask -> auto -> plan."""
-        order = ["plan", "default", "bypassPermissions"]
+        """Cycle permission mode: plan -> acceptEdits -> default -> bypassPermissions -> plan."""
+        order = ["plan", "acceptEdits", "default", "bypassPermissions"]
         cur = getattr(self, "_permission_mode", "plan")
         try:
             cur = self.agent.tools._permission_mode if self.agent is not None else cur
@@ -1395,16 +1528,36 @@ class AeryFloatingHud(QWidget):
                 self.agent.tools.set_permission_mode(nxt)
             except Exception:
                 pass
-        label = {"plan": "Plan", "default": "Ask", "bypassPermissions": "Auto"}.get(nxt, nxt)
-        self._mode_btn.setText(label)
-        self._mode_btn.setToolTip(f"Permission mode: {label}")
-        color = {"plan": ACCENT, "default": TEXT_MAIN, "bypassPermissions": "#c0392b"}.get(nxt, TEXT_MAIN)
-        self._mode_btn.setStyleSheet(
-            f"QPushButton {{ background:{BG_INPUT}; color:{color}; "
-            f"border:1px solid {BORDER_INPUT}; border-radius:6px; "
-            f"padding:2px 5px; font-family:{FONT_MONO}; font-size:9px; font-weight:700; }}"
-            f"QPushButton:hover {{ background:#ffffff; border-color:{BORDER_STRONG}; }}"
-        )
+        labels = {
+            "plan": "Inspect",
+            "acceptEdits": "Safe Edit",
+            "default": "Ask",
+            "bypassPermissions": "Auto",
+        }
+        tooltips = {
+            "plan": "Inspect only (read-only)",
+            "acceptEdits": "Safe Edit (auto-approve non-destructive edits)",
+            "default": "Ask before edits & execution",
+            "bypassPermissions": "Auto (trusted auto-approve all)",
+        }
+        colors = {
+            "plan": ACCENT,
+            "acceptEdits": "#2a7f62",
+            "default": TEXT_MAIN,
+            "bypassPermissions": "#c0392b",
+        }
+        label = labels.get(nxt, nxt)
+        color = colors.get(nxt, TEXT_MAIN)
+        btn = getattr(self, "_mode_btn", None)
+        if btn is not None:
+            btn.setText(label)
+            btn.setToolTip(f"Permission mode: {tooltips.get(nxt, label)}")
+            btn.setStyleSheet(
+                f"QPushButton {{ background:{BG_INPUT}; color:{color}; "
+                f"border:1px solid {BORDER_INPUT}; border-radius:6px; "
+                f"padding:2px 6px; font-family:{FONT_MONO}; font-size:9px; font-weight:700; }}"
+                f"QPushButton:hover {{ background:#ffffff; border-color:{BORDER_STRONG}; }}"
+            )
         if nxt == "bypassPermissions":
             self._append_system_note("WARNING: Auto mode disables all permission prompts. Use with caution.")
 
@@ -1515,6 +1668,72 @@ class AeryFloatingHud(QWidget):
         except Exception as exc:
             self._append_bubble("error", f"Could not attach file: {exc}")
 
+    def _on_clipboard_image(self, image_data: Any) -> None:
+        """Encode a pasted QImage/QPixmap as a PNG attachment chip."""
+        if image_data is None:
+            return
+        try:
+            qimg = image_data.toImage() if isinstance(image_data, QPixmap) else image_data
+            if not isinstance(qimg, QImage) or qimg.isNull():
+                return
+            ba = QByteArray()
+            buf = QBuffer(ba)
+            buf.open(QBuffer.OpenModeFlag.WriteOnly)
+            if not qimg.save(buf, "PNG"):
+                buf.close()
+                return
+            buf.close()
+            b64 = base64.b64encode(bytes(ba)).decode("utf-8")
+            name = f"clipboard_{len(self._attachments) + 1}.png"
+            self._attachments.append((name, f"data:image/png;base64,{b64}"))
+            self._rebuild_attach_bar()
+        except Exception as exc:
+            self._append_bubble("error", f"Could not paste image: {exc}")
+
+    def _start_region_capture(self) -> None:
+        canvas = self.iface.mapCanvas() if self.iface is not None and hasattr(self.iface, "mapCanvas") else None
+        if canvas is None:
+            return
+        if self._region_capture is not None:
+            self._region_capture.stop()
+        cap = CanvasRegionCapture(canvas, parent=self)
+        self._region_capture = cap
+
+        def _on_done(rect: QRect) -> None:
+            self._region_capture = None
+            try:
+                pix = canvas.grab(rect)
+                if not pix.isNull():
+                    self._on_clipboard_image(pix)
+            except Exception as exc:
+                self._append_bubble("error", f"Could not capture region: {exc}")
+
+        def _on_cancel() -> None:
+            self._region_capture = None
+
+        cap.finished.connect(_on_done)
+        cap.cancelled.connect(_on_cancel)
+        cap.start()
+
+    def _history_prev(self) -> None:
+        if not self._prompt_history:
+            return
+        if self._history_index is None:
+            self._history_index = len(self._prompt_history) - 1
+        elif self._history_index > 0:
+            self._history_index -= 1
+        self._composer.setPlainText(self._prompt_history[self._history_index])
+
+    def _history_next(self) -> None:
+        if self._history_index is None:
+            return
+        if self._history_index < len(self._prompt_history) - 1:
+            self._history_index += 1
+            self._composer.setPlainText(self._prompt_history[self._history_index])
+        else:
+            self._history_index = None
+            self._composer.clear()
+
     def _rebuild_attach_bar(self) -> None:
         while self._attach_layout.count() > 1:
             item = self._attach_layout.takeAt(0)
@@ -1539,6 +1758,11 @@ class AeryFloatingHud(QWidget):
         self.expand()
         if self._empty_state.isVisible():
             self._empty_state.setVisible(False)
+        if text and (not self._prompt_history or self._prompt_history[-1] != text):
+            self._prompt_history.append(text)
+            if len(self._prompt_history) > 50:
+                self._prompt_history = self._prompt_history[-50:]
+        self._history_index = None
         self._turn_count += 1
         images = list(self._attachments)
         self._attachments.clear()

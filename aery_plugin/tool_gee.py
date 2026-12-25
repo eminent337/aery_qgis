@@ -290,7 +290,10 @@ result = {{'name': match.name(), 'bbox': bbox, 'geojson': json.loads(union_g.asJ
         "description": (
             "Execute a Python 3 Google Earth Engine script (`ee` and `Map` pre-initialized; "
             "NO ee.Initialize(), NO qgis imports, NO JavaScript), mount all Map.addLayer outputs "
-            "live onto the QGIS canvas, and sync the script into the GEE IDE editor."
+            "live onto the QGIS canvas, and sync the script into the GEE IDE editor. "
+            "For post-2022 Sentinel-2 composites, use matching seasonal date windows and mask clouds "
+            "with SCL (classes 3/8/9/10) or GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED (not QA60), and "
+            "keep auxiliary comparison layers shown=False so only the primary result renders by default."
         ),
         "parameters": {
             "type": "object",

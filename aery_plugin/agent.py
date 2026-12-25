@@ -49,6 +49,46 @@ DESTRUCTIVE_TOOLS = frozenset({
 })
 
 
+def _format_llm_recovery_error(exc: Exception) -> str:
+    """Convert low-level token-limit or malformed-JSON LLM failures into actionable guidance."""
+    text = f"{type(exc).__name__}: {exc}".lower()
+    original = str(exc).strip() or type(exc).__name__
+    if any(
+        m in text
+        for m in (
+            "maxtokensreachedexception",
+            "max_tokens",
+            "stop_reason=max_tokens",
+            "stop reason: max_tokens",
+            "maximum token limit",
+            "exceeded the maximum output token",
+        )
+    ):
+        return (
+            "The model reached its output-token limit before completing this step.\n"
+            f"Details: {original}\n"
+            "How to recover: retry with a smaller single step, specify exact layer names, "
+            "or switch to a model with a higher output token cap."
+        )
+    if any(
+        m in text
+        for m in (
+            "failed to parse json",
+            "jsondecodeerror",
+            "unexpected end of json",
+            "expecting value",
+            "unterminated string",
+        )
+    ):
+        return (
+            "The model returned malformed or truncated JSON while forming a tool call.\n"
+            f"Details: {original}\n"
+            "How to recover: break the request into smaller steps or name the exact layer "
+            "and desired output file."
+        )
+    return f"API error: {original}"
+
+
 def _is_image_data_uri(value: object) -> bool:
     return isinstance(value, str) and value.lstrip().startswith("data:image/")
 
@@ -452,8 +492,9 @@ class Agent(QObject):
     async def run(self, user_message: str, on_event: Optional[Callable[[dict], None]] = None) -> str:
         self._cancelled = False
         profile = classify_task_profile(user_message)
-        if profile == "complex":
-            # Hint to the agent that this is complex and should be planned first.
+        if profile == "complex" and len(self._messages) < 2:
+            # Only force a numbered plan on a fresh project request, not short
+            # mid-project follow-ups or corrections.
             user_message = user_message + "\n\n[This is a complex multi-step request. Propose a numbered plan before executing.]"
         if profile == "chat":
             reply = "Hi — what would you like to do in QGIS?"
@@ -478,7 +519,8 @@ class Agent(QObject):
         turn_prefix = self._build_turn_context_prefix()
         last_hash = ""
         loop_hits = 0
-        error_guidance_used = False
+        error_corrections = 0
+        _prev_layer_snap = self._last_layer_context or format_compact_layers(iface=self.iface)
 
         for _turn in range(self.MAX_TURNS):
             if self._cancelled:
@@ -573,7 +615,12 @@ class Agent(QObject):
                         "API Error 402 (quota/credits exhausted). Switch models or check "
                         "your provider account."
                     )
-                return f"API error: {exc}"
+                return _format_llm_recovery_error(exc)
+            except Exception as exc:
+                low = f"{type(exc).__name__}: {exc}".lower()
+                if any(m in low for m in ("jsondecodeerror", "max_tokens", "unterminated string", "failed to parse json")):
+                    return _format_llm_recovery_error(exc)
+                raise
 
             if tool_calls:
                 sig = "".join(
@@ -587,17 +634,30 @@ class Agent(QObject):
                     return "Loop detected: stopped after repeated identical tool calls."
 
                 exec_results, _ = await self.dispatcher.execute_all(tool_calls, on_event)
+                _cur_layer_snap = format_compact_layers(iface=self.iface)
+                _layers_changed = (
+                    _turn > 0
+                    and _cur_layer_snap
+                    and _cur_layer_snap != "(unavailable)"
+                    and _cur_layer_snap != _prev_layer_snap
+                )
+                if _cur_layer_snap and _cur_layer_snap != "(unavailable)":
+                    _prev_layer_snap = _cur_layer_snap
+                    self._last_layer_context = _cur_layer_snap
                 with self._lock:
-                    for tc, name, result, _had_err in exec_results:
-                        if _had_err and not error_guidance_used:
-                            error_guidance_used = True
-                            result = self._diagnose_error(result, name)
+                    for r_idx, (tc, name, result, _had_err) in enumerate(exec_results):
+                        if _had_err and error_corrections < 3:
+                            error_corrections += 1
+                            if "\nHint:" not in result:
+                                result = self._diagnose_error(result, name)
                             if on_event:
                                 on_event({
                                     "type": "self_correction",
                                     "tool": name,
-                                    "message": "Tool failed; inspecting the error and retrying once with a corrected approach.",
+                                    "message": "Tool failed; inspecting the error and retrying with a corrected approach.",
                                 })
+                        if _layers_changed and r_idx == len(exec_results) - 1 and isinstance(result, str) and not result.startswith("data:image/"):
+                            result = f"{result}\n\n[Updated layers:\n{_cur_layer_snap}]"
                         pair = self._client.format_message_pair(tc, result)
                         self._messages.extend(pair)
                         # Persist BOTH the assistant tool_calls message and the tool result,

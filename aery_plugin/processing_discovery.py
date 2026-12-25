@@ -1006,7 +1006,15 @@ def chain_processing_algorithms(
                 ctx.setTransformContext(QgsProject.instance().transformContext())
             except Exception:
                 pass
-            if isinstance(algorithm_id, str) and algorithm_id.lower().startswith("gdal:"):
+            if isinstance(algorithm_id, str) and (
+                algorithm_id.lower().startswith("gdal:")
+                or algorithm_id.lower() in (
+                    "native:slope",
+                    "native:hillshade",
+                    "native:aspect",
+                    "native:ruggednessindex",
+                )
+            ):
                 try:
                     from aery_plugin.qgis_executor import (
                         _ensure_safe_gdal_supported_rasters,
@@ -1067,6 +1075,11 @@ def chain_processing_algorithms(
                         resolvable_outputs[key] = str(val)
 
             step_outputs.append(resolvable_outputs)
+            try:
+                from aery_plugin.qgis_executor import record_processing_step
+                record_processing_step(algorithm_id, resolved_params, resolvable_outputs)
+            except Exception:
+                pass
             results.append({
                 "step": i,
                 "algorithm": algorithm_id,

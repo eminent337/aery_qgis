@@ -27,10 +27,14 @@ class CanvasCapture:
         if sw < 1 or sh < 1:
             sw, sh = 800, 600
 
-        # Wait for any ongoing async rendering (WMS tiles, etc.)
+        # Wait for any ongoing async rendering (WMS tiles, etc.).
+        # QGIS 4's QgsMapCanvas.waitWhileRendering() takes 0 arguments.
         try:
-            if hasattr(canvas, 'waitWhileRendering'):
-                canvas.waitWhileRendering(5000)
+            if hasattr(canvas, "waitWhileRendering"):
+                try:
+                    canvas.waitWhileRendering()
+                except TypeError:
+                    canvas.waitWhileRendering(5000)
         except Exception as e:
             logger.debug("executor_canvas: waitWhileRendering failed: %s", e)
 
@@ -39,27 +43,107 @@ class CanvasCapture:
         max_dim = max(sw, sh)
         scale = 1024.0 / max_dim if max_dim > 1024 else 0.75
 
-        def _render_at(scale_factor: float) -> bytes:
-            w = max(1, int(sw * scale_factor))
-            h = max(1, int(sh * scale_factor))
-            img = QImage(QSize(w, h), QImage.Format.Format_ARGB32)
-            # Fill with solid white (ARGB: 0xFFFFFFFF) instead of transparent (0)
-            # This prevents LLM vision models from compositing vectors onto black
-            # backgrounds and hallucinating a "blank screen" when the lines match the background.
-            img.fill(0xFFFFFFFF)
-            painter = QPainter(img)
-            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-            if scale_factor < 1.0:
-                painter.scale(scale_factor, scale_factor)
-            canvas.render(painter)
-            painter.end()
-            # Save PNG to a QBuffer-backed QByteArray (PyQt6 rejects raw BytesIO).
+        def _is_nearly_blank(qimg: QImage) -> bool:
+            if qimg.isNull() or qimg.width() == 0 or qimg.height() == 0:
+                return True
+            step_x = max(1, qimg.width() // 24)
+            step_y = max(1, qimg.height() // 24)
+            first = qimg.pixel(0, 0)
+            diffs = 0
+            total = 0
+            for yy in range(0, qimg.height(), step_y):
+                for xx in range(0, qimg.width(), step_x):
+                    total += 1
+                    if qimg.pixel(xx, yy) != first:
+                        diffs += 1
+                        if diffs >= 3:
+                            return False
+            return True
+
+        def _encode_png(qimg: QImage) -> bytes:
             ba = QByteArray()
             buf = QBuffer(ba)
             buf.open(QBuffer.OpenModeFlag.WriteOnly)
-            img.save(buf, format="PNG")
+            qimg.save(buf, format="PNG")
             buf.close()
             return bytes(ba)
+
+        def _render_sequential(scale_factor: float) -> QImage:
+            from qgis.core import (
+                QgsCoordinateReferenceSystem,
+                QgsMapRendererSequentialJob,
+                QgsMapSettings,
+                QgsProject,
+            )
+            from PyQt6.QtGui import QColor
+
+            w = max(1, int(sw * scale_factor))
+            h = max(1, int(sh * scale_factor))
+            proj = QgsProject.instance()
+            ms = QgsMapSettings(canvas.mapSettings())
+            ms.setOutputSize(QSize(w, h))
+            ms.setBackgroundColor(QColor(255, 255, 255))
+            root = proj.layerTreeRoot()
+            vis_layers = [
+                n.layer()
+                for n in root.findLayers()
+                if n.isVisible() and n.layer() is not None and n.layer().isValid()
+            ]
+            if vis_layers:
+                ms.setLayers(vis_layers)
+            if not ms.destinationCrs().isValid():
+                ms.setDestinationCrs(
+                    proj.crs() if proj.crs().isValid() else QgsCoordinateReferenceSystem("EPSG:3857")
+                )
+            ext = canvas.extent()
+            if not ext.isEmpty() and ext.width() > 0 and ext.height() > 0:
+                ms.setExtent(ext)
+            job = QgsMapRendererSequentialJob(ms)
+            job.start()
+            job.waitForFinished()
+            return job.renderedImage()
+
+        def _has_visible_layers() -> bool:
+            try:
+                from qgis.core import QgsProject
+                return any(
+                    n.isVisible() and n.layer() is not None and n.layer().isValid()
+                    for n in QgsProject.instance().layerTreeRoot().findLayers()
+                )
+            except Exception:
+                return False
+
+        def _render_at(scale_factor: float) -> bytes:
+            w = max(1, int(sw * scale_factor))
+            h = max(1, int(sh * scale_factor))
+            canvas_visible = False
+            try:
+                canvas_visible = bool(canvas.isVisible())
+            except Exception:
+                canvas_visible = False
+
+            img = None
+            if canvas_visible:
+                img = QImage(QSize(w, h), QImage.Format.Format_ARGB32)
+                img.fill(0xFFFFFFFF)
+                painter = QPainter(img)
+                painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+                if scale_factor < 1.0:
+                    painter.scale(scale_factor, scale_factor)
+                canvas.render(painter)
+                painter.end()
+
+            if img is None or (_is_nearly_blank(img) and _has_visible_layers()):
+                try:
+                    seq_img = _render_sequential(scale_factor)
+                    if seq_img is not None and not seq_img.isNull():
+                        img = seq_img
+                except Exception as e:
+                    logger.debug("executor_canvas: sequential render fallback failed: %s", e)
+
+            if img is None:
+                return b""
+            return _encode_png(img)
 
         raw = _render_at(scale)
         if raw and len(raw) >= 8:

@@ -31,6 +31,16 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
         "style_type, color_or_ramp, column), not (layer_id, color).",
     ),
     (
+        "layer_tree_order_api",
+        re.compile(r".*QgsLayerTree.*has no attribute 'setChildOrder'.*", re.I),
+        "QgsLayerTree has no setChildOrder() in QGIS 4. Use the dedicated reorder_layers tool instead of manually modifying layerTreeRoot() or calling project.clear().",
+    ),
+    (
+        "deleted_qgis_layer",
+        re.compile(r".*wrapped C/C\+\+ object of type Qgs(?:Raster|Vector|Map)Layer has been deleted.*", re.I),
+        "A layer object was deleted (often by removeChildNode/project.clear). Re-fetch layers via QgsProject.instance().mapLayers() and use the dedicated reorder_layers / remove_layer tools instead of project.clear().",
+    ),
+    (
         "attribute_error",
         re.compile(r"^AttributeError:\s+'([^']+)'\s+object\s+has\s+no\s+attribute\s+'([^']+)'"),
         "Object {0} has no attribute '{1}'. If this is a string holding a layer "
@@ -56,6 +66,14 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
         "{0} is not subscriptable. layer.getFeatures() returns a "
         "QgsFeatureIterator — use `next(layer.getFeatures(), None)` instead of "
         "getFeatures()[0].",
+    ),
+    (
+        "qgis_3d_import_module",
+        re.compile(
+            r".*cannot import name 'Qgs(?:3D|TerrainSettings|DemTerrain|FlatTerrain|OnlineDemTerrain|Camera|LayoutItem3D)[^']*' from 'qgis\.(?:gui|core)'.*",
+            re.I,
+        ),
+        "In QGIS 4, 3D map/terrain classes (Qgs3DMapCanvas, Qgs3DMapSettings, QgsDemTerrainSettings, QgsCameraPose, etc.) live in 'qgis._3d', not 'qgis.gui' or 'qgis.core'. Use 'from qgis._3d import Qgs3DMapCanvas, Qgs3DMapSettings, QgsDemTerrainSettings'.",
     ),
     (
         "import_error",

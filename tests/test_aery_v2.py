@@ -375,6 +375,7 @@ def test_compact_prompt_and_task_classifier():
     prompt = build_system_prompt("load sentinel-1", "2 layers loaded")
     assert len(prompt) < 6000
     for token in (
+        "QGIS-first",
         "search_sentinel1_live_scenes",
         "search_sentinel2_recent_scenes",
         "run_gee_script",
@@ -390,10 +391,16 @@ def test_curated_tool_registry_surface():
 
     reg = ToolRegistry(executor=None, iface=None, agent=None)
     names = set(reg._tools.keys())
-    assert len(names) == 45
+    assert len(names) == 51
     assert names == CURATED_QGIS_TOOLS
 
     for required in (
+        "reorder_layers",
+        "create_hillshade_layer",
+        "query_features",
+        "open_3d_terrain_view",
+        "export_processing_model",
+        "load_ogc_layer",
         "fetch_place_boundary",
         "geocode_place",
         "draw_polygon_layer",
@@ -1666,10 +1673,19 @@ def test_gee_mount_fixes_blank_canvas_bridge_and_bounds_arg(qgis_app):
     mounted_layer = list(proj.mapLayers().values())[0]
     assert "%26" in mounted_layer.source()
 
-    # Adding another GEE layer places it at index 0 (above existing layer)
+    # Adding a GEE raster alongside a vector boundary and basemap preserves cartographic order:
+    # Polygon Boundary (tier 2) -> GEE NDVI (tier 3) -> OpenStreetMap (tier 5)
+    from qgis.core import QgsRasterLayer
+    osm = QgsRasterLayer(
+        "type=xyz&url=https://tile.openstreetmap.org/{z}/{x}/{y}.png&zmin=0&zmax=19",
+        "OpenStreetMap",
+        "wms",
+    )
+    proj.addMapLayer(osm, False)
+    proj.layerTreeRoot().insertLayer(0, osm)
     base = QgsVectorLayer("Polygon?crs=EPSG:4326", "Base Poly", "memory")
     proj.addMapLayer(base, False)
-    proj.layerTreeRoot().insertLayer(0, base)
+    proj.layerTreeRoot().insertLayer(-1, base)
     mount_gee_results_in_qgis({
         **run_res,
         "layers": [{
@@ -1679,8 +1695,45 @@ def test_gee_mount_fixes_blank_canvas_bridge_and_bounds_arg(qgis_app):
             "opacity": 1.0,
         }],
     }, iface=_Iface())
-    first_node = proj.layerTreeRoot().children()[0]
-    assert first_node.name() == "Top NDVI"
+    names_order = [n.name() for n in proj.layerTreeRoot().children()]
+    assert names_order.index("Base Poly") < names_order.index("Top NDVI") < names_order.index("OpenStreetMap")
+
+    # 3) Non-empty EPSG:4326 project (e.g. East Legon boundary already loaded) STILL promotes to EPSG:3857
+    proj.clear()
+    proj.setCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+    canvas2 = QgsMapCanvas()
+    canvas2.resize(512, 512)
+    canvas2.setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+    _bridge2 = QgsLayerTreeMapCanvasBridge(proj.layerTreeRoot(), canvas2)
+    boundary = QgsVectorLayer("Polygon?crs=EPSG:4326", "East Legon", "memory")
+    proj.addMapLayer(boundary)
+
+    class _Iface2:
+        def mapCanvas(self):
+            return canvas2
+
+    mount_gee_results_in_qgis({
+        "ok": True,
+        "layers": [{
+            "name": "East Legon Veg Loss",
+            "tile_url": "https://earthengine.googleapis.com/v1/maps/veg/tiles/{z}/{x}/{y}",
+            "shown": True,
+            "opacity": 1.0,
+        }],
+        "center_action": None,
+        "inferred_bbox": [-0.178137, 5.623097, -0.142817, 5.648290],
+        "used_bounds": [-0.178137, 5.623097, -0.142817, 5.648290],
+    }, iface=_Iface2())
+    qgis_app.processEvents()
+    assert proj.crs().authid() == "EPSG:3857"
+    assert canvas2.mapSettings().destinationCrs().authid() == "EPSG:3857"
+    gee_lyr = proj.mapLayersByName("East Legon Veg Loss")[0]
+    assert "zmax=22" in gee_lyr.source()
+    assert "crs=EPSG:3857" in gee_lyr.source()
+    assert -25000.0 < canvas2.extent().xMinimum() < -15000.0
+    assert 620000.0 < canvas2.extent().yMinimum() < 635000.0
+    assert _bridge2 is not None
+    canvas2.stopRendering()
 
 
 def test_gee_script_browser_preexisting_saved_and_local(qgis_app, tmp_path, monkeypatch):
@@ -2295,3 +2348,964 @@ result = res
     assert r_missing["success"] is False
     assert "not found in QGIS Processing registry" in r_missing.get("error", "")
     assert "maximum recursion depth" not in r_missing.get("error", "").lower()
+
+
+def test_qgis4_3d_import_rewrite_globals_and_classifier(qgis_app):
+    """Verify qgis._3d pre-injection, automatic import rewrite, and error classifier hint."""
+    from aery_plugin import error_classifier, qgis_executor
+    from aery_plugin.tools import ToolRegistry
+
+    # 1) Rewrite standalone and mixed imports while preserving indentation
+    assert (
+        ToolRegistry._normalize_qgis4_code("from qgis.gui import Qgs3DMapCanvas")
+        == "from qgis._3d import Qgs3DMapCanvas"
+    )
+    mixed = ToolRegistry._normalize_qgis4_code(
+        "    from qgis.gui import QgsMapCanvas, Qgs3DMapCanvas, QgsDemTerrainSettings"
+    )
+    assert mixed == (
+        "    from qgis.gui import QgsMapCanvas\n"
+        "    from qgis._3d import Qgs3DMapCanvas, QgsDemTerrainSettings"
+    )
+
+    # 2) _build_globals() pre-injects key qgis._3d classes
+    qgis_executor._GLOBALS_CACHE = None
+    g = qgis_executor._build_globals()
+    assert "Qgs3DMapCanvas" in g
+    assert "Qgs3DMapSettings" in g
+    assert "QgsDemTerrainSettings" in g
+
+    # Normalized snippet executes cleanly against exec globals
+    code = ToolRegistry._normalize_qgis4_code("from qgis.gui import Qgs3DMapCanvas\nresult = Qgs3DMapCanvas.__name__")
+    ns = dict(g)
+    exec(code, ns, ns)
+    assert ns["result"] == "Qgs3DMapCanvas"
+
+    # 3) Classifier maps wrong qgis.gui/core 3D import error to qgis_3d_import_module hint
+    env = error_classifier.classify(ImportError("cannot import name 'Qgs3DMapCanvas' from 'qgis.gui'"))
+    assert env["category"] == "qgis_3d_import_module"
+    assert "qgis._3d" in (env["hint"] or "")
+
+
+def test_stac_sas_signing_and_gdal_remote_cog_input_normalization(qgis_app, monkeypatch, tmp_path):
+    """Verify Planetary Computer SAS auto-signing and /vsicurl/ normalization for gdal:* remote COGs."""
+    import io
+    import json
+    import os
+    import urllib.request
+    import qgis.core as qc
+    from aery_plugin import geospatial_tools, qgis_executor
+
+    raw_blob = (
+        "https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP30_hh/"
+        "Copernicus_DSM_COG_10_N05_00_W001_00_DEM.tif"
+    )
+    already_signed = f"{raw_blob}?sig=abc123"
+    non_azure = "https://example.com/dem.tif"
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    seen_urls = []
+
+    def _fake_urlopen(req, timeout=15):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        seen_urls.append(url)
+        if "/api/sas/v1/sign?" in url:
+            return _FakeResp(json.dumps({"href": f"{raw_blob}?st=1&sig=signed_ok"}).encode("utf-8"))
+        if "/api/sas/v1/token/cop-dem-glo-30" in url:
+            return _FakeResp(json.dumps({"token": "st=2&sig=coll_tok"}).encode("utf-8"))
+        if url.endswith("/search"):
+            return _FakeResp(json.dumps({
+                "features": [{
+                    "id": "Copernicus_DSM_COG_10_N05_00_W001_00_DEM",
+                    "properties": {"datetime": "2021-04-22T00:00:00Z"},
+                    "bbox": [-1.0, 5.0, 0.0, 6.0],
+                    "assets": {
+                        "data": {"href": raw_blob, "title": "DEM", "type": "image/tiff"},
+                        "external": {"href": non_azure, "title": "Ext", "type": "image/tiff"},
+                    },
+                }]
+            }).encode("utf-8"))
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    # 1) sign_planetary_computer_url signs unsigned Azure Blob URLs, leaves signed/non-Azure untouched
+    assert geospatial_tools.sign_planetary_computer_url(raw_blob) == f"{raw_blob}?st=1&sig=signed_ok"
+    assert geospatial_tools.sign_planetary_computer_url(already_signed) == already_signed
+    assert geospatial_tools.sign_planetary_computer_url(non_azure) == non_azure
+
+    # 2) search_stac appends collection SAS token to Azure Blob assets
+    stac_res = geospatial_tools.search_stac(collection="cop-dem-glo-30", bbox=[-0.3, 5.5, -0.1, 5.7])
+    assert stac_res["count"] == 1
+    assets = stac_res["items"][0]["assets"]
+    assert assets["data"]["href"] == f"{raw_blob}?st=2&sig=coll_tok"
+    assert assets["external"]["href"] == non_azure
+
+    # 3) _prepare_gdal_processing_params converts raw https:// COG INPUT into /vsicurl/<signed>
+    class _OfflineRasterLayer:
+        def __init__(self, uri, name, provider):
+            self.uri = uri
+            self.name = name
+            self.provider = provider
+
+        def isValid(self):
+            return False
+
+    monkeypatch.setattr(qc, "QgsRasterLayer", _OfflineRasterLayer)
+    monkeypatch.delenv("GDAL_DISABLE_READDIR_ON_OPEN", raising=False)
+    out_tif = str(tmp_path / "clipped_remote_dem.tif")
+    params = qgis_executor._prepare_gdal_processing_params(
+        "gdal:cliprasterbymasklayer",
+        None,
+        {"INPUT": raw_blob, "OUTPUT": out_tif},
+        None,
+        None,
+    )
+    assert os.environ.get("GDAL_DISABLE_READDIR_ON_OPEN") == "EMPTY_DIR"
+    assert params["INPUT"] == f"/vsicurl/{raw_blob}?st=1&sig=signed_ok"
+    assert params["OUTPUT"] == out_tif
+
+
+def test_executor_preserves_project_filename_across_project_clear(qgis_app, tmp_path):
+    """Verify QgsProject.clear() inside run_qgis_code never triggers mid-work NO PROJECT OPEN."""
+    import queue
+    from qgis.core import QgsCoordinateReferenceSystem, QgsProject
+    from aery_plugin import error_classifier, qgis_executor
+    from aery_plugin.gee import gee_widget
+    from aery_plugin import hud_capsule
+
+    proj = QgsProject.instance()
+    proj.clear()
+    proj_file = str(tmp_path / "work.qgz")
+    proj.setFileName(proj_file)
+    proj.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+    assert proj.write()
+    assert hud_capsule._is_project_saved() is True
+    assert gee_widget._is_project_saved() is True
+
+    executor = qgis_executor.QGISCodeExecutor(iface=None, audit_dir=str(tmp_path / ".aery"))
+    rq: queue.Queue = queue.Queue()
+    executor._priority_queue.append(
+        ("req-clear", "from qgis.core import QgsProject\nQgsProject.instance().clear()\nresult = 'cleared'", rq, {"tool_name": "test"})
+    )
+    executor._process_queue()
+    resp = None
+    while not rq.empty():
+        msg = rq.get_nowait()
+        if msg.get("type") != "progress":
+            resp = msg
+    assert resp is not None and resp["success"] is True
+
+    # Project filename and CRS must survive QgsProject.clear()
+    assert proj.fileName() == proj_file
+    assert hud_capsule._is_project_saved() is True
+    assert gee_widget._is_project_saved() is True
+    assert proj.crs().isValid() and proj.crs().authid() == "EPSG:3857"
+
+    # Error classifier hints for layer tree / deleted layer / QgsTerrainSettings
+    assert error_classifier.classify(
+        AttributeError("'QgsLayerTree' object has no attribute 'setChildOrder'")
+    )["category"] == "layer_tree_order_api"
+    assert error_classifier.classify(
+        RuntimeError("wrapped C/C++ object of type QgsRasterLayer has been deleted")
+    )["category"] == "deleted_qgis_layer"
+    assert error_classifier.classify(
+        ImportError("cannot import name 'QgsTerrainSettings' from 'qgis.core'")
+    )["category"] == "qgis_3d_import_module"
+
+
+def test_cartographic_auto_order_and_reorder_layers_tool(qgis_app, tmp_path):
+    """Verify cartographic layer ordering and reorder_layers (auto, bottom, top, explicit order) without deleting layers."""
+    import asyncio
+    from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
+    from aery_plugin.geospatial_tools import auto_order_layers
+    from aery_plugin.tools import ToolRegistry
+
+    proj = QgsProject.instance()
+    proj.clear()
+
+    # Create one layer per cartographic tier in intentionally scrambled order
+    osm = QgsRasterLayer(
+        "type=xyz&url=https://tile.openstreetmap.org/{z}/{x}/{y}.png&zmin=0&zmax=19",
+        "OpenStreetMap",
+        "wms",
+    )
+    raw_dem = QgsRasterLayer(
+        "type=xyz&url=https://planetarycomputer.microsoft.com/api/data/v1/item/tiles/{z}/{x}/{y}&zmin=0&zmax=18",
+        "Copernicus DEM",
+        "wms",
+    )
+    clip_dem = QgsRasterLayer(
+        "type=xyz&url=https://earthengine.googleapis.com/v1/maps/clip/tiles/{z}/{x}/{y}&zmin=0&zmax=22",
+        "Clipped Achimota DEM",
+        "wms",
+    )
+    poly = QgsVectorLayer("Polygon?crs=EPSG:4326", "Achimota Boundary", "memory")
+    line = QgsVectorLayer("LineString?crs=EPSG:4326", "5m Contours", "memory")
+    pt = QgsVectorLayer("Point?crs=EPSG:4326", "Survey Benchmarks", "memory")
+
+    # Insert OSM on top and points at bottom
+    for lyr in (osm, raw_dem, clip_dem, poly, line, pt):
+        proj.addMapLayer(lyr, False)
+        proj.layerTreeRoot().insertLayer(-1, lyr)
+    assert [c.name() for c in proj.layerTreeRoot().children()][0] == "OpenStreetMap"
+
+    ordered = auto_order_layers(iface=None)
+    assert ordered == [
+        "Survey Benchmarks",
+        "5m Contours",
+        "Achimota Boundary",
+        "Clipped Achimota DEM",
+        "Copernicus DEM",
+        "OpenStreetMap",
+    ]
+
+    # Confirm all C++ layer objects stayed valid (not deleted)
+    for lyr in (osm, raw_dem, clip_dem, poly, line, pt):
+        assert proj.mapLayer(lyr.id()) is not None and bool(lyr.name())
+
+    class _MainThreadRegistry(ToolRegistry):
+        async def _execute_qgis_code(self, params: dict, on_progress=None) -> str:
+            ns = {"iface": None}
+            exec(params["code"], ns, ns)
+            return str(ns.get("result", ""))
+
+    reg = _MainThreadRegistry(executor=None, iface=None, agent=None)
+
+    # direction="bottom" must land at the TRUE bottom ([-1]), not second-to-last
+    asyncio.run(reg._execute_reorder_layers({"layer_name": "Survey Benchmarks", "direction": "bottom"}))
+    assert [c.name() for c in proj.layerTreeRoot().children()][-1] == "Survey Benchmarks"
+
+    # direction="top" moves it back to index 0
+    asyncio.run(reg._execute_reorder_layers({"layer_name": "Survey Benchmarks", "direction": "top"}))
+    assert [c.name() for c in proj.layerTreeRoot().children()][0] == "Survey Benchmarks"
+
+    # Explicit order=[...] arranges stack in one call
+    asyncio.run(reg._execute_reorder_layers({
+        "order": ["Achimota Boundary", "Clipped Achimota DEM", "OpenStreetMap"],
+    }))
+    top3 = [c.name() for c in proj.layerTreeRoot().children()[:3]]
+    assert top3 == ["Achimota Boundary", "Clipped Achimota DEM", "OpenStreetMap"]
+
+    # direction="auto" restores standard cartographic order
+    asyncio.run(reg._execute_reorder_layers({"direction": "auto"}))
+    assert [c.name() for c in proj.layerTreeRoot().children()] == [
+        "Survey Benchmarks",
+        "5m Contours",
+        "Achimota Boundary",
+        "Clipped Achimota DEM",
+        "Copernicus DEM",
+        "OpenStreetMap",
+    ]
+
+
+def test_antigravity_client_auto_refreshes_expired_and_401_token(monkeypatch):
+    """Verify AntigravityClient proactively refreshes expiring tokens and retries once on HTTP 401."""
+    import asyncio
+    import json
+    import time
+    from aery_plugin import llm_client, oauth_helper
+    from aery_plugin.core.ai import auth as core_auth
+
+    now_ms = int(time.time() * 1000)
+    refresh_calls = []
+
+    def _fake_refresh(provider_id):
+        refresh_calls.append(provider_id)
+        return {
+            "access_token": json.dumps({"token": "fresh-tok", "projectId": "proj-fresh"}),
+            "expires_at": now_ms + 3_600_000,
+        }
+
+    monkeypatch.setattr(oauth_helper, "refresh_google_token", _fake_refresh)
+
+    # Case 1: Cached client gets HTTP 401 on stale token -> force-refreshes -> retries with fresh token
+    monkeypatch.setattr(
+        core_auth,
+        "get_auth_entry",
+        lambda pid: {
+            "access_token": json.dumps({"token": "stale-tok", "projectId": "proj-1"}),
+            "expires_at": now_ms + 1_800_000,  # looks valid locally, server returns 401
+        },
+    )
+    seen_auth_headers = []
+    seen_projects = []
+
+    async def _fake_stream_sse_401(self, url, payload, headers):
+        seen_auth_headers.append(headers.get("Authorization"))
+        seen_projects.append(payload.get("project"))
+        if len(seen_auth_headers) == 1:
+            raise llm_client.APIError(
+                "Request had invalid authentication credentials.",
+                status_code=401,
+                retryable=False,
+            )
+        yield {"choices": [{"delta": {"content": "Recovered!"}}]}
+
+    monkeypatch.setattr(llm_client.AntigravityClient, "_stream_sse", _fake_stream_sse_401)
+    client1 = llm_client.AntigravityClient(
+        api_key="stale-tok",
+        project_id="proj-1",
+        provider_id="google-antigravity",
+    )
+
+    async def _collect(c):
+        out = []
+        async for ch in c.chat_stream([{"role": "user", "content": "hi"}], model="gemini-3-flash"):
+            out.append(ch)
+        return out
+
+    chunks1 = asyncio.run(_collect(client1))
+    assert refresh_calls == ["google-antigravity"]
+    assert seen_auth_headers == ["Bearer stale-tok", "Bearer fresh-tok"]
+    assert seen_projects == ["proj-1", "proj-fresh"]
+    assert chunks1[0]["choices"][0]["delta"]["content"] == "Recovered!"
+
+    # Case 2: Proactive refresh when expires_at is within 120s window
+    refresh_calls.clear()
+    seen_auth_headers.clear()
+    monkeypatch.setattr(
+        core_auth,
+        "get_auth_entry",
+        lambda pid: {
+            "access_token": json.dumps({"token": "expiring-tok", "projectId": "proj-1"}),
+            "expires_at": now_ms + 60_000,  # inside 120s buffer
+        },
+    )
+
+    async def _fake_stream_sse_ok(self, url, payload, headers):
+        seen_auth_headers.append(headers.get("Authorization"))
+        yield {"choices": [{"delta": {"content": "Fresh!"}}]}
+
+    monkeypatch.setattr(llm_client.AntigravityClient, "_stream_sse", _fake_stream_sse_ok)
+    client2 = llm_client.AntigravityClient(
+        api_key="expiring-tok",
+        project_id="proj-1",
+        provider_id="google-antigravity",
+    )
+    chunks2 = asyncio.run(_collect(client2))
+    assert refresh_calls == ["google-antigravity"]
+    assert seen_auth_headers == ["Bearer fresh-tok"]
+    assert chunks2[0]["choices"][0]["delta"]["content"] == "Fresh!"
+
+
+def test_phase1_arg_coercion_raster_schema_and_metric_slope_guard(qgis_app, tmp_path):
+    """Phase 1: JSON string coercion, raster get_layer_schema stats, and geographic DEM SCALE=111120 guard."""
+    import asyncio
+    import json
+    import sys
+    from osgeo import gdal, osr
+    from qgis.core import QgsApplication, QgsProject, QgsRasterLayer
+    from aery_plugin.context_utils import validate_tool_args
+    from aery_plugin import qgis_executor
+    from aery_plugin.tools import ToolRegistry
+
+    # 1) validate_tool_args coerces JSON-stringified array/object/number/boolean
+    schema = {
+        "type": "object",
+        "properties": {
+            "bbox": {"type": "array"},
+            "params": {"type": "object"},
+            "classes": {"type": "integer"},
+            "visible": {"type": "boolean"},
+        },
+        "required": ["bbox"],
+    }
+    args = {
+        "bbox": "[-0.26, 5.60, -0.20, 5.65]",
+        "params": '{"distance": 100}',
+        "classes": "5",
+        "visible": "true",
+    }
+    assert validate_tool_args(schema, args) is None
+    assert args["bbox"] == [-0.26, 5.60, -0.20, 5.65]
+    assert args["params"] == {"distance": 100}
+    assert args["classes"] == 5
+    assert args["visible"] is True
+
+    # 2) Build a real EPSG:4326 GeoTIFF DEM with a gentle elevation ramp
+    tif_path = str(tmp_path / "dem_4326_ramp.tif")
+    drv = gdal.GetDriverByName("GTiff")
+    ds = drv.Create(tif_path, 16, 16, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform([-0.26, 0.004, 0.0, 5.66, 0.0, -0.004])
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(4326)
+    ds.SetProjection(srs.ExportToWkt())
+    import struct
+    vals = [float(40 + r * 3 + c) for r in range(16) for c in range(16)]
+    ds.GetRasterBand(1).WriteRaster(0, 0, 16, 16, struct.pack("f" * len(vals), *vals))
+    ds.GetRasterBand(1).FlushCache()
+    ds = None
+
+    proj = QgsProject.instance()
+    proj.clear()
+    dem = QgsRasterLayer(tif_path, "Achimota DEM 4326", "gdal")
+    assert dem.isValid()
+    proj.addMapLayer(dem)
+
+    class _MainReg(ToolRegistry):
+        async def _execute_qgis_code(self, params: dict, on_progress=None) -> str:
+            ns = {"iface": None}
+            exec(params["code"], ns, ns)
+            res = ns.get("result")
+            return json.dumps(res) if isinstance(res, dict) else str(res)
+
+    reg = _MainReg(executor=None, iface=None, agent=None)
+    raw_schema = asyncio.run(reg._execute_get_layer_schema({"layer_name": "achimota dem"}))
+    info = json.loads(raw_schema)
+    assert info["type"] == "raster"
+    assert info["band_count"] == 1
+    assert info["width"] == 16 and info["height"] == 16
+    assert info["band1_stats"] is not None
+    assert info["band1_stats"]["min"] == 40.0
+    assert info["band1_stats"]["max"] == 40.0 + 15 * 3 + 15
+
+    # 3) GDAL terrain SCALE guard injects 111120.0 on EPSG:4326 DEM
+    qgis_plugins = "/usr/share/qgis/python/plugins"
+    if qgis_plugins not in sys.path:
+        sys.path.insert(0, qgis_plugins)
+    from processing.core.Processing import Processing
+    if QgsApplication.processingRegistry().algorithmById("gdal:slope") is None:
+        Processing.initialize()
+    slope_alg = QgsApplication.processingRegistry().algorithmById("gdal:slope")
+    p_out = qgis_executor._prepare_gdal_processing_params(
+        "gdal:slope",
+        slope_alg,
+        {"INPUT": "Achimota DEM 4326", "OUTPUT": str(tmp_path / "slope.tif")},
+        None,
+        None,
+    )
+    assert p_out["SCALE"] == 111120.0
+
+    # 4) Native terrain Z_FACTOR guard injects 1/111120.0 on EPSG:4326 DEM (prevents 89.9deg cliffs)
+    native_slope_alg = QgsApplication.processingRegistry().algorithmById("native:slope")
+    p_native = qgis_executor._prepare_gdal_processing_params(
+        "native:slope",
+        native_slope_alg,
+        {"INPUT": "Achimota DEM 4326", "Z_FACTOR": 1, "OUTPUT": str(tmp_path / "native_slope.tif")},
+        None,
+        None,
+    )
+    assert abs(p_native["Z_FACTOR"] - (1.0 / 111120.0)) < 1e-10
+
+    # 5) gdal:cliprasterbymasklayer defaults NODATA to -9999.0 when source lacks nodata
+    clip_alg = QgsApplication.processingRegistry().algorithmById("gdal:cliprasterbymasklayer")
+    p_clip = qgis_executor._prepare_gdal_processing_params(
+        "gdal:cliprasterbymasklayer",
+        clip_alg,
+        {"INPUT": "Achimota DEM 4326", "OUTPUT": str(tmp_path / "clip.tif")},
+        None,
+        None,
+    )
+    assert p_clip["NODATA"] == -9999.0
+
+
+def test_phase2_pro_styling_query_features_and_3d_terrain(qgis_app, tmp_path):
+    """Phase 2: unified vector+raster set_layer_style, query_features (spatial+stats), and open_3d_terrain_view."""
+    import struct
+    import pytest
+    from osgeo import gdal, osr
+    from qgis.core import (
+        QgsCategorizedSymbolRenderer,
+        QgsFeature,
+        QgsField,
+        QgsGeometry,
+        QgsGraduatedSymbolRenderer,
+        QgsPointXY,
+        QgsProject,
+        QgsRasterLayer,
+        QgsRectangle,
+        QgsSingleBandPseudoColorRenderer,
+        QgsVectorLayer,
+    )
+    from qgis.PyQt.QtCore import QMetaType
+    from aery_plugin.tool_pro_gis import (
+        apply_pro_layer_style,
+        open_qgis_3d_terrain,
+        query_vector_features,
+    )
+
+    proj = QgsProject.instance()
+    proj.clear()
+
+    # Local DEM raster
+    tif_path = str(tmp_path / "style_dem.tif")
+    drv = gdal.GetDriverByName("GTiff")
+    ds = drv.Create(tif_path, 12, 12, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform([-0.26, 0.005, 0.0, 5.66, 0.0, -0.005])
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(4326)
+    ds.SetProjection(srs.ExportToWkt())
+    vals = [float(20 + r * 5 + c * 2) for r in range(12) for c in range(12)]
+    ds.GetRasterBand(1).WriteRaster(0, 0, 12, 12, struct.pack("f" * len(vals), *vals))
+    ds = None
+    dem = QgsRasterLayer(tif_path, "Local Style DEM", "gdal")
+    proj.addMapLayer(dem)
+
+    # 1) Raster pseudocolor terrain + opacity + multiply blend mode
+    r_style = apply_pro_layer_style(
+        "Local Style DEM",
+        mode="pseudocolor",
+        colormap="terrain",
+        opacity=0.75,
+        blend_mode="multiply",
+    )
+    assert r_style["success"] is True
+    assert isinstance(dem.renderer(), QgsSingleBandPseudoColorRenderer)
+    assert abs(dem.renderer().opacity() - 0.75) < 1e-4
+
+    # 2) Vector polygon hollow outline_only + label_field
+    poly = QgsVectorLayer("Polygon?crs=EPSG:4326", "Study Boundary", "memory")
+    poly.dataProvider().addAttributes([QgsField("name", QMetaType.Type.QString)])
+    poly.updateFields()
+    pf = QgsFeature(poly.fields())
+    pf.setGeometry(QgsGeometry.fromRect(QgsRectangle(-0.25, 5.61, -0.21, 5.65)))
+    pf["name"] = "Achimota"
+    poly.dataProvider().addFeatures([pf])
+    poly.updateExtents()
+    proj.addMapLayer(poly)
+    v_out = apply_pro_layer_style(
+        "Study Boundary",
+        outline_only=True,
+        outline_color="#dc2626",
+        outline_width=1.2,
+        label_field="name",
+    )
+    assert v_out["applied_mode"] == "outline_only"
+    assert poly.labelsEnabled() is True
+
+    # 3) Vector points: graduated & categorized styling + query_features (expr + spatial + stats)
+    pts = QgsVectorLayer("Point?crs=EPSG:3857", "Stations", "memory")
+    pts.dataProvider().addAttributes([
+        QgsField("zone", QMetaType.Type.QString),
+        QgsField("elev", QMetaType.Type.Double),
+    ])
+    pts.updateFields()
+    from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform
+    tx = QgsCoordinateTransform(
+        QgsCoordinateReferenceSystem("EPSG:4326"),
+        QgsCoordinateReferenceSystem("EPSG:3857"),
+        proj,
+    )
+    feats = []
+    for lon, lat, z, el in [
+        (-0.23, 5.63, "A", 65.0),
+        (-0.22, 5.62, "A", 80.0),
+        (-0.24, 5.64, "B", 55.0),
+        (-0.10, 5.50, "C", 15.0),  # outside boundary
+    ]:
+        f = QgsFeature(pts.fields())
+        f.setGeometry(QgsGeometry.fromPointXY(tx.transform(QgsPointXY(lon, lat))))
+        f["zone"] = z
+        f["elev"] = el
+        feats.append(f)
+    pts.dataProvider().addFeatures(feats)
+    pts.updateExtents()
+    proj.addMapLayer(pts)
+
+    apply_pro_layer_style("Stations", mode="graduated", field="elev", classes=3, method="quantile")
+    assert isinstance(pts.renderer(), QgsGraduatedSymbolRenderer)
+    apply_pro_layer_style("Stations", mode="categorized", field="zone")
+    assert isinstance(pts.renderer(), QgsCategorizedSymbolRenderer)
+
+    # Cross-CRS spatial intersects + attribute expression + stats + map selection
+    qres = query_vector_features(
+        "Stations",
+        expression="elev >= 60",
+        spatial_layer="Study Boundary",
+        spatial_predicate="intersects",
+        select_on_map=True,
+        stats_field="elev",
+    )
+    assert qres["matched_count"] == 2
+    assert qres["stats"]["min"] == 65.0
+    assert qres["stats"]["max"] == 80.0
+    assert qres["stats"]["mean"] == 72.5
+    assert pts.selectedFeatureCount() == 2
+
+    # 4) open_3d_terrain_view rejects WMS layers and succeeds on local DEM
+    wms = QgsRasterLayer(
+        "type=xyz&url=https://earthengine.googleapis.com/v1/maps/t/tiles/{z}/{x}/{y}&zmin=0&zmax=22",
+        "GEE DEM Stream",
+        "wms",
+    )
+    proj.addMapLayer(wms)
+    with pytest.raises(ValueError, match="provider='wms'"):
+        open_qgis_3d_terrain(dem_layer="GEE DEM Stream", show_window=False)
+
+    res3d = open_qgis_3d_terrain(dem_layer="Local Style DEM", vertical_exaggeration=2.5, show_window=False)
+    assert res3d["success"] is True
+    assert res3d["dem_layer"] == "Local Style DEM"
+    assert res3d["vertical_exaggeration"] == 2.5
+
+
+def test_phase3_model3_export_ogc_uri_and_full_project_benchmark(qgis_app, tmp_path):
+    """Phase 3: end-to-end mini project benchmark + .model3 reload + OGC URI builder."""
+    import os
+    import struct
+    import sys
+    from osgeo import gdal, osr
+    from qgis.core import (
+        QgsApplication,
+        QgsFeature,
+        QgsGeometry,
+        QgsProcessingContext,
+        QgsProcessingFeedback,
+        QgsProcessingModelAlgorithm,
+        QgsProject,
+        QgsRasterLayer,
+        QgsRectangle,
+        QgsVectorLayer,
+    )
+    from aery_plugin import qgis_executor
+    from aery_plugin.geospatial_tools import auto_order_layers
+    from aery_plugin.tool_pro_gis import (
+        apply_pro_layer_style,
+        build_ogc_uri,
+        export_qgis_model3,
+    )
+
+    # 1) OGC URI builder checks
+    p_wms, u_wms = build_ogc_uri("https://example.org/wms", "wms", "elevation")
+    assert p_wms == "wms" and "layers=elevation" in u_wms
+    p_wfs, u_wfs = build_ogc_uri("https://example.org/wfs", "wfs", "roads")
+    assert p_wfs == "WFS" and "typename=roads" in u_wfs
+    p_oa, u_oa = build_ogc_uri("https://example.org/ogc", "oapif", "buildings")
+    assert p_oa == "OAPIF" and "typename='buildings'" in u_oa
+
+    # 2) End-to-end mini project: DEM -> clip -> slope -> style -> auto_order -> export .model3
+    qgis_plugins = "/usr/share/qgis/python/plugins"
+    if qgis_plugins not in sys.path:
+        sys.path.insert(0, qgis_plugins)
+    from processing.core.Processing import Processing
+    if QgsApplication.processingRegistry().algorithmById("gdal:slope") is None:
+        Processing.initialize()
+
+    qgis_executor.clear_recorded_processing_steps()
+    proj = QgsProject.instance()
+    proj.clear()
+    proj.setFileName(str(tmp_path / "bench.qgz"))
+
+    osm = QgsRasterLayer(
+        "type=xyz&url=https://tile.openstreetmap.org/{z}/{x}/{y}.png&zmin=0&zmax=19",
+        "OpenStreetMap",
+        "wms",
+    )
+    proj.addMapLayer(osm)
+
+    bnd = QgsVectorLayer("Polygon?crs=EPSG:4326", "Site Boundary", "memory")
+    bf = QgsFeature()
+    bf.setGeometry(QgsGeometry.fromRect(QgsRectangle(-0.25, 5.61, -0.21, 5.65)))
+    bnd.dataProvider().addFeatures([bf])
+    bnd.updateExtents()
+    proj.addMapLayer(bnd)
+
+    dem_path = str(tmp_path / "bench_dem.tif")
+    drv = gdal.GetDriverByName("GTiff")
+    ds = drv.Create(dem_path, 20, 20, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform([-0.26, 0.003, 0.0, 5.66, 0.0, -0.003])
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(4326)
+    ds.SetProjection(srs.ExportToWkt())
+    vals = [float(30 + r * 4 + c * 2) for r in range(20) for c in range(20)]
+    ds.GetRasterBand(1).WriteRaster(0, 0, 20, 20, struct.pack("f" * len(vals), *vals))
+    ds = None
+    dem = QgsRasterLayer(dem_path, "Raw Bench DEM", "gdal")
+    proj.addMapLayer(dem)
+
+    # Clip & Slope through the real executor helper + recorder
+    ctx = QgsProcessingContext()
+    ctx.setProject(proj)
+    fb = QgsProcessingFeedback()
+    qgis_executor._ensure_safe_gdal_supported_rasters()
+
+    clip_alg = QgsApplication.processingRegistry().algorithmById("gdal:cliprasterbymasklayer")
+    clip_out = str(tmp_path / "bench_clipped_dem.tif")
+    clip_params = qgis_executor._prepare_gdal_processing_params(
+        "gdal:cliprasterbymasklayer", clip_alg, {"INPUT": dem, "MASK": bnd, "OUTPUT": clip_out}, ctx, fb
+    )
+    clip_res, ok1 = clip_alg.run(clip_params, ctx, fb)
+    assert ok1 and os.path.isfile(clip_out)
+    qgis_executor.record_processing_step("gdal:cliprasterbymasklayer", clip_params, clip_res)
+    clipped = QgsRasterLayer(clip_out, "Clipped Bench DEM", "gdal")
+    proj.addMapLayer(clipped)
+
+    slope_alg = QgsApplication.processingRegistry().algorithmById("gdal:slope")
+    slope_out = str(tmp_path / "bench_slope.tif")
+    slope_params = qgis_executor._prepare_gdal_processing_params(
+        "gdal:slope", slope_alg, {"INPUT": clipped, "OUTPUT": slope_out}, ctx, fb
+    )
+    assert slope_params["SCALE"] == 111120.0
+    slope_res, ok2 = slope_alg.run(slope_params, ctx, fb)
+    assert ok2 and os.path.isfile(slope_out)
+    qgis_executor.record_processing_step("gdal:slope", slope_params, slope_res)
+    slope_lyr = QgsRasterLayer(slope_out, "Bench Slope", "gdal")
+    proj.addMapLayer(slope_lyr)
+
+    apply_pro_layer_style("Clipped Bench DEM", mode="pseudocolor", colormap="terrain")
+    apply_pro_layer_style("Site Boundary", outline_only=True, outline_color="#dc2626")
+    order = auto_order_layers(iface=None)
+    assert order.index("Site Boundary") < order.index("Clipped Bench DEM") < order.index("Raw Bench DEM") < order.index("OpenStreetMap")
+
+    # Export recorded session steps to a real .model3 file and reload it in QGIS
+    mres = export_qgis_model3("Bench Terrain Workflow")
+    assert mres["success"] is True
+    assert mres["step_count"] == 2
+    assert os.path.isfile(mres["path"]) and mres["bytes"] > 0
+    reloaded = QgsProcessingModelAlgorithm()
+    assert reloaded.fromFile(mres["path"]) is True
+    assert len(reloaded.childAlgorithms()) == 2
+
+
+def test_load_basemap_preserves_extent_and_gee_and_canvas_capture_renders(qgis_app):
+    """load_basemap keeps zoomed extent & GEE XYZ layers; CanvasCapture renders non-blank offscreen PNG."""
+    import asyncio
+    import base64
+    from PyQt6.QtCore import QByteArray
+    from PyQt6.QtGui import QColor, QImage
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsFeature,
+        QgsGeometry,
+        QgsProject,
+        QgsRasterLayer,
+        QgsRectangle,
+        QgsVectorLayer,
+    )
+    from qgis.gui import QgsLayerTreeMapCanvasBridge, QgsMapCanvas
+    from aery_plugin.executor_canvas import CanvasCapture
+    from aery_plugin.tools import ToolRegistry
+
+    proj = QgsProject.instance()
+    proj.clear()
+    crs3857 = QgsCoordinateReferenceSystem("EPSG:3857")
+    proj.setCrs(crs3857)
+
+    canvas = QgsMapCanvas()
+    canvas.resize(400, 300)
+    canvas.setDestinationCrs(crs3857)
+    _bridge = QgsLayerTreeMapCanvasBridge(proj.layerTreeRoot(), canvas)
+
+    class _FakeIface:
+        def mapCanvas(self):
+            return canvas
+
+    iface = _FakeIface()
+
+    # Add a local polygon over Achimota (in EPSG:4326) + a fake GEE XYZ layer
+    vl = QgsVectorLayer("Polygon?crs=EPSG:4326", "Achimota Test", "memory")
+    dp = vl.dataProvider()
+    f = QgsFeature()
+    f.setGeometry(
+        QgsGeometry.fromPolygonXY([[
+            __import__("qgis.core").core.QgsPointXY(-0.23, 5.61),
+            __import__("qgis.core").core.QgsPointXY(-0.20, 5.61),
+            __import__("qgis.core").core.QgsPointXY(-0.20, 5.64),
+            __import__("qgis.core").core.QgsPointXY(-0.23, 5.64),
+            __import__("qgis.core").core.QgsPointXY(-0.23, 5.61),
+        ]])
+    )
+    dp.addFeature(f)
+    vl.updateExtents()
+    sym = vl.renderer().symbol()
+    sym.setColor(QColor("#dc2626"))
+    proj.addMapLayer(vl)
+
+    gee_uri = "type=xyz&url=https://earthengine.googleapis.com/v1/projects/x/maps/y/tiles/{z}/{x}/{y}&zmin=0&zmax=22"
+    gee_lyr = QgsRasterLayer(gee_uri, "GEE NDVI", "wms")
+    proj.addMapLayer(gee_lyr)
+
+    # Zoom canvas tightly to Achimota in EPSG:3857
+    achimota_3857 = QgsRectangle(-25600.0, 625600.0, -22200.0, 629000.0)
+    canvas.setExtent(achimota_3857)
+
+    # Run load_basemap directly on the main Qt thread via _execute_qgis_code stub
+    reg = ToolRegistry(executor=None, iface=iface)
+
+    async def _inline_exec(params):
+        ns = {"iface": iface}
+        exec(params["code"], ns, ns)
+        return str(ns.get("result", ""))
+
+    reg._execute_qgis_code = _inline_exec
+    asyncio.run(reg._execute_load_basemap({"basemap": "osm"}))
+
+    # 1) GEE XYZ layer survived load_basemap
+    names = [l.name() for l in proj.mapLayers().values()]
+    assert "GEE NDVI" in names, f"GEE layer was deleted by load_basemap: {names}"
+    assert "OpenStreetMap" in names
+
+    # 2) Zoomed extent preserved (NOT reset to global -20037508..20037508)
+    ext = canvas.extent()
+    assert ext.width() < 50_000, f"load_basemap wiped zoomed extent to world width={ext.width()}"
+
+    # 3) CanvasCapture renders a real non-blank PNG offscreen (hide OSM stream so no network wait)
+    osm_lyr = proj.mapLayersByName("OpenStreetMap")[0]
+    proj.layerTreeRoot().findLayer(osm_lyr.id()).setItemVisibilityChecked(False)
+    gee_node = proj.layerTreeRoot().findLayer(gee_lyr.id())
+    if gee_node:
+        gee_node.setItemVisibilityChecked(False)
+
+    b64 = CanvasCapture(iface).capture()
+    assert b64 and len(b64) > 200
+    raw = base64.b64decode(b64)
+    img = QImage.fromData(QByteArray(raw), "PNG")
+    assert not img.isNull()
+    # Confirm red Achimota polygon pixels actually appear in the rendered image
+    non_white = 0
+    for yy in range(0, img.height(), 8):
+        for xx in range(0, img.width(), 8):
+            if img.pixelColor(xx, yy).name().lower() != "#ffffff":
+                non_white += 1
+    assert non_white > 10, f"CanvasCapture returned blank image (non_white={non_white})"
+
+
+def test_geoagent_imports_all_four_capabilities(qgis_app, tmp_path, monkeypatch):
+    """Verify remote COG stats guard, cloud-aware STAC ranking, hillshade/QgsTask COG, recovery & HUD UX."""
+    import os
+    import struct
+    from unittest.mock import MagicMock
+    from osgeo import gdal, osr
+    from PyQt6.QtCore import QEvent, QMimeData, QPointF, Qt
+    from PyQt6.QtGui import QColor, QImage, QMouseEvent
+    from PyQt6.QtWidgets import QWidget
+    from qgis.core import QgsProject, QgsRasterLayer
+    from aery_plugin.agent import _format_llm_recovery_error
+    from aery_plugin.geospatial_tools import _rank_stac_features, load_cog_layer
+    from aery_plugin.hud_capsule import AeryFloatingHud, CanvasRegionCapture
+    from aery_plugin.tool_pro_gis import _is_remote_raster_source, apply_pro_layer_style, create_hillshade_layer
+
+    # 1) Remote COG bandStatistics() freeze guard
+    class _FakeProv:
+        def bandStatistics(self, band):
+            raise AssertionError("bandStatistics() MUST NOT be called on remote COG!")
+
+    fake_remote = MagicMock(spec=QgsRasterLayer)
+    fake_remote.source.return_value = "/vsicurl/https://example.com/big_dem.tif"
+    fake_remote.providerType.return_value = "gdal"
+    fake_remote.bandCount.return_value = 1
+    fake_remote.name.return_value = "Remote DEM"
+    fake_remote.dataProvider.return_value = _FakeProv()
+    assert _is_remote_raster_source(fake_remote) is True
+    with monkeypatch.context() as mp:
+        mp.setattr("aery_plugin.tool_pro_gis._find_layer", lambda name, **kw: fake_remote)
+        mp.setattr("qgis.core.QgsSingleBandPseudoColorRenderer", lambda *a, **k: MagicMock())
+        res_style = apply_pro_layer_style("Remote DEM", mode="pseudocolor", colormap="terrain")
+    assert res_style["success"] is True
+    assert any("bandStatistics" in n for n in res_style.get("notes", []))
+
+    # 2) Cloud-cover-aware STAC ranking + bbox-center polygon containment + max_cloud_cover filter
+    q_bbox = [-0.25, 5.55, -0.15, 5.65]
+    feats = [
+        {
+            "id": "cloudy_center",
+            "datetime": "2026-12-20T00:00:00Z",
+            "bbox": [-0.5, 5.0, 0.5, 6.0],
+            "geometry": {"type": "Polygon", "coordinates": [[[-0.5, 5.0], [0.5, 5.0], [0.5, 6.0], [-0.5, 6.0], [-0.5, 5.0]]]},
+            "properties": {"datetime": "2026-12-20T00:00:00Z", "eo:cloud_cover": 45.0},
+        },
+        {
+            "id": "clear_corner",
+            "datetime": "2026-12-22T00:00:00Z",
+            "bbox": [-0.3, 5.5, -0.22, 5.6],  # misses center (-0.20, 5.60)
+            "geometry": {"type": "Polygon", "coordinates": [[[-0.3, 5.5], [-0.22, 5.5], [-0.22, 5.6], [-0.3, 5.6], [-0.3, 5.5]]]},
+            "properties": {"datetime": "2026-12-22T00:00:00Z", "eo:cloud_cover": 1.0},
+        },
+        {
+            "id": "clear_center",
+            "datetime": "2026-12-18T00:00:00Z",
+            "bbox": [-0.5, 5.0, 0.5, 6.0],
+            "geometry": {"type": "Polygon", "coordinates": [[[-0.5, 5.0], [0.5, 5.0], [0.5, 6.0], [-0.5, 6.0], [-0.5, 5.0]]]},
+            "properties": {"datetime": "2026-12-18T00:00:00Z", "eo:cloud_cover": 3.5},
+        },
+    ]
+    ranked = _rank_stac_features(feats, q_bbox, "sentinel-2-l2a", max_cloud_cover=20.0)
+    ids = [r[0]["id"] for r in ranked]
+    assert ids == ["clear_center", "clear_corner"], f"Unexpected ranking: {ids}"
+    assert ranked[0][1] == 3.5 and ranked[0][2] is True
+
+    # 3) Dedicated create_hillshade_layer on real EPSG:4326 DEM (auto scale=111120.0, multiply, opacity=0.6)
+    proj = QgsProject.instance()
+    proj.clear()
+    dem_path = str(tmp_path / "hs_dem_4326.tif")
+    drv = gdal.GetDriverByName("GTiff")
+    ds = drv.Create(dem_path, 20, 20, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform((-0.23, 0.001, 0.0, 5.64, 0.0, -0.001))
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(4326)
+    ds.SetProjection(srs.ExportToWkt())
+    vals = [float(50.0 + x * 4.0 + y * 2.0) for y in range(20) for x in range(20)]
+    ds.GetRasterBand(1).WriteRaster(0, 0, 20, 20, struct.pack("<" + "f" * len(vals), *vals))
+    ds = None
+    dem = QgsRasterLayer(dem_path, "HS Test DEM", "gdal")
+    assert dem.isValid()
+    proj.addMapLayer(dem)
+
+    monkeypatch.setattr("aery_plugin.tool_pro_gis._find_layer", lambda name, **kw: dem if name == "HS Test DEM" else next((l for l in proj.mapLayers().values() if l.name() == name), None))
+    hs_res = create_hillshade_layer(
+        layer_name="HS Test DEM",
+        output_layer_name="HS Test Hillshade",
+        output_path=str(tmp_path / "hs_out.tif"),
+        opacity=0.6,
+        blend_mode="multiply",
+        background=False,
+    )
+    assert hs_res["success"] is True
+    assert hs_res["scale"] == 111120.0
+    assert hs_res["blend_mode"] == "multiply"
+    assert hs_res["opacity"] == 0.6
+    assert os.path.isfile(hs_res["output_path"])
+
+    # load_cog_layer(..., background=True) returns queued QgsTask handle cleanly
+    q_res = load_cog_layer(dem_path, "BG Test COG", background=True)
+    assert q_res["success"] is True and q_res["queued"] is True and q_res["load_mode"] == "qgis_task"
+
+    # 4) Truncated-JSON / max_tokens recovery messages + tiered HUD permission cycle + clipboard paste + region capture
+    assert "output-token limit" in _format_llm_recovery_error(RuntimeError("MaxTokensReachedException: stop_reason=max_tokens"))
+    assert "malformed or truncated JSON" in _format_llm_recovery_error(RuntimeError("JSONDecodeError: Unterminated string"))
+
+    hud = AeryFloatingHud(iface=None, agent=None)
+    seen_modes = []
+    hud._permission_mode = "plan"
+    for _ in range(4):
+        hud._cycle_permission_mode()
+        seen_modes.append((hud._permission_mode, hud._mode_btn.text()))
+    assert seen_modes == [
+        ("acceptEdits", "Safe Edit"),
+        ("default", "Ask"),
+        ("bypassPermissions", "Auto"),
+        ("plan", "Inspect"),
+    ]
+
+    # Clipboard image paste into _ComposerInput adds PNG attachment chip
+    qimg = QImage(16, 16, QImage.Format.Format_ARGB32)
+    qimg.fill(QColor("#1d4e89"))
+    mime = QMimeData()
+    mime.setImageData(qimg)
+    hud._composer.insertFromMimeData(mime)
+    assert len(hud._attachments) == 1
+    assert hud._attachments[0][0].startswith("clipboard_")
+    assert hud._attachments[0][1].startswith("data:image/png;base64,")
+
+    # CanvasRegionCapture drag rectangle emits normalized QRect
+    target = QWidget()
+    target.resize(200, 200)
+    captured = []
+    cap = CanvasRegionCapture(target)
+    cap.finished.connect(lambda r: captured.append((r.x(), r.y(), r.width(), r.height())))
+    cap.start()
+    press = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(20, 30), QPointF(20, 30), Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    move = QMouseEvent(QEvent.Type.MouseMove, QPointF(100, 90), QPointF(100, 90), Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+    release = QMouseEvent(QEvent.Type.MouseButtonRelease, QPointF(100, 90), QPointF(100, 90), Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier)
+    cap.eventFilter(target, press)
+    cap.eventFilter(target, move)
+    cap.eventFilter(target, release)
+    assert captured == [(20, 30, 81, 61)] or captured == [(20, 30, 80, 60)]
+    hud.close()
+    target.close()

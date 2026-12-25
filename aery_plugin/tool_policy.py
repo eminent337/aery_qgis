@@ -15,11 +15,12 @@ ALWAYS_DESTRUCTIVE_TOOLS = frozenset({
     "pip_install",
 })
 
-# Full working QGIS + EO + GEE toolset (45 tools; legacy unsafe/meta bloat stays excluded).
+# Full working QGIS + EO + GEE toolset (51 tools; legacy unsafe/meta bloat stays excluded).
 CURATED_QGIS_TOOLS = frozenset({
     # Inspection (5)
     "get_project_context",
     "get_layer_schema",
+    "query_features",
     "capture_canvas",
     "inspect_image",
     "read_image",
@@ -29,14 +30,20 @@ CURATED_QGIS_TOOLS = frozenset({
     "set_map_extent",
     "pan_to",
     "refresh_canvas",
-    # Layers, Boundaries & Cartography (14)
+    # Layers, Boundaries & Cartography (20)
     "load_basemap",
     "fetch_place_boundary",
     "draw_polygon_layer",
     "load_layer",
+    "load_ogc_layer",
     "remove_layer",
+    "reorder_layers",
     "toggle_layer_visibility",
     "set_layer_style",
+    "create_hillshade_layer",
+    "query_features",
+    "open_3d_terrain_view",
+    "export_processing_model",
     "export_layer",
     "multi_map_layout",
     "save_map_theme",
@@ -75,6 +82,7 @@ CURATED_QGIS_TOOLS = frozenset({
 READ_ONLY_TOOLS = frozenset({
     "get_project_context",
     "get_layer_schema",
+    "query_features",
     "capture_canvas",
     "read_image",
     "inspect_image",

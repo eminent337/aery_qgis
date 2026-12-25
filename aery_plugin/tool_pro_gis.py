@@ -1,0 +1,1036 @@
+"""Professional GIS tools for AeryQGIS (styling, querying, 3D terrain, .model3, OGC).
+
+Designed to eliminate brittle ``run_qgis_code`` fallbacks on everyday desktop GIS
+workflows in QGIS 4 / PyQt6.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import tempfile
+import urllib.parse
+from typing import Any, Optional
+
+_OPEN_3D_CANVASES: list[Any] = []
+_ACTIVE_HILLSHADE_TASKS: list[Any] = []
+
+
+def _is_remote_raster_source(layer) -> bool:
+    """Return True for remote HTTP(S) / /vsicurl/ raster sources whose stats reads can block."""
+    try:
+        src = str(layer.source() or "").strip().lower()
+    except Exception:
+        src = ""
+    return src.startswith(("http://", "https://", "/vsicurl/http://", "/vsicurl/https://"))
+
+_COLORMAP_STOPS: dict[str, list[tuple[float, str]]] = {
+    "terrain": [
+        (0.00, "#1d4e89"),
+        (0.20, "#2d8a4e"),
+        (0.45, "#a6d96a"),
+        (0.65, "#fdae61"),
+        (0.85, "#a6611a"),
+        (1.00, "#f7f7f7"),
+    ],
+    "viridis": [
+        (0.00, "#440154"),
+        (0.25, "#3b528b"),
+        (0.50, "#21918c"),
+        (0.75, "#5ec962"),
+        (1.00, "#fde725"),
+    ],
+    "turbo": [
+        (0.00, "#30123b"),
+        (0.25, "#28bbec"),
+        (0.50, "#a2fc3c"),
+        (0.75, "#fb8022"),
+        (1.00, "#7a0403"),
+    ],
+    "rdylgn": [
+        (0.00, "#d73027"),
+        (0.25, "#fc8d59"),
+        (0.50, "#ffffbf"),
+        (0.75, "#91cf60"),
+        (1.00, "#1a9850"),
+    ],
+    "blues": [
+        (0.00, "#f7fbff"),
+        (0.33, "#9ecae1"),
+        (0.66, "#3182bd"),
+        (1.00, "#08306b"),
+    ],
+    "reds": [
+        (0.00, "#fff5f0"),
+        (0.33, "#fc9272"),
+        (0.66, "#de2d26"),
+        (1.00, "#67000d"),
+    ],
+    "spectral": [
+        (0.00, "#9e0142"),
+        (0.25, "#f46d43"),
+        (0.50, "#ffffbf"),
+        (0.75, "#66c2a5"),
+        (1.00, "#5e4fa2"),
+    ],
+    "magma": [
+        (0.00, "#000004"),
+        (0.25, "#51127c"),
+        (0.50, "#b73779"),
+        (0.75, "#fc8961"),
+        (1.00, "#fcfdbf"),
+    ],
+    "gray": [
+        (0.00, "#111111"),
+        (1.00, "#f5f5f5"),
+    ],
+}
+
+_STYLE_RAMP_NAMES: dict[str, str] = {
+    "viridis": "Viridis",
+    "turbo": "Turbo",
+    "rdylgn": "RdYlGn",
+    "blues": "Blues",
+    "reds": "Reds",
+    "spectral": "Spectral",
+    "magma": "Magma",
+}
+
+
+def _find_layer(layer_name: str, *, vector_only: bool = False, raster_only: bool = False):
+    from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
+
+    proj = QgsProject.instance()
+    layers = list(proj.mapLayers().values())
+    if vector_only:
+        layers = [l for l in layers if isinstance(l, QgsVectorLayer)]
+    elif raster_only:
+        layers = [l for l in layers if isinstance(l, QgsRasterLayer)]
+
+    q = str(layer_name or "").strip()
+    if not q:
+        return None
+    hit = next((l for l in layers if l.name() == q or l.id() == q), None)
+    if hit is None:
+        ql = q.lower()
+        hit = next((l for l in layers if l.name().lower() == ql), None)
+    if hit is None:
+        ql = q.lower()
+        hit = next((l for l in layers if ql in l.name().lower()), None)
+    return hit
+
+
+def _apply_blend_mode(layer, blend_mode: str) -> None:
+    if not blend_mode:
+        return
+    try:
+        from PyQt6.QtGui import QPainter
+
+        modes = {
+            "normal": QPainter.CompositionMode.CompositionMode_SourceOver,
+            "multiply": QPainter.CompositionMode.CompositionMode_Multiply,
+            "overlay": QPainter.CompositionMode.CompositionMode_Overlay,
+            "screen": QPainter.CompositionMode.CompositionMode_Screen,
+        }
+        cm = modes.get(str(blend_mode).strip().lower())
+        if cm is not None and hasattr(layer, "setBlendMode"):
+            layer.setBlendMode(cm)
+    except Exception:
+        pass
+
+
+def _build_vector_symbol(geom_type, color: str, outline_only: bool, outline_color: str, outline_width: float):
+    from qgis.core import Qgis, QgsFillSymbol, QgsLineSymbol, QgsMarkerSymbol
+
+    if geom_type == Qgis.GeometryType.Point:
+        return QgsMarkerSymbol.createSimple({
+            "color": color,
+            "outline_color": outline_color,
+            "outline_width": str(outline_width),
+        })
+    if geom_type == Qgis.GeometryType.Line:
+        return QgsLineSymbol.createSimple({
+            "color": outline_color if outline_only else color,
+            "width": str(outline_width),
+        })
+    fill = "0,0,0,0" if outline_only else color
+    return QgsFillSymbol.createSimple({
+        "color": fill,
+        "outline_color": outline_color,
+        "outline_width": str(outline_width),
+    })
+
+
+def apply_pro_layer_style(
+    layer_name: str,
+    mode: str = "auto",
+    color: str = "#19868f",
+    outline_only: bool = False,
+    outline_color: str = "",
+    outline_width: float = 0.8,
+    colormap: str = "terrain",
+    band: int = 1,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+    discrete: bool = False,
+    field: str = "",
+    classes: int = 5,
+    method: str = "quantile",
+    opacity: Optional[float] = None,
+    blend_mode: str = "",
+    label_field: str = "",
+    iface=None,
+) -> dict[str, Any]:
+    """Apply professional symbology to both vector and raster layers in QGIS 4."""
+    from PyQt6.QtGui import QColor
+    from qgis.core import (
+        QgsCategorizedSymbolRenderer,
+        QgsClassificationEqualInterval,
+        QgsClassificationQuantile,
+        QgsColorRampShader,
+        QgsGraduatedSymbolRenderer,
+        QgsPalLayerSettings,
+        QgsProject,
+        QgsRasterLayer,
+        QgsRasterShader,
+        QgsRendererCategory,
+        QgsSingleBandGrayRenderer,
+        QgsSingleBandPseudoColorRenderer,
+        QgsSingleSymbolRenderer,
+        QgsStyle,
+        QgsVectorLayer,
+        QgsVectorLayerSimpleLabeling,
+    )
+
+    layer = _find_layer(layer_name)
+    if layer is None:
+        avail = [l.name() for l in QgsProject.instance().mapLayers().values()]
+        raise ValueError(f"Layer '{layer_name}' not found. Available: {avail}")
+
+    req_mode = str(mode or "auto").strip().lower()
+    cmap_key = str(colormap or "terrain").strip().lower()
+    if cmap_key not in _COLORMAP_STOPS:
+        cmap_key = "terrain"
+
+    notes: list[str] = []
+
+    if isinstance(layer, QgsRasterLayer):
+        prov = layer.dataProvider()
+        is_wms = (layer.providerType() or "").lower() == "wms"
+        applied_mode = req_mode
+
+        if is_wms:
+            # Live XYZ/WMS streams are pre-rendered RGB tiles — only opacity/blend mode apply.
+            if opacity is not None and layer.renderer() is not None and hasattr(layer.renderer(), "setOpacity"):
+                layer.renderer().setOpacity(max(0.0, min(1.0, float(opacity))))
+            _apply_blend_mode(layer, blend_mode)
+            applied_mode = "tile_opacity_blend"
+            notes.append(
+                "Layer is a pre-rendered XYZ/WMS tile stream; applied opacity/blend_mode only. "
+                "Pseudocolor ramps require a local GDAL raster."
+            )
+        else:
+            b = max(1, min(int(band or 1), max(1, layer.bandCount())))
+            if req_mode in ("auto", "pseudocolor", "single"):
+                lo = float(min_val) if min_val is not None else None
+                hi = float(max_val) if max_val is not None else None
+                if (lo is None or hi is None) and _is_remote_raster_source(layer):
+                    if lo is None:
+                        lo = 0.0
+                    if hi is None:
+                        hi = 255.0 if cmap_key == "gray" else 3000.0
+                    notes.append(
+                        f"Remote COG detected; skipped blocking bandStatistics() HTTP read and used "
+                        f"estimated range {lo:g}..{hi:g}. Pass min_val/max_val for a custom stretch."
+                    )
+                elif lo is None or hi is None:
+                    try:
+                        stats = prov.bandStatistics(b)
+                        if lo is None:
+                            lo = float(stats.minimumValue)
+                        if hi is None:
+                            hi = float(stats.maximumValue)
+                    except Exception:
+                        pass
+                if lo is None or hi is None or hi <= lo:
+                    lo, hi = 0.0, 255.0
+
+                ramp = QgsColorRampShader()
+                ramp.setColorRampType(
+                    QgsColorRampShader.Type.Discrete if discrete else QgsColorRampShader.Type.Interpolated
+                )
+                stops = _COLORMAP_STOPS[cmap_key]
+                items = [
+                    QgsColorRampShader.ColorRampItem(
+                        lo + (hi - lo) * frac,
+                        QColor(hex_col),
+                        f"{lo + (hi - lo) * frac:.1f}",
+                    )
+                    for frac, hex_col in stops
+                ]
+                ramp.setColorRampItemList(items)
+                shader = QgsRasterShader()
+                shader.setRasterShaderFunction(ramp)
+                renderer = QgsSingleBandPseudoColorRenderer(prov, b, shader)
+                layer.setRenderer(renderer)
+                applied_mode = f"pseudocolor:{cmap_key} ({lo:.2f}..{hi:.2f})"
+            elif req_mode == "gray":
+                renderer = QgsSingleBandGrayRenderer(prov, b)
+                layer.setRenderer(renderer)
+                applied_mode = "gray"
+            else:
+                notes.append(f"Unsupported raster style mode '{req_mode}', kept existing renderer.")
+
+            if opacity is not None and layer.renderer() is not None and hasattr(layer.renderer(), "setOpacity"):
+                layer.renderer().setOpacity(max(0.0, min(1.0, float(opacity))))
+            _apply_blend_mode(layer, blend_mode)
+
+        layer.triggerRepaint()
+        if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
+            iface.mapCanvas().refresh()
+        return {
+            "success": True,
+            "layer_name": layer.name(),
+            "layer_type": "raster",
+            "applied_mode": applied_mode,
+            "opacity": opacity,
+            "blend_mode": blend_mode or "normal",
+            **({"notes": notes} if notes else {}),
+        }
+
+    if isinstance(layer, QgsVectorLayer):
+        eff_outline = outline_color or ("#dc2626" if outline_only else "#0f172a")
+        eff_width = float(outline_width if outline_width is not None else 0.8)
+        gt = layer.geometryType()
+        applied_mode = "single"
+
+        if req_mode == "graduated" and field:
+            if field not in layer.fields().names():
+                raise ValueError(f"Field '{field}' not found. Available: {layer.fields().names()}")
+            renderer = QgsGraduatedSymbolRenderer(field)
+            base_sym = _build_vector_symbol(gt, color, False, eff_outline, max(0.3, eff_width * 0.6))
+            renderer.setSourceSymbol(base_sym)
+            style_obj = QgsStyle.defaultStyle()
+            ramp_name = _STYLE_RAMP_NAMES.get(cmap_key, "Viridis")
+            cramp = style_obj.colorRamp(ramp_name)
+            if cramp is not None:
+                renderer.setSourceColorRamp(cramp)
+            cls_method = (
+                QgsClassificationEqualInterval()
+                if str(method).lower().startswith("equal")
+                else QgsClassificationQuantile()
+            )
+            renderer.setClassificationMethod(cls_method)
+            renderer.updateClasses(layer, max(2, min(12, int(classes or 5))))
+            layer.setRenderer(renderer)
+            applied_mode = f"graduated:{field} ({classes} classes, {method})"
+        elif req_mode == "categorized" and field:
+            if field not in layer.fields().names():
+                raise ValueError(f"Field '{field}' not found. Available: {layer.fields().names()}")
+            vals = []
+            seen = set()
+            for feat in layer.getFeatures():
+                v = feat[field]
+                if v not in seen:
+                    seen.add(v)
+                    vals.append(v)
+                if len(vals) >= 24:
+                    break
+            palette = [
+                "#19868f", "#d97706", "#2563eb", "#dc2626", "#16a34a",
+                "#7c3aed", "#0891b2", "#be123c", "#65a30d", "#ea580c",
+            ]
+            cats = []
+            for idx, v in enumerate(vals):
+                sym = _build_vector_symbol(gt, palette[idx % len(palette)], outline_only, eff_outline, eff_width)
+                cats.append(QgsRendererCategory(v, sym, str(v)))
+            layer.setRenderer(QgsCategorizedSymbolRenderer(field, cats))
+            applied_mode = f"categorized:{field} ({len(cats)} categories)"
+        else:
+            sym = _build_vector_symbol(gt, color, bool(outline_only), eff_outline, eff_width)
+            layer.setRenderer(QgsSingleSymbolRenderer(sym))
+            applied_mode = "outline_only" if outline_only else f"single:{color}"
+
+        if opacity is not None:
+            layer.setOpacity(max(0.0, min(1.0, float(opacity))))
+        _apply_blend_mode(layer, blend_mode)
+
+        if label_field:
+            if label_field in layer.fields().names():
+                pls = QgsPalLayerSettings()
+                pls.fieldName = label_field
+                pls.enabled = True
+                layer.setLabeling(QgsVectorLayerSimpleLabeling(pls))
+                layer.setLabelsEnabled(True)
+            else:
+                notes.append(f"Label field '{label_field}' not found.")
+
+        layer.triggerRepaint()
+        if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
+            iface.mapCanvas().refresh()
+        return {
+            "success": True,
+            "layer_name": layer.name(),
+            "layer_type": "vector",
+            "applied_mode": applied_mode,
+            "opacity": opacity,
+            "label_field": label_field or None,
+            **({"notes": notes} if notes else {}),
+        }
+
+    raise ValueError(f"Unsupported layer type for styling: {type(layer).__name__}")
+
+
+def query_vector_features(
+    layer_name: str,
+    expression: str = "",
+    spatial_layer: str = "",
+    spatial_predicate: str = "intersects",
+    select_on_map: bool = True,
+    stats_field: str = "",
+    limit: int = 20,
+    iface=None,
+) -> dict[str, Any]:
+    """Filter vector features by attribute expression and/or spatial predicate."""
+    from qgis.core import (
+        QgsCoordinateTransform,
+        QgsFeatureRequest,
+        QgsGeometry,
+        QgsProject,
+    )
+
+    proj = QgsProject.instance()
+    layer = _find_layer(layer_name, vector_only=True)
+    if layer is None:
+        vnames = [l.name() for l in proj.mapLayers().values() if hasattr(l, "fields")]
+        raise ValueError(f"Vector layer '{layer_name}' not found. Available: {vnames}")
+
+    req = QgsFeatureRequest()
+    if expression and str(expression).strip():
+        req.setFilterExpression(str(expression).strip())
+
+    mask_geom = None
+    if spatial_layer and str(spatial_layer).strip():
+        sl = _find_layer(spatial_layer, vector_only=True)
+        if sl is None:
+            raise ValueError(f"Spatial filter layer '{spatial_layer}' not found.")
+        tx = (
+            QgsCoordinateTransform(sl.crs(), layer.crs(), proj)
+            if sl.crs().isValid() and layer.crs().isValid() and sl.crs() != layer.crs()
+            else None
+        )
+        geoms = []
+        for f in sl.getFeatures():
+            g = QgsGeometry(f.geometry())
+            if g.isNull() or g.isEmpty():
+                continue
+            if tx is not None:
+                g.transform(tx)
+            geoms.append(g)
+        if geoms:
+            mask_geom = QgsGeometry.unaryUnion(geoms) if len(geoms) > 1 else geoms[0]
+
+    pred = str(spatial_predicate or "intersects").strip().lower()
+    matched_ids: list[int] = []
+    samples: list[dict[str, Any]] = []
+    field_names = layer.fields().names()
+    num_vals: list[float] = []
+    cap = max(1, min(100, int(limit or 20)))
+
+    for feat in layer.getFeatures(req):
+        if mask_geom is not None:
+            fg = feat.geometry()
+            if fg is None or fg.isNull() or fg.isEmpty():
+                continue
+            if pred == "within":
+                ok = fg.within(mask_geom)
+            elif pred == "contains":
+                ok = fg.contains(mask_geom)
+            elif pred == "disjoint":
+                ok = fg.disjoint(mask_geom)
+            else:
+                ok = fg.intersects(mask_geom)
+            if not ok:
+                continue
+
+        matched_ids.append(feat.id())
+        if stats_field and stats_field in field_names:
+            try:
+                v = feat[stats_field]
+                if v is not None:
+                    num_vals.append(float(v))
+            except (TypeError, ValueError):
+                pass
+        if len(samples) < cap:
+            row = {}
+            for fn in field_names[:20]:
+                val = feat[fn]
+                if val is None or isinstance(val, (str, int, float, bool)):
+                    row[fn] = val
+                else:
+                    row[fn] = str(val)
+            samples.append(row)
+
+    if select_on_map:
+        try:
+            layer.selectByIds(matched_ids)
+            if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
+                iface.mapCanvas().refresh()
+        except Exception:
+            pass
+
+    out: dict[str, Any] = {
+        "layer_name": layer.name(),
+        "matched_count": len(matched_ids),
+        "total_features": layer.featureCount(),
+        "selected_on_map": bool(select_on_map),
+        "samples": samples,
+    }
+    if stats_field:
+        if num_vals:
+            out["stats"] = {
+                "field": stats_field,
+                "count": len(num_vals),
+                "min": min(num_vals),
+                "max": max(num_vals),
+                "mean": sum(num_vals) / len(num_vals),
+                "sum": sum(num_vals),
+            }
+        else:
+            out["stats"] = {"field": stats_field, "count": 0}
+    return out
+
+
+def open_qgis_3d_terrain(
+    dem_layer: str = "",
+    vertical_exaggeration: float = 2.0,
+    tile_resolution: int = 16,
+    show_window: bool = True,
+    iface=None,
+) -> dict[str, Any]:
+    """Configure and open a native QGIS 4 3D terrain view backed by a local DEM raster."""
+    from qgis.core import QgsProject, QgsRasterLayer
+    import qgis._3d as q3d
+
+    proj = QgsProject.instance()
+    if dem_layer:
+        dem = _find_layer(dem_layer, raster_only=True)
+    else:
+        dem = next(
+            (
+                l for l in proj.mapLayers().values()
+                if isinstance(l, QgsRasterLayer) and (l.providerType() or "").lower() != "wms"
+            ),
+            None,
+        )
+    if dem is None:
+        raise ValueError("No local DEM raster layer found. Download or clip a local GeoTIFF DEM first.")
+    if (dem.providerType() or "").lower() == "wms":
+        raise ValueError(
+            f"Layer '{dem.name()}' is a live XYZ/WMS tile stream (provider='wms'). "
+            "QGIS 3D Terrain requires a local GDAL GeoTIFF DEM (e.g. clipped cop-dem-glo-30)."
+        )
+
+    terrain = q3d.QgsDemTerrainSettings()
+    terrain.setLayer(dem)
+    terrain.setVerticalScale(float(vertical_exaggeration or 2.0))
+    terrain.setResolution(max(4, min(128, int(tile_resolution or 16))))
+
+    settings = q3d.Qgs3DMapSettings()
+    crs = proj.crs() if proj.crs().isValid() else dem.crs()
+    settings.setCrs(crs)
+    settings.setTerrainSettings(terrain)
+    visible_layers = [dem]
+    for lyr in proj.mapLayers().values():
+        if lyr.id() != dem.id() and (getattr(lyr, "providerType", lambda: "")() or "").lower() != "wms":
+            visible_layers.append(lyr)
+    settings.setLayers(visible_layers)
+    try:
+        ext = dem.extent()
+        if ext and not ext.isEmpty() and ext.isFinite():
+            settings.setExtent(ext)
+    except Exception:
+        pass
+
+    opened_ui = False
+    is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
+    if show_window and not is_offscreen:
+        try:
+            canvas3d = None
+            if iface is not None and hasattr(iface, "createNewMapCanvas3D"):
+                canvas3d = iface.createNewMapCanvas3D(f"3D: {dem.name()}")
+            if canvas3d is None:
+                canvas3d = q3d.Qgs3DMapCanvas()
+                canvas3d.setWindowTitle(f"AeryQGIS 3D Terrain — {dem.name()}")
+                canvas3d.resize(900, 620)
+            canvas3d.setMapSettings(settings)
+            canvas3d.show()
+            _OPEN_3D_CANVASES.append(canvas3d)
+            opened_ui = True
+        except Exception as exc:
+            return {
+                "success": True,
+                "dem_layer": dem.name(),
+                "vertical_exaggeration": float(vertical_exaggeration),
+                "tile_resolution": int(tile_resolution),
+                "crs": crs.authid(),
+                "opened_window": False,
+                "note": f"3D terrain settings validated, but window creation returned: {exc}",
+            }
+
+    return {
+        "success": True,
+        "dem_layer": dem.name(),
+        "vertical_exaggeration": float(vertical_exaggeration),
+        "tile_resolution": int(tile_resolution),
+        "crs": crs.authid(),
+        "layers_count": len(visible_layers),
+        "opened_window": opened_ui,
+    }
+
+
+def export_qgis_model3(
+    model_name: str,
+    output_path: str = "",
+    steps: Optional[list[dict[str, Any]]] = None,
+    group_name: str = "AeryQGIS",
+    iface=None,
+) -> dict[str, Any]:
+    """Export processing steps (explicit or recorded from this session) as a QGIS ``.model3`` file."""
+    from qgis.core import (
+        QgsProcessingModelAlgorithm,
+        QgsProcessingModelChildAlgorithm,
+        QgsProcessingModelChildParameterSource,
+        QgsProject,
+    )
+
+    steps_used = list(steps) if steps else []
+    if not steps_used:
+        try:
+            from aery_plugin.qgis_executor import get_recorded_processing_steps
+            steps_used = get_recorded_processing_steps()
+        except Exception:
+            steps_used = []
+    if not steps_used:
+        raise ValueError(
+            "No processing steps recorded yet. Pass explicit `steps=[{algorithm_id, parameters}, ...]` "
+            "or run at least one processing algorithm first."
+        )
+
+    clean_name = str(model_name or "Aery Workflow").strip() or "Aery Workflow"
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", clean_name).strip("_") or "aery_workflow"
+    if output_path and str(output_path).strip():
+        out_path = str(output_path).strip()
+        if not out_path.lower().endswith(".model3"):
+            out_path += ".model3"
+    else:
+        proj_file = QgsProject.instance().fileName()
+        base_dir = os.path.join(os.path.dirname(proj_file), "models") if proj_file else tempfile.gettempdir()
+        out_path = os.path.join(base_dir, f"{slug}.model3")
+
+    parent_dir = os.path.dirname(os.path.abspath(out_path))
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+
+    model = QgsProcessingModelAlgorithm(clean_name, str(group_name or "AeryQGIS"))
+    for idx, step in enumerate(steps_used):
+        alg_id = str(step.get("algorithm_id") or step.get("algorithm") or "").strip()
+        if not alg_id:
+            continue
+        child = QgsProcessingModelChildAlgorithm(alg_id)
+        cid = f"{re.sub(r'[^a-zA-Z0-9_]+', '_', alg_id)}_{idx + 1}"
+        child.setChildId(cid)
+        child.setDescription(str(step.get("description") or f"Step {idx + 1}: {alg_id}"))
+        raw_params = step.get("parameters") or {}
+        if isinstance(raw_params, dict):
+            for pk, pv in raw_params.items():
+                if pv is None or str(pk).upper() == "OUTPUT":
+                    continue
+                if isinstance(pv, (str, int, float, bool)):
+                    src = QgsProcessingModelChildParameterSource.fromStaticValue(pv)
+                    child.addParameterSources(str(pk), [src])
+        model.addChildAlgorithm(child)
+
+    ok = model.toFile(out_path)
+    if not ok or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+        raise RuntimeError(f"QGIS failed to export .model3 file to '{out_path}'.")
+
+    return {
+        "success": True,
+        "model_name": clean_name,
+        "path": out_path,
+        "step_count": len(model.childAlgorithms()),
+        "bytes": os.path.getsize(out_path),
+    }
+
+
+def build_ogc_uri(
+    url: str,
+    service_type: str,
+    layer_name: str,
+    crs: str = "EPSG:3857",
+    img_format: str = "image/png",
+) -> tuple[str, str]:
+    """Return ``(provider_key, qgis_uri)`` for WMS, WMTS, WFS, or OGC API Features."""
+    svc = str(service_type or "").strip().lower()
+    base_url = str(url or "").strip()
+    lname = str(layer_name or "").strip()
+    srs = str(crs or "EPSG:3857").strip()
+    fmt = str(img_format or "image/png").strip()
+    if not base_url or not lname:
+        raise ValueError("Both 'url' and 'layer_name' are required for OGC layers.")
+
+    if svc in ("wms", "wmts"):
+        enc_url = urllib.parse.quote(base_url, safe=":/?&=%")
+        uri = f"contextualWMSLegend=0&crs={srs}&dpiMode=7&featureCount=10&format={fmt}&layers={lname}&styles=&url={enc_url}"
+        return "wms", uri
+    if svc == "wfs":
+        sep = "&" if "?" in base_url else "?"
+        full = f"{base_url}{sep}service=WFS&request=GetFeature&typename={urllib.parse.quote(lname)}"
+        return "WFS", f"url='{full}' pagingEnabled='true' srsname='{srs}'"
+    if svc in ("oapif", "ogc_api", "ogc_api_features"):
+        return "OAPIF", f"url='{base_url}' typename='{lname}'"
+    raise ValueError(f"Unsupported OGC service_type '{service_type}'. Use wms, wmts, wfs, or oapif.")
+
+
+def load_ogc_web_layer(
+    url: str,
+    service_type: str,
+    layer_name: str,
+    display_name: str = "",
+    crs: str = "EPSG:3857",
+    img_format: str = "image/png",
+    zoom_to_layer: bool = True,
+    iface=None,
+) -> dict[str, Any]:
+    """Load a live WMS, WMTS, WFS, or OGC API Features layer into QGIS."""
+    from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
+    from aery_plugin.geospatial_tools import auto_order_layers, zoom_canvas_to_layer
+
+    provider, uri = build_ogc_uri(url, service_type, layer_name, crs=crs, img_format=img_format)
+    title = str(display_name or "").strip() or layer_name
+    if provider == "wms":
+        layer = QgsRasterLayer(uri, title, "wms")
+    else:
+        layer = QgsVectorLayer(uri, title, provider)
+    if not layer.isValid():
+        detail = layer.error().summary() if hasattr(layer, "error") and layer.error() else ""
+        raise RuntimeError(f"Failed to load OGC {service_type.upper()} layer '{title}'. {detail}".strip())
+
+    QgsProject.instance().addMapLayer(layer)
+    try:
+        auto_order_layers(iface=None)
+    except Exception:
+        pass
+    zoomed = False
+    if zoom_to_layer and iface is not None:
+        z = zoom_canvas_to_layer(layer, iface, padding=1.1, ensure_visible=True)
+        zoomed = bool(z.get("success"))
+    return {
+        "success": True,
+        "layer_name": layer.name(),
+        "layer_id": layer.id(),
+        "service_type": service_type.lower(),
+        "provider": provider,
+        "crs": layer.crs().authid() if layer.crs() and layer.crs().isValid() else "",
+        "zoomed": zoomed,
+    }
+
+
+def register_pro_gis_tools(registry: Any) -> None:
+    """Register ``query_features``, ``open_3d_terrain_view``, ``export_processing_model``, and ``load_ogc_layer``."""
+
+    def _run_helper(fn_name: str, params: dict, has_iface: bool = True):
+        async def _exec(p: dict) -> str:
+            payload = dict(p or {})
+            code = (
+                "import json\n"
+                f"from aery_plugin.tool_pro_gis import {fn_name}\n"
+                f"_params = json.loads({json.dumps(json.dumps(payload))})\n"
+                + (f"result = {fn_name}(**_params, iface=iface)\n" if has_iface else f"result = {fn_name}(**_params)\n")
+            )
+            return await registry._execute_qgis_code({"code": code})
+
+        return _exec
+
+    registry.register({
+        "name": "query_features",
+        "description": (
+            "Query and select vector features using a QGIS attribute expression and/or spatial predicate "
+            "(intersects, within, contains, disjoint) against another layer. Returns match count, optional "
+            "numeric stats (min/max/mean/sum), and sample rows."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "layer_name": {"type": "string", "description": "Target vector layer name or ID."},
+                "expression": {"type": "string", "description": "Optional QGIS attribute filter expression (e.g. \"area > 10\").", "default": ""},
+                "spatial_layer": {"type": "string", "description": "Optional second vector layer for spatial filtering (auto-reprojected).", "default": ""},
+                "spatial_predicate": {"type": "string", "enum": ["intersects", "within", "contains", "disjoint"], "default": "intersects"},
+                "select_on_map": {"type": "boolean", "default": True},
+                "stats_field": {"type": "string", "description": "Optional numeric field for min/max/mean/sum summary.", "default": ""},
+                "limit": {"type": "integer", "default": 20},
+            },
+            "required": ["layer_name"],
+        },
+        "execute": _run_helper("query_vector_features", {}, has_iface=True),
+    })
+
+    registry.register({
+        "name": "open_3d_terrain_view",
+        "description": (
+            "Open a native QGIS 4 3D terrain canvas (qgis._3d) draped with project layers using a local "
+            "GDAL GeoTIFF DEM. Rejects XYZ/WMS streams cleanly."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "dem_layer": {"type": "string", "description": "Local GDAL DEM raster layer name (auto-selected if omitted).", "default": ""},
+                "vertical_exaggeration": {"type": "number", "default": 2.0},
+                "tile_resolution": {"type": "integer", "default": 16},
+                "show_window": {"type": "boolean", "default": True},
+            },
+        },
+        "execute": _run_helper("open_qgis_3d_terrain", {}, has_iface=True),
+    })
+
+    registry.register({
+        "name": "export_processing_model",
+        "description": (
+            "Export executed session processing steps (or an explicit steps list) as a reusable QGIS "
+            "Graphical Modeler (.model3) file."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "model_name": {"type": "string", "description": "Human-readable model name."},
+                "output_path": {"type": "string", "description": "Optional .model3 file path (defaults to <project_dir>/models/<slug>.model3).", "default": ""},
+                "steps": {
+                    "type": "array",
+                    "description": "Optional explicit list of {algorithm_id, parameters, description} steps.",
+                    "items": {"type": "object"},
+                },
+                "group_name": {"type": "string", "default": "AeryQGIS"},
+            },
+            "required": ["model_name"],
+        },
+        "execute": _run_helper("export_qgis_model3", {}, has_iface=True),
+    })
+
+    registry.register({
+        "name": "load_ogc_layer",
+        "description": "Load a live OGC web service layer (WMS, WMTS, WFS, or OGC API Features) into QGIS.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Service endpoint URL."},
+                "service_type": {"type": "string", "enum": ["wms", "wmts", "wfs", "oapif"]},
+                "layer_name": {"type": "string", "description": "Remote layer / typename identifier."},
+                "display_name": {"type": "string", "default": ""},
+                "crs": {"type": "string", "default": "EPSG:3857"},
+                "img_format": {"type": "string", "default": "image/png"},
+                "zoom_to_layer": {"type": "boolean", "default": True},
+            },
+            "required": ["url", "service_type", "layer_name"],
+        },
+        "execute": _run_helper("load_ogc_web_layer", {}, has_iface=True),
+    })
+
+    registry.register({
+        "name": "create_hillshade_layer",
+        "description": (
+            "Generate a shaded relief (hillshade) GeoTIFF from a local or remote COG DEM using GDAL "
+            "DEMProcessing (auto-applying scale=111120 on geographic EPSG:4326 DEMs), style it grayscale "
+            "with multiply blend mode, and add it in cartographic order. Set background=true to run "
+            "via a non-blocking QGIS QgsTask."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "layer_name": {"type": "string", "description": "DEM raster layer name (defaults to active layer).", "default": ""},
+                "output_layer_name": {"type": "string", "default": ""},
+                "azimuth": {"type": "number", "default": 315.0},
+                "altitude": {"type": "number", "default": 45.0},
+                "z_factor": {"type": "number", "default": 1.0},
+                "output_path": {"type": "string", "default": ""},
+                "opacity": {"type": "number", "default": 0.6},
+                "blend_mode": {"type": "string", "default": "multiply"},
+                "background": {"type": "boolean", "description": "Queue non-blocking QgsTask instead of waiting.", "default": False},
+            },
+        },
+        "execute": _run_helper("create_hillshade_layer", {}, has_iface=True),
+    })
+
+
+def create_hillshade_layer(
+    layer_name: str = "",
+    output_layer_name: str = "",
+    azimuth: float = 315.0,
+    altitude: float = 45.0,
+    z_factor: float = 1.0,
+    output_path: str = "",
+    opacity: float = 0.6,
+    blend_mode: str = "multiply",
+    background: bool = False,
+    iface=None,
+) -> dict[str, Any]:
+    """Create a hillshade raster from a DEM using GDAL DEMProcessing (optional QgsTask)."""
+    from qgis.core import Qgis, QgsApplication, QgsMessageLog, QgsProject, QgsRasterLayer, QgsTask
+    from aery_plugin.geospatial_tools import _configure_gdal_vsicurl, auto_order_layers
+
+    proj = QgsProject.instance()
+    layer = _find_layer(layer_name, raster_only=True) if layer_name else (
+        iface.activeLayer() if iface is not None and hasattr(iface, "activeLayer") else None
+    )
+    if layer is None or not isinstance(layer, QgsRasterLayer):
+        raise ValueError(f"Raster DEM layer '{layer_name or '(active)'}' not found.")
+    if (layer.providerType() or "").lower() == "wms":
+        raise ValueError(
+            f"Layer '{layer.name()}' is a live XYZ/WMS tile stream (provider='wms'). "
+            "Hillshade requires a local GeoTIFF or GDAL/vsicurl DEM."
+        )
+
+    src_uri = str(layer.source() or "").strip()
+    if not src_uri:
+        raise ValueError(f"Layer '{layer.name()}' has no readable source URI.")
+
+    out_name = str(output_layer_name or "").strip() or f"{layer.name()} Hillshade"
+    if output_path and str(output_path).strip():
+        out_file = str(output_path).strip()
+        if not out_file.lower().endswith((".tif", ".tiff")):
+            out_file += ".tif"
+    else:
+        proj_file = proj.fileName()
+        base_dir = os.path.join(os.path.dirname(proj_file), "outputs") if proj_file else tempfile.gettempdir()
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", out_name).strip("_") or "hillshade"
+        out_file = os.path.join(base_dir, f"{slug}.tif")
+
+    parent_dir = os.path.dirname(os.path.abspath(out_file))
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+
+    is_geo = bool(layer.crs().isValid() and layer.crs().isGeographic())
+    scale_val = 111120.0 if is_geo else 1.0
+    if src_uri.startswith(("/vsicurl/", "http://", "https://")):
+        _configure_gdal_vsicurl()
+
+    def _run_dem_processing() -> tuple[bool, str]:
+        try:
+            from osgeo import gdal
+
+            gdal.SetConfigOption("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
+            opts = gdal.DEMProcessingOptions(
+                azimuth=float(azimuth),
+                altitude=float(altitude),
+                zFactor=float(z_factor),
+                scale=float(scale_val),
+                computeEdges=True,
+            )
+            ds = gdal.DEMProcessing(out_file, src_uri, "hillshade", options=opts)
+            if ds is None:
+                return False, gdal.GetLastErrorMsg() or "GDAL DEMProcessing returned None."
+            ds = None
+            if not os.path.isfile(out_file) or os.path.getsize(out_file) == 0:
+                return False, f"Hillshade output file was not created at '{out_file}'."
+            return True, ""
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+
+    def _mount_and_style() -> dict[str, Any]:
+        hs = QgsRasterLayer(out_file, out_name, "gdal")
+        if not hs.isValid():
+            detail = hs.error().summary() if hs.error() else ""
+            raise RuntimeError(f"Hillshade output '{out_file}' failed to load. {detail}".strip())
+        proj.addMapLayer(hs)
+        apply_pro_layer_style(
+            hs.name(),
+            mode="pseudocolor",
+            colormap="gray",
+            min_val=0.0,
+            max_val=255.0,
+            opacity=opacity,
+            blend_mode=blend_mode,
+            iface=iface,
+        )
+        try:
+            auto_order_layers(iface=None)
+        except Exception:
+            pass
+        if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
+            iface.mapCanvas().refresh()
+        return {
+            "success": True,
+            "queued": False,
+            "layer_name": hs.name(),
+            "layer_id": hs.id(),
+            "output_path": out_file,
+            "scale": scale_val,
+            "azimuth": float(azimuth),
+            "altitude": float(altitude),
+            "z_factor": float(z_factor),
+            "opacity": float(opacity),
+            "blend_mode": str(blend_mode),
+        }
+
+    if background:
+        class _HillshadeTask(QgsTask):
+            def __init__(self) -> None:
+                super().__init__(f"Create hillshade: {out_name}")
+                self.error = ""
+
+            def run(self) -> bool:
+                self.setProgress(10)
+                ok, err = _run_dem_processing()
+                self.error = err
+                self.setProgress(100 if ok else 0)
+                return ok
+
+        task = _HillshadeTask()
+        callbacks: dict[str, Any] = {}
+
+        def _cleanup() -> None:
+            try:
+                _ACTIVE_HILLSHADE_TASKS.remove(task)
+            except ValueError:
+                pass
+            callbacks.clear()
+
+        def _on_done() -> None:
+            try:
+                _mount_and_style()
+                QgsMessageLog.logMessage(f"Created hillshade layer '{out_name}': {out_file}", "AeryQGIS", Qgis.MessageLevel.Info)
+            except Exception as exc:
+                QgsMessageLog.logMessage(f"Failed mounting hillshade '{out_name}': {exc}", "AeryQGIS", Qgis.MessageLevel.Critical)
+            finally:
+                _cleanup()
+
+        def _on_fail() -> None:
+            QgsMessageLog.logMessage(
+                f"Hillshade task terminated for '{out_name}': {task.error or 'unknown error'}",
+                "AeryQGIS",
+                Qgis.MessageLevel.Critical,
+            )
+            _cleanup()
+
+        callbacks["completed"] = _on_done
+        callbacks["terminated"] = _on_fail
+        task._aery_callbacks = callbacks  # retain Qt callbacks against GC
+        task.taskCompleted.connect(_on_done)
+        task.taskTerminated.connect(_on_fail)
+        _ACTIVE_HILLSHADE_TASKS.append(task)
+        QgsApplication.taskManager().addTask(task)
+        return {
+            "success": True,
+            "queued": True,
+            "load_mode": "qgis_task",
+            "layer_name": out_name,
+            "output_path": out_file,
+            "scale": scale_val,
+            "message": f"Queued background QgsTask to build hillshade '{out_name}'.",
+        }
+
+    ok, err = _run_dem_processing()
+    if not ok:
+        raise RuntimeError(f"Hillshade generation failed: {err}")
+    return _mount_and_style()

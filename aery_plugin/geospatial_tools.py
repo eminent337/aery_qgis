@@ -499,23 +499,186 @@ def get_city_bbox(city_name: str) -> Optional[list[float]]:
 # ── STAC & Planetary Data Search Tools ───────────────────────────────────────
 # Adapted from GeoAI STACTools & download utilities (geoai/agents/stac_tools.py)
 
+def sign_planetary_computer_url(url: str, timeout: int = 10) -> str:
+    """Sign an unsigned Microsoft Planetary Computer Azure Blob URL via free SAS API.
+
+    Fails open (returns the original ``url``) if the URL is not an unsigned Azure
+    Blob URL or if signing fails due to network/HTTP issues.
+    """
+    if not isinstance(url, str):
+        return url
+    s = url.strip()
+    if not s.startswith(("http://", "https://")) or ".blob.core.windows.net" not in s:
+        return url
+    low = s.lower()
+    if "sig=" in low or "se=" in low:
+        return s
+    try:
+        import json
+        import urllib.parse
+        import urllib.request
+
+        sign_api = (
+            "https://planetarycomputer.microsoft.com/api/sas/v1/sign?href="
+            + urllib.parse.quote(s, safe="")
+        )
+        req = urllib.request.Request(sign_api, headers={"User-Agent": "Aery-QGIS-Plugin"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        signed = data.get("href")
+        if isinstance(signed, str) and signed.startswith(("http://", "https://")):
+            return signed
+    except Exception:
+        pass
+    return s
+
+
+_ACTIVE_QGIS_TASKS: list[Any] = []
+
+
+def _is_cloud_aware_collection(collection: str) -> bool:
+    """Return True for optical collections where cloud-cover ranking matters."""
+    low = str(collection or "").lower()
+    return any(tok in low for tok in ("sentinel-2", "landsat", "modis"))
+
+
+def _cloud_cover_from_properties(properties: dict) -> Optional[float]:
+    """Extract STAC cloud cover percentage from common property keys."""
+    if not isinstance(properties, dict):
+        return None
+    for key in ("eo:cloud_cover", "s2:cloudy_pixel_percentage", "cloud_cover"):
+        val = properties.get(key)
+        if val in (None, ""):
+            continue
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _bbox_center(bbox: Optional[list[float]]) -> Optional[tuple[float, float]]:
+    if not bbox or len(bbox) != 4:
+        return None
+    return ((float(bbox[0]) + float(bbox[2])) / 2.0, (float(bbox[1]) + float(bbox[3])) / 2.0)
+
+
+def _bbox_intersection_area(a: Optional[list[float]], b: Optional[list[float]]) -> float:
+    if not a or not b or len(a) != 4 or len(b) != 4:
+        return 0.0
+    w = max(float(a[0]), float(b[0]))
+    s = max(float(a[1]), float(b[1]))
+    e = min(float(a[2]), float(b[2]))
+    n = min(float(a[3]), float(b[3]))
+    return max(0.0, e - w) * max(0.0, n - s)
+
+
+def _point_in_ring(point: tuple[float, float], ring: list) -> bool:
+    if not ring or len(ring) < 3:
+        return False
+    x, y = point
+    inside = False
+    j = len(ring) - 1
+    for i, coord in enumerate(ring):
+        xi, yi = float(coord[0]), float(coord[1])
+        xj, yj = float(ring[j][0]), float(ring[j][1])
+        if (yi > y) != (yj > y):
+            x_at_y = (xj - xi) * (y - yi) / (yj - yi) + xi
+            if x < x_at_y:
+                inside = not inside
+        j = i
+    return inside
+
+
+def _geometry_contains_point(geometry: Optional[dict], point: Optional[tuple[float, float]]) -> bool:
+    """Return True if a Polygon/MultiPolygon GeoJSON geometry contains ``point``."""
+    if not isinstance(geometry, dict) or point is None:
+        return False
+    try:
+        gtype = geometry.get("type")
+        coords = geometry.get("coordinates") or []
+        polygons = [coords] if gtype == "Polygon" else coords
+        if gtype not in ("Polygon", "MultiPolygon"):
+            return False
+        for poly in polygons:
+            if not poly or not _point_in_ring(point, poly[0]):
+                continue
+            if any(_point_in_ring(point, hole) for hole in poly[1:]):
+                continue
+            return True
+    except Exception:
+        return False
+    return False
+
+
+def _rank_stac_features(
+    features: list[dict],
+    query_bbox: Optional[list[float]],
+    collection: str,
+    max_cloud_cover: Optional[float] = None,
+) -> list[tuple[dict, Optional[float], bool]]:
+    """Filter and rank STAC features by bbox-center containment, overlap, cloud cover, and recency."""
+    center = _bbox_center(query_bbox)
+    cloud_aware = _is_cloud_aware_collection(collection)
+    scored: list[tuple[tuple, dict, Optional[float], bool]] = []
+    for feat in features:
+        props = feat.get("properties") or {}
+        cc = _cloud_cover_from_properties(props)
+        if max_cloud_cover is not None and cc is not None and cc > float(max_cloud_cover):
+            continue
+        geom = feat.get("geometry")
+        fbbox = feat.get("bbox")
+        covers_center = _geometry_contains_point(geom, center) if center is not None else False
+        if not covers_center and center is not None and isinstance(fbbox, list) and len(fbbox) == 4:
+            cx, cy = center
+            covers_center = float(fbbox[0]) <= cx <= float(fbbox[2]) and float(fbbox[1]) <= cy <= float(fbbox[3])
+        inter_area = _bbox_intersection_area(fbbox, query_bbox) if query_bbox else 0.0
+        dt_str = str(props.get("datetime") or "")
+        cc_sort = cc if (cc is not None and (cloud_aware or max_cloud_cover is not None)) else (cc if cc is not None else 999.0)
+        key = (
+            0 if covers_center else 1,
+            -round(inter_area, 8),
+            cc_sort if (cloud_aware or max_cloud_cover is not None) else 0.0,
+            "" if not dt_str else f"~{dt_str}",
+        )
+        # Use negative ordinal-free tie-break via separate datetime descending sort below
+        scored.append((key, feat, cc, covers_center))
+
+    # Sort primarily by (containment, overlap, cloud cover), then newest datetime first
+    scored.sort(key=lambda row: str((row[1].get("properties") or {}).get("datetime") or ""), reverse=True)
+    scored.sort(key=lambda row: row[0][:3])
+    return [(feat, cc, covers) for _, feat, cc, covers in scored]
+
+
 def search_stac(
     collection: str = "sentinel-2-l2a",
     bbox: Optional[list[float]] = None,
     time_range: Optional[str] = None,
     max_items: int = 5,
     endpoint: str = "https://planetarycomputer.microsoft.com/api/stac/v1",
+    max_cloud_cover: Optional[float] = None,
 ) -> dict:
     """Search a STAC API endpoint (e.g. Microsoft Planetary Computer or Earth Search).
 
     Returns a list of items with their Cloud-Optimized GeoTIFF (COG) asset URLs.
+    Automatically signs Microsoft Planetary Computer Azure Blob URLs with a free
+    zero-key collection SAS token when available. For optical collections
+    (Sentinel-2/Landsat/MODIS) or when ``max_cloud_cover`` is supplied, fetches
+    extra candidates and ranks by bbox-center containment, overlap, cloud cover,
+    and recency.
     """
     import json
+    import urllib.parse
     import urllib.request
+
+    want = max(1, int(max_items or 5))
+    fetch_limit = want
+    if bbox and (_is_cloud_aware_collection(collection) or max_cloud_cover is not None):
+        fetch_limit = min(50, max(want * 5, 25))
 
     payload: dict = {
         "collections": [collection],
-        "limit": max_items,
+        "limit": fetch_limit,
     }
     if bbox:
         payload["bbox"] = bbox
@@ -532,12 +695,44 @@ def search_stac(
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read().decode("utf-8"))
 
+        pc_token = ""
+        if "planetarycomputer.microsoft.com" in endpoint.lower() and collection:
+            try:
+                tok_url = (
+                    "https://planetarycomputer.microsoft.com/api/sas/v1/token/"
+                    + urllib.parse.quote(str(collection), safe="")
+                )
+                tok_req = urllib.request.Request(tok_url, headers={"User-Agent": "Aery-QGIS-Plugin"})
+                with urllib.request.urlopen(tok_req, timeout=10) as tok_resp:
+                    tok_data = json.loads(tok_resp.read().decode("utf-8"))
+                raw_tok = tok_data.get("token")
+                if isinstance(raw_tok, str) and raw_tok:
+                    pc_token = raw_tok.lstrip("?")
+            except Exception:
+                pc_token = ""
+
+        ranked = _rank_stac_features(
+            list(data.get("features", [])),
+            bbox,
+            collection,
+            max_cloud_cover=max_cloud_cover,
+        )[:want]
+
         items = []
-        for feature in data.get("features", []):
+        for feature, cc, covers_center in ranked:
             assets = {}
             for k, v in feature.get("assets", {}).items():
+                href = v.get("href")
+                if (
+                    pc_token
+                    and isinstance(href, str)
+                    and ".blob.core.windows.net" in href
+                    and "sig=" not in href.lower()
+                ):
+                    sep = "&" if "?" in href else "?"
+                    href = f"{href}{sep}{pc_token}"
                 assets[k] = {
-                    "href": v.get("href"),
+                    "href": href,
                     "title": v.get("title", k),
                     "type": v.get("type", ""),
                 }
@@ -545,6 +740,8 @@ def search_stac(
                 "id": feature.get("id"),
                 "datetime": feature.get("properties", {}).get("datetime"),
                 "bbox": feature.get("bbox"),
+                "cloud_cover": cc,
+                "covers_bbox_center": covers_center,
                 "assets": assets,
             })
 
@@ -604,6 +801,138 @@ def _probe_cog_url(url: str, timeout: int = 15) -> str | None:
         return f"HTTP {e.code}: {e.reason}"
     except Exception as e:  # timeouts, DNS failures, TLS errors
         return f"network error: {e}"
+
+
+def _layer_cartographic_rank(layer) -> int:
+    """Return top-to-bottom cartographic stacking tier (0 = top, 5 = bottom).
+
+    Tiers:
+      0: Vector points
+      1: Vector lines (contours, roads, rivers)
+      2: Vector polygons (boundaries, AOIs, footprints)
+      3: Clipped / derived / thematic rasters & GEE analytical layers
+      4: Raw / unclipped rasters & satellite imagery
+      5: XYZ basemaps (OSM, Google, ESRI, Carto, etc.)
+    """
+    try:
+        from qgis.core import Qgis, QgsRasterLayer, QgsVectorLayer
+    except Exception:
+        return 4
+
+    name_low = (layer.name() or "").lower()
+    src_low = ""
+    try:
+        src_low = (layer.publicSource() or layer.source() or "").lower()
+    except Exception:
+        src_low = ""
+
+    if isinstance(layer, QgsVectorLayer):
+        gtype = layer.geometryType()
+        if gtype == Qgis.GeometryType.Point:
+            return 0
+        if gtype == Qgis.GeometryType.Line:
+            return 1
+        if gtype == Qgis.GeometryType.Polygon:
+            return 2
+        return 2
+
+    if isinstance(layer, QgsRasterLayer):
+        prov = (layer.providerType() or "").lower()
+        is_gee = "earthengine.googleapis.com" in src_low
+        is_titiler = "planetarycomputer.microsoft.com" in src_low or "titiler" in src_low
+        basemap_words = (
+            "openstreetmap", "google satellite", "google hybrid", "google maps",
+            "google terrain", "esri ", "carto", "positron", "dark matter",
+            "basemap", "stamen", "opentopomap",
+        )
+        is_basemap_name = name_low == "osm" or name_low.startswith("osm ") or any(w in name_low for w in basemap_words)
+        if (prov == "wms" and "type=xyz" in src_low and not is_gee and not is_titiler) or (
+            is_basemap_name and not is_gee and not is_titiler
+        ):
+            return 5
+
+        analytical_words = (
+            "clip", "ndvi", "ndbi", "ndwi", "evi", "savi", "slope", "aspect",
+            "hillshade", "contour", "loss", "gain", "flood", "mask", "class",
+            "suitab", "change", "hazard", "risk", "index", "anomaly", "delta",
+            "threshold", "gee", "lulc", "land cover", "worldcover", "dynamic world",
+        )
+        if is_gee or any(w in name_low for w in analytical_words):
+            return 3
+        return 4
+
+    return 4
+
+
+def _move_layer_tree_node(parent, node, target_idx: int):
+    """Safely move a QgsLayerTreeNode inside ``parent`` without deleting its map layer.
+
+    Uses ``clone() -> insertChildNode() -> removeChildNode()`` because in QGIS 4
+    ``QgsLayerTreeGroup.takeChild()`` returns ``bool`` rather than the detached node.
+    """
+    children = list(parent.children())
+    if node not in children:
+        return None
+    cur_idx = children.index(node)
+    target_idx = max(0, min(target_idx, len(children) - 1))
+    if cur_idx == target_idx:
+        return node
+    insert_at = target_idx if target_idx < cur_idx else target_idx + 1
+    clone = node.clone()
+    parent.insertChildNode(insert_at, clone)
+    parent.removeChildNode(node)
+    return clone
+
+
+def auto_order_layers(iface=None) -> list[str]:
+    """Arrange top-level layer tree nodes in standard GIS cartographic order.
+
+    Order (top -> bottom):
+      Points -> Lines/Contours -> Polygons/Boundaries -> Clipped/Thematic Rasters
+      -> Raw Rasters -> Basemaps
+
+    Uses ``clone() + insertChildNode() + removeChildNode()`` so underlying C++
+    layer objects are never deleted. Preserves relative order within each tier.
+    """
+    from qgis.core import QgsLayerTreeLayer, QgsProject
+
+    proj = QgsProject.instance()
+    root = proj.layerTreeRoot()
+    try:
+        root.setHasCustomLayerOrder(False)
+    except Exception:
+        pass
+
+    children = list(root.children())
+    if len(children) <= 1:
+        return [c.name() for c in children]
+
+    def _node_rank(item: tuple[int, object]) -> tuple[int, int]:
+        orig_idx, node = item
+        if isinstance(node, QgsLayerTreeLayer):
+            lyr = node.layer()
+            if lyr is not None:
+                return (_layer_cartographic_rank(lyr), orig_idx)
+        # Keep groups near top/vector level stably
+        return (2, orig_idx)
+
+    indexed = list(enumerate(children))
+    desired = [node for _, node in sorted(indexed, key=_node_rank)]
+
+    if desired != children:
+        for target_idx, node in enumerate(desired):
+            cur_children = list(root.children())
+            if target_idx < len(cur_children) and cur_children[target_idx] is node:
+                continue
+            _move_layer_tree_node(root, node, target_idx)
+
+    try:
+        if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
+            iface.mapCanvas().refresh()
+    except Exception:
+        pass
+
+    return [c.name() for c in root.children()]
 
 
 def zoom_canvas_to_layer(
@@ -792,19 +1121,20 @@ def load_cog_layer(
     iface=None,
     probe: bool = True,
     zoom_to_layer: bool = True,
+    background: bool = False,
 ) -> dict:
     """Load a remote Cloud-Optimized GeoTIFF (COG) directly into the QGIS map canvas.
 
-    Uses GDAL's /vsicurl/ virtual filesystem for tile streaming. Azure blob and
-    similar object-store URLs work out of the box: GDAL is configured to skip
-    the directory listing those services reject, and the URL is preflighted so
-    failures carry an actionable reason (auth/404/network) plus the underlying
-    GDAL error detail.
+    Uses GDAL's /vsicurl/ virtual filesystem for tile streaming. When ``background=True``,
+    validates the remote COG inside a non-blocking ``QgsTask`` and mounts it on the GUI
+    thread upon completion. Default ``background=False`` keeps multi-step pipelines
+    (e.g. immediate GDAL clip) race-free.
     """
-    from qgis.core import QgsRasterLayer, QgsProject
+    from qgis.core import Qgis, QgsApplication, QgsMessageLog, QgsProject, QgsRasterLayer, QgsTask
 
     if url.startswith(("http://", "https://")):
-        if probe:
+        url = sign_planetary_computer_url(url)
+        if probe and not background:
             problem = _probe_cog_url(url)
             if problem:
                 return {
@@ -816,6 +1146,82 @@ def load_cog_layer(
         source_uri = f"/vsicurl/{url}"
     else:
         source_uri = url
+
+    if background:
+        class _CogLoadTask(QgsTask):
+            def __init__(self) -> None:
+                super().__init__(f"Load COG raster: {layer_name}")
+                self.error = ""
+
+            def run(self) -> bool:
+                try:
+                    from osgeo import gdal
+
+                    _configure_gdal_vsicurl()
+                    gdal.SetConfigOption("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR")
+                    self.setProgress(10)
+                    ds = gdal.Open(source_uri)
+                    ok = ds is not None
+                    if not ok:
+                        self.error = gdal.GetLastErrorMsg() or "GDAL could not open COG URI."
+                    ds = None
+                    self.setProgress(100 if ok else 0)
+                    return ok
+                except Exception as exc:
+                    self.error = f"{type(exc).__name__}: {exc}"
+                    return False
+
+        task = _CogLoadTask()
+        callbacks: dict[str, Any] = {}
+
+        def _cleanup() -> None:
+            try:
+                _ACTIVE_QGIS_TASKS.remove(task)
+            except ValueError:
+                pass
+            callbacks.clear()
+
+        def _on_completed() -> None:
+            try:
+                lyr = QgsRasterLayer(source_uri, layer_name, "gdal")
+                if lyr.isValid():
+                    QgsProject.instance().addMapLayer(lyr)
+                    try:
+                        auto_order_layers(iface=None)
+                    except Exception:
+                        pass
+                    if iface and zoom_to_layer:
+                        zoom_canvas_to_layer(lyr, iface, padding=1.1, ensure_visible=True)
+                    QgsMessageLog.logMessage(f"Loaded COG layer '{layer_name}'.", "AeryQGIS", Qgis.MessageLevel.Info)
+                else:
+                    detail = lyr.error().summary() if lyr.error() else task.error
+                    QgsMessageLog.logMessage(f"Failed loading COG '{layer_name}': {detail}", "AeryQGIS", Qgis.MessageLevel.Critical)
+            finally:
+                _cleanup()
+
+        def _on_terminated() -> None:
+            QgsMessageLog.logMessage(
+                f"COG load task terminated for '{layer_name}': {task.error or 'unknown error'}",
+                "AeryQGIS",
+                Qgis.MessageLevel.Critical,
+            )
+            _cleanup()
+
+        callbacks["completed"] = _on_completed
+        callbacks["terminated"] = _on_terminated
+        task._aery_callbacks = callbacks
+        task.taskCompleted.connect(_on_completed)
+        task.taskTerminated.connect(_on_terminated)
+        _ACTIVE_QGIS_TASKS.append(task)
+        QgsApplication.taskManager().addTask(task)
+        return {
+            "success": True,
+            "queued": True,
+            "load_mode": "qgis_task",
+            "layer_name": layer_name,
+            "uri": source_uri,
+            "message": f"Queued background QgsTask to validate and load COG '{layer_name}'.",
+        }
 
     layer = QgsRasterLayer(source_uri, layer_name, "gdal")
 
@@ -831,6 +1237,10 @@ def load_cog_layer(
         return result
 
     QgsProject.instance().addMapLayer(layer)
+    try:
+        auto_order_layers(iface=None)
+    except Exception:
+        pass
     zoomed = False
     canvas_crs = ""
     if iface:

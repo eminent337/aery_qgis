@@ -114,7 +114,11 @@ class ToolDispatcher:
             try:
                 args = json.loads(raw_args or "{}")
             except (json.JSONDecodeError, TypeError):
-                err = "[malformed] Tool arguments are not valid JSON."
+                err = (
+                    "[malformed] Tool arguments are not valid or complete JSON (possibly truncated). "
+                    "Retry with valid compact JSON arguments; break large scripts or parameter dicts "
+                    "into smaller sequential calls."
+                )
                 if on_event:
                     on_event({"type": "tool_error", "tool": name, "error": err})
                 return tc, name, err, True

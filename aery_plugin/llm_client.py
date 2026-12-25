@@ -1160,11 +1160,48 @@ class AntigravityClient(LLMClientBase):
         api_key: str,
         project_id: str = "",
         base_url: str = "https://daily-cloudcode-pa.googleapis.com",
+        provider_id: str = "",
     ):
         self.api_key = api_key
         self.project_id = project_id
         self.base_url = base_url.rstrip("/")
+        self.provider_id = provider_id
         self._client: Optional[httpx.AsyncClient] = None
+
+    async def _ensure_fresh_credentials(self, force: bool = False) -> bool:
+        """Sync from vault or refresh the Antigravity OAuth token if expiring/forced.
+
+        Returns True if ``self.api_key`` or ``self.project_id`` was updated.
+        """
+        if not self.provider_id:
+            return False
+        from aery_plugin import oauth_helper
+        from aery_plugin.core.ai.auth import get_auth_entry
+
+        entry = get_auth_entry(self.provider_id) or {}
+        vault_tok, vault_proj = _resolve_google_credentials(entry)
+        expires = entry.get("expires_at", 0)
+        now_ms = int(time.time() * 1000)
+        is_expiring = bool(expires and now_ms >= expires - 120_000)
+
+        if not force and vault_tok and not is_expiring:
+            changed = False
+            if vault_tok != self.api_key:
+                self.api_key = vault_tok
+                changed = True
+            if vault_proj and vault_proj != self.project_id:
+                self.project_id = vault_proj
+                changed = True
+            return changed
+
+        refreshed = await asyncio.to_thread(oauth_helper.refresh_google_token, self.provider_id)
+        new_tok, new_proj = _resolve_google_credentials(refreshed)
+        if new_tok:
+            self.api_key = new_tok
+            if new_proj:
+                self.project_id = new_proj
+            return True
+        return False
 
     async def close(self):
         if self._client is not None:
@@ -1474,6 +1511,11 @@ class AntigravityClient(LLMClientBase):
         to the next, so models the gateway serves from a different host still
         stream instead of surfacing a hard 404.
         """
+        try:
+            await self._ensure_fresh_credentials(force=False)
+        except Exception:
+            pass
+
         payload = self._build_payload(messages, model, max_tokens, **kwargs)
         headers = self._request_headers()
 
@@ -1485,16 +1527,33 @@ class AntigravityClient(LLMClientBase):
 
         max_retries = 3
         delay = 2.0
+        auth_refreshed = False
         last_error: Optional[APIError] = None
         for ep_index, base in enumerate(endpoints):
             url = f"{base}/v1internal:streamGenerateContent?alt=sse"
-            for attempt in range(max_retries + 1):
+            attempt = 0
+            while attempt <= max_retries:
                 try:
                     async for chunk in self._stream_sse(url, payload, headers):
                         yield chunk
                     return
                 except APIError as e:
                     last_error = e
+                    if e.status_code == 401 and self.provider_id and not auth_refreshed:
+                        auth_refreshed = True
+                        try:
+                            updated = await self._ensure_fresh_credentials(force=True)
+                        except Exception as exc:
+                            raise APIError(
+                                f"Antigravity OAuth session expired and auto-refresh failed: {exc}. "
+                                "Please sign in again via Settings.",
+                                status_code=401,
+                                retryable=False,
+                            )
+                        if updated:
+                            headers = self._request_headers()
+                            payload["project"] = self.project_id
+                            continue
                     # Endpoint-level failure (model moved / gateway 5xx):
                     # roll to the next host; 429 throttling retries in place.
                     endpoint_bad = e.status_code in (404, 501, 502, 503, 504)
@@ -1503,6 +1562,7 @@ class AntigravityClient(LLMClientBase):
                     if e.retryable and attempt < max_retries:
                         await asyncio.sleep(delay)
                         delay *= 2
+                        attempt += 1
                         continue
                     raise
         if last_error is not None:
@@ -1816,7 +1876,7 @@ def _resolve_antigravity_credentials(provider_id: str, auth_entry: dict) -> tupl
         return "", ""
 
     expires = entry.get("expires_at", 0)
-    if expires and int(time.time() * 1000) >= expires:
+    if expires and int(time.time() * 1000) >= expires - 120_000:
         from aery_plugin import oauth_helper
         try:
             refreshed = oauth_helper.refresh_google_token(provider_id)
@@ -1840,7 +1900,12 @@ def _resolve_antigravity_client(provider_id: str, auth_entry: dict, model: str, 
             status_code=401,
             retryable=False,
         )
-    return AntigravityClient(api_key=token, project_id=project_id, base_url=base_url), model
+    return AntigravityClient(
+        api_key=token,
+        project_id=project_id,
+        base_url=base_url,
+        provider_id=provider_id,
+    ), model
 
 
 def create_client(provider_id: str, auth_entry: dict, model: str) -> tuple[Any, str]:

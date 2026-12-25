@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional
 from aery_plugin.logger import logger
 from aery_plugin.tool_eo import register_eo_tools
 from aery_plugin.tool_gee import register_gee_tools
+from aery_plugin.tool_pro_gis import register_pro_gis_tools
 from aery_plugin.tool_policy import (
     ALWAYS_DESTRUCTIVE_TOOLS,
     CURATED_QGIS_TOOLS,
@@ -115,13 +116,16 @@ class ToolRegistry:
         "fetch_place_boundary", "geocode_place", "draw_polygon_layer",
         "run_gee_script", "evaluate_gee_expression", "inspect_gee_pixel",
         "search_gee_catalog", "export_gee_to_drive", "manage_gee_tasks",
+        "query_features", "open_3d_terrain_view", "export_processing_model", "load_ogc_layer",
+        "create_hillshade_layer",
     })
     _context_invalidating_tools = frozenset({
         "run_qgis_code", "run_processing_algorithm", "load_basemap",
-        "remove_layer", "toggle_layer_visibility", "set_layer_style",
+        "remove_layer", "reorder_layers", "toggle_layer_visibility", "set_layer_style",
+        "create_hillshade_layer",
         "search_sentinel1_live_scenes", "search_sentinel2_recent_scenes",
         "compute_satellite_swath_footprint", "fetch_place_boundary",
-        "draw_polygon_layer", "load_layer", "load_cog_layer", "georeference_image",
+        "draw_polygon_layer", "load_layer", "load_ogc_layer", "load_cog_layer", "georeference_image",
         "run_gee_script",
     })
 
@@ -145,10 +149,11 @@ class ToolRegistry:
         self._register_dedicated_tools()
         register_eo_tools(self)
         register_gee_tools(self)
+        register_pro_gis_tools(self)
         register_web_and_image_tools(self)
         self._register_default_hooks()
 
-        # Keep only the curated 45-tool surface active.
+        # Keep only the curated 50-tool surface active.
         self._tools = {k: v for k, v in self._tools.items() if k in CURATED_QGIS_TOOLS}
         self._initialized = True
 
@@ -411,10 +416,28 @@ class ToolRegistry:
 
     def _make_geospatial_executor(self, fn: Callable):
         async def executor(params: dict) -> str:
+            payload = dict(params or {})
             sig = inspect.signature(fn)
-            if "iface" in sig.parameters:
-                params["iface"] = self.iface
-            result = await asyncio.to_thread(fn, **params)
+            has_iface = "iface" in sig.parameters
+            # Route QGIS-touching geospatial/discovery helpers onto the main GUI thread
+            # via QGISCodeExecutor whenever available (QgsProject/layouts/canvas are not thread-safe).
+            if self.executor is not None:
+                mod_name = fn.__module__
+                fn_name = fn.__name__
+                code = (
+                    "import json\n"
+                    f"from {mod_name} import {fn_name}\n"
+                    f"_params = json.loads({json.dumps(json.dumps(payload, default=str))})\n"
+                    + (
+                        f"result = {fn_name}(**_params, iface=iface)\n"
+                        if has_iface
+                        else f"result = {fn_name}(**_params)\n"
+                    )
+                )
+                return await self._execute_qgis_code({"code": code})
+            if has_iface:
+                payload["iface"] = self.iface
+            result = await asyncio.to_thread(fn, **payload)
             return json.dumps(result, indent=2) if isinstance(result, dict) else str(result)
         return executor
 
@@ -506,12 +529,33 @@ class ToolRegistry:
         })
         self.register({
             "name": "set_layer_style",
-            "description": "Apply a simple single-symbol style to an EXISTING vector layer.",
+            "description": (
+                "Style ANY vector or local raster layer cleanly without run_qgis_code. "
+                "Rasters: pseudocolor ramps (terrain, viridis, turbo, rdylgn, blues, reds, spectral, magma, gray), "
+                "auto min/max stats, opacity, blend_mode (normal/multiply/overlay/screen). "
+                "Vectors: single fill, outline_only=True (hollow boundaries), graduated/categorized by field, "
+                "opacity, and optional label_field."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "layer_name": {"type": "string"},
-                    "color": {"type": "string", "default": "#ff0000"},
+                    "layer_name": {"type": "string", "description": "Layer name or ID."},
+                    "mode": {"type": "string", "enum": ["auto", "single", "pseudocolor", "gray", "graduated", "categorized"], "default": "auto"},
+                    "color": {"type": "string", "default": "#19868f"},
+                    "outline_only": {"type": "boolean", "default": False},
+                    "outline_color": {"type": "string", "default": ""},
+                    "outline_width": {"type": "number", "default": 0.8},
+                    "colormap": {"type": "string", "enum": ["terrain", "viridis", "turbo", "rdylgn", "blues", "reds", "spectral", "magma", "gray"], "default": "terrain"},
+                    "band": {"type": "integer", "default": 1},
+                    "min_val": {"type": "number"},
+                    "max_val": {"type": "number"},
+                    "discrete": {"type": "boolean", "default": False},
+                    "field": {"type": "string", "description": "Attribute field for graduated/categorized styling.", "default": ""},
+                    "classes": {"type": "integer", "default": 5},
+                    "method": {"type": "string", "enum": ["quantile", "equal"], "default": "quantile"},
+                    "opacity": {"type": "number"},
+                    "blend_mode": {"type": "string", "enum": ["normal", "multiply", "overlay", "screen"], "default": ""},
+                    "label_field": {"type": "string", "default": ""},
                 },
                 "required": ["layer_name"],
             },
@@ -543,14 +587,24 @@ class ToolRegistry:
         })
         self.register({
             "name": "reorder_layers",
-            "description": "Move a layer up or down in the layer tree without removing it. Use this to place DEMs beneath vector boundaries, for example.",
+            "description": (
+                "Reorder layers safely without removing/deleting them. Standard GIS order (top -> bottom): "
+                "Points -> Lines/Contours -> Polygon Boundaries -> Clipped/Thematic Rasters -> Raw Rasters -> Basemaps. "
+                "Pass direction='auto' to apply cartographic order automatically, pass order=[...] for an explicit "
+                "top-to-bottom stack, or pass layer_name + direction ('up'/'down'/'top'/'bottom')."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "layer_name": {"type": "string"},
-                    "direction": {"type": "string", "enum": ["up", "down", "bottom", "top"]},
+                    "layer_name": {"type": "string", "description": "Required when direction is up/down/top/bottom."},
+                    "direction": {"type": "string", "enum": ["auto", "up", "down", "top", "bottom"], "default": "auto"},
+                    "order": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional explicit top-to-bottom list of layer names to arrange the stack in one call.",
+                    },
                 },
-                "required": ["layer_name", "direction"],
+                "required": [],
             },
             "execute": self._execute_reorder_layers,
         })
@@ -589,17 +643,41 @@ class ToolRegistry:
             return json.dumps(r, indent=2) if isinstance(r, dict) else str(r)
         raise RuntimeError(result.get("error", "Execution failed"))
 
+    _QGIS_3D_ONLY_SYMBOLS = frozenset({
+        "Qgs3D", "Qgs3DMapCanvas", "Qgs3DMapSettings", "Qgs3DMapScene",
+        "Qgs3DMapExportSettings", "Qgs3DMapTool", "Qgs3DTypes",
+        "QgsDemTerrainSettings", "QgsFlatTerrainSettings",
+        "QgsOnlineDemTerrainSettings", "QgsMeshTerrainSettings",
+        "QgsQuantizedMeshTerrainSettings", "QgsAbstractTerrainSettings",
+        "QgsCameraController", "QgsCameraPose", "QgsLayoutItem3DMap",
+        "QgsPhongMaterialSettings", "QgsDirectionalLightSettings",
+        "QgsPointLightSettings", "QgsSunLightSettings",
+    })
+
     @staticmethod
     def _normalize_qgis4_code(code: str) -> str:
+        import re as _re
         if not code:
             return code
         out = []
+        _imp_re = _re.compile(r"^(\s*)from\s+qgis\.(gui|core)\s+import\s+([^\(#]+)$")
         for line in code.splitlines():
             stripped = line.strip()
             if "QgsMapCanvas.instance()" in stripped:
                 line = line.replace("QgsMapCanvas.instance()", "iface.mapCanvas()")
             if stripped.startswith("QgsProject.instance().triggerRepaint()"):
                 line = "iface.mapCanvas().refresh()"
+            m = _imp_re.match(line)
+            if m:
+                indent, mod, raw_items = m.groups()
+                items = [part.strip() for part in raw_items.split(",") if part.strip()]
+                moved = [it for it in items if it.split(" as ")[0].strip() in ToolRegistry._QGIS_3D_ONLY_SYMBOLS]
+                if moved:
+                    kept = [it for it in items if it not in moved]
+                    if kept:
+                        out.append(f"{indent}from qgis.{mod} import {', '.join(kept)}")
+                    out.append(f"{indent}from qgis._3d import {', '.join(moved)}")
+                    continue
             out.append(line)
         return "\n".join(out)
 
@@ -644,20 +722,66 @@ class ToolRegistry:
     async def _execute_get_layer_schema(self, params: dict) -> str:
         layer_name = params["layer_name"]
         code = f"""
-from aery_plugin.geospatial_tools import resolve_layer
-from qgis.core import QgsVectorLayer
-layer = resolve_layer({repr(layer_name)})
+from qgis.core import QgsProject, QgsVectorLayer, QgsRasterLayer
+proj = QgsProject.instance()
+layers = list(proj.mapLayers().values())
+q = {repr(layer_name)}.strip()
+layer = next((l for l in layers if l.name() == q or l.id() == q), None)
 if layer is None:
-    raise RuntimeError(f"Layer '{layer_name}' not found in project.")
-fields = []
-if isinstance(layer, QgsVectorLayer):
-    for f in layer.fields():
-        fields.append({{"name": f.name(), "type": f.typeName(), "alias": f.alias() or ""}})
-    count = layer.featureCount()
-else:
-    count = None
+    ql = q.lower()
+    layer = next((l for l in layers if l.name().lower() == ql), None)
+if layer is None:
+    ql = q.lower()
+    layer = next((l for l in layers if ql in l.name().lower()), None)
+if layer is None:
+    raise RuntimeError(f"Layer '{{q}}' not found. Available layers: {{[l.name() for l in layers]}}")
 ext = layer.extent()
-result = {{"id": layer.id(), "name": layer.name(), "type": "vector" if isinstance(layer, QgsVectorLayer) else "raster", "crs": layer.crs().authid() if layer.crs() else "", "feature_count": count, "fields": fields, "extent": [ext.xMinimum(), ext.yMinimum(), ext.xMaximum(), ext.yMaximum()] if ext else []}}
+ext_list = [ext.xMinimum(), ext.yMinimum(), ext.xMaximum(), ext.yMaximum()] if (ext and not ext.isEmpty()) else []
+crs_auth = layer.crs().authid() if (layer.crs() and layer.crs().isValid()) else ""
+if isinstance(layer, QgsVectorLayer):
+    fields = [{{"name": f.name(), "type": f.typeName(), "alias": f.alias() or ""}} for f in layer.fields()]
+    gtype = layer.geometryType().name if hasattr(layer.geometryType(), "name") else str(layer.geometryType())
+    result = {{
+        "id": layer.id(), "name": layer.name(), "type": "vector",
+        "geometry_type": gtype, "crs": crs_auth,
+        "feature_count": layer.featureCount(), "fields": fields, "extent": ext_list,
+    }}
+elif isinstance(layer, QgsRasterLayer):
+    prov = layer.dataProvider()
+    prov_type = (layer.providerType() or "").lower()
+    band_stats = None
+    if prov_type != "wms" and prov is not None:
+        _src_low = str(layer.source() or "").strip().lower()
+        if _src_low.startswith(("http://", "https://", "/vsicurl/")):
+            band_stats = {{
+                "skipped": "remote_cog",
+                "note": "Skipped full-raster HTTP stats on remote COG to avoid UI freeze; clip locally first.",
+            }}
+        else:
+            try:
+                st = prov.bandStatistics(1)
+                nodata = prov.sourceNoDataValue(1) if prov.sourceHasNoDataValue(1) else None
+                band_stats = {{
+                    "min": float(st.minimumValue),
+                    "max": float(st.maximumValue),
+                    "mean": float(st.mean),
+                    "std_dev": float(st.stdDev),
+                    "nodata": float(nodata) if nodata is not None else None,
+                }}
+            except Exception:
+                band_stats = None
+    result = {{
+        "id": layer.id(), "name": layer.name(), "type": "raster",
+        "provider": prov_type, "crs": crs_auth,
+        "width": layer.width(), "height": layer.height(),
+        "band_count": layer.bandCount(),
+        "pixel_size_x": float(layer.rasterUnitsPerPixelX()),
+        "pixel_size_y": float(layer.rasterUnitsPerPixelY()),
+        "band1_stats": band_stats,
+        "extent": ext_list,
+    }}
+else:
+    result = {{"id": layer.id(), "name": layer.name(), "type": type(layer).__name__, "crs": crs_auth, "extent": ext_list}}
 """
         return await self._execute_qgis_code({"code": code})
 
@@ -667,7 +791,7 @@ result = {{"id": layer.id(), "name": layer.name(), "type": "vector" if isinstanc
         code = f"""
 import os
 from qgis.core import QgsProject, QgsVectorLayer, QgsRasterLayer
-from aery_plugin.geospatial_tools import zoom_canvas_to_layer
+from aery_plugin.geospatial_tools import auto_order_layers, zoom_canvas_to_layer
 p = {repr(path)}
 name = {repr(layer_name)} or os.path.splitext(os.path.basename(p))[0]
 _, ext = os.path.splitext(p.lower())
@@ -675,6 +799,7 @@ layer = QgsVectorLayer(p, name, 'ogr') if ext in ('.gpkg', '.shp', '.geojson', '
 if not layer.isValid():
     raise RuntimeError(f"Failed to load layer from '{{p}}'")
 QgsProject.instance().addMapLayer(layer)
+auto_order_layers(iface=None)
 ltype = 'vector' if isinstance(layer, QgsVectorLayer) else 'raster'
 lcrs = layer.crs().authid() if layer.crs() and layer.crs().isValid() else ''
 lext = layer.extent()
@@ -846,23 +971,68 @@ else:
         url = entry["url"]
         name = (params.get("name") or "").strip() or entry["label"]
         code = f"""
-from qgis.core import QgsRasterLayer, QgsProject, QgsCoordinateReferenceSystem, QgsRectangle
-for _old in [l for l in QgsProject.instance().mapLayers().values() if l.name() == {repr(name)} or "type=xyz" in l.publicSource()]:
-    QgsProject.instance().removeMapLayer(_old)
+from qgis.core import (
+    QgsCoordinateReferenceSystem,
+    QgsCoordinateTransform,
+    QgsProject,
+    QgsRasterLayer,
+    QgsRectangle,
+)
+proj = QgsProject.instance()
+canvas = iface.mapCanvas()
+_prev_crs = canvas.mapSettings().destinationCrs() if canvas is not None else proj.crs()
+_prev_extent = QgsRectangle(canvas.extent()) if canvas is not None else QgsRectangle()
+_had_data_layers = any(
+    "type=xyz" not in l.publicSource().lower()
+    or "earthengine.googleapis.com" in l.publicSource().lower()
+    for l in proj.mapLayers().values()
+)
+for _old in [
+    l for l in list(proj.mapLayers().values())
+    if (
+        l.name() == {repr(name)}
+        or (
+            "type=xyz" in l.publicSource().lower()
+            and "earthengine.googleapis.com" not in l.publicSource().lower()
+        )
+    )
+]:
+    proj.removeMapLayer(_old)
 uri = 'type=xyz&url={url}&zmax=19&zmin=0'
 layer = QgsRasterLayer(uri, {repr(name)}, 'wms')
 if not layer.isValid():
     raise RuntimeError(f"Basemap layer failed to load: {{layer.error().summary()}}")
 crs3857 = QgsCoordinateReferenceSystem('EPSG:3857')
-QgsProject.instance().setCrs(crs3857)
-QgsProject.instance().addMapLayer(layer)
-_node = QgsProject.instance().layerTreeRoot().findLayer(layer.id())
+proj.setCrs(crs3857)
+proj.addMapLayer(layer, False)
+proj.layerTreeRoot().insertLayer(-1, layer)
+_node = proj.layerTreeRoot().findLayer(layer.id())
 if _node:
     _node.setItemVisibilityChecked(True)
-canvas = iface.mapCanvas()
+try:
+    from aery_plugin.geospatial_tools import auto_order_layers
+    auto_order_layers(iface=None)
+except Exception:
+    pass
 canvas.setRenderFlag(True)
 canvas.setDestinationCrs(crs3857)
-canvas.setExtent(QgsRectangle(-20037508.34, -20037508.34, 20037508.34, 20037508.34))
+_keep_extent = None
+if (
+    not _prev_extent.isEmpty()
+    and _prev_extent.width() > 0
+    and _prev_extent.height() > 0
+    and _had_data_layers
+):
+    _keep_extent = _prev_extent
+    if _prev_crs.isValid() and _prev_crs != crs3857:
+        try:
+            _keep_extent = QgsCoordinateTransform(_prev_crs, crs3857, proj).transformBoundingBox(_prev_extent)
+        except Exception:
+            _keep_extent = None
+if _keep_extent is not None and not _keep_extent.isEmpty():
+    canvas.setExtent(_keep_extent)
+else:
+    canvas.setExtent(QgsRectangle(-20037508.34, -20037508.34, 20037508.34, 20037508.34))
 canvas.refreshAllLayers()
 canvas.refresh()
 result = f"Added basemap '{{layer.name()}}' (provider={{layer.providerType()}}, crs={{layer.crs().authid()}})"
@@ -885,27 +1055,13 @@ result = "Visibility toggled"
         return await self._execute_qgis_code({"code": code})
 
     async def _execute_set_layer_style(self, params: dict) -> str:
-        layer_name = params["layer_name"]
-        color = params.get("color", "#ff0000")
-        code = f"""
-from qgis.core import QgsProject, QgsSingleSymbolRenderer, QgsFillSymbol, QgsLineSymbol, QgsMarkerSymbol
-layer = next((l for l in QgsProject.instance().mapLayers().values() if l.name() == {repr(layer_name)} or l.id() == {repr(layer_name)}), None)
-if layer is None:
-    raise ValueError("Layer not found.")
-if layer.type() != 0:
-    raise ValueError("Layer is not a vector layer")
-gt = layer.geometryType()
-if gt == 0:
-    symbol = QgsMarkerSymbol.createSimple({{"color": {repr(color)}}})
-elif gt == 1:
-    symbol = QgsLineSymbol.createSimple({{"color": {repr(color)}}})
-else:
-    symbol = QgsFillSymbol.createSimple({{"color": {repr(color)}}})
-layer.setRenderer(QgsSingleSymbolRenderer(symbol))
-layer.triggerRepaint()
-iface.mapCanvas().refresh()
-result = "Style applied"
-"""
+        payload = dict(params or {})
+        code = (
+            "import json\n"
+            "from aery_plugin.tool_pro_gis import apply_pro_layer_style\n"
+            f"_params = json.loads({json.dumps(json.dumps(payload))})\n"
+            "result = apply_pro_layer_style(**_params, iface=iface)\n"
+        )
         return await self._execute_qgis_code({"code": code})
 
     async def _execute_export_layer(self, params: dict) -> str:
@@ -944,32 +1100,80 @@ result = "Layer removed"
         return await self._execute_qgis_code({"code": code})
 
     async def _execute_reorder_layers(self, params: dict) -> str:
-        layer_name = params["layer_name"]
-        direction = params["direction"]
+        layer_name = str(params.get("layer_name") or "").strip()
+        direction = str(params.get("direction") or "auto").strip().lower()
+        order = params.get("order") or []
         code = f"""
 from qgis.core import QgsProject
+from aery_plugin.geospatial_tools import _move_layer_tree_node, auto_order_layers
 project = QgsProject.instance()
-layer = next((l for l in project.mapLayers().values() if l.name() == {repr(layer_name)} or l.id() == {repr(layer_name)}), None)
-if layer is None:
-    raise ValueError("Layer not found.")
 root = project.layerTreeRoot()
-node = root.findLayer(layer.id())
-if node is None:
-    raise ValueError("Layer node not found in tree.")
-parent = node.parent()
-idx = parent.children().index(node)
-if {repr(direction)} == "up" and idx > 0:
-    parent.insertChildNode(idx - 1, parent.takeChild(node))
-elif {repr(direction)} == "down" and idx < len(parent.children()) - 1:
-    parent.insertChildNode(idx + 1, parent.takeChild(node))
-elif {repr(direction)} == "top":
-    parent.insertChildNode(0, parent.takeChild(node))
-elif {repr(direction)} == "bottom":
-    parent.insertChildNode(len(parent.children()) - 1, parent.takeChild(node))
-iface.mapCanvas().refresh()
-result = "Layer reordered"
+try:
+    root.setHasCustomLayerOrder(False)
+except Exception:
+    pass
+_order = {repr(list(order) if isinstance(order, (list, tuple)) else [])}
+_layer_name = {repr(layer_name)}
+_direction = {repr(direction)}
+if _order:
+    layers = list(project.mapLayers().values())
+    pos = 0
+    seen_ids = set()
+    for target in _order:
+        t = str(target or '').strip()
+        if not t:
+            continue
+        hit = next((l for l in layers if l.name() == t or l.id() == t), None)
+        if hit is None:
+            tl = t.lower()
+            hit = next((l for l in layers if l.name().lower() == tl), None)
+        if hit is None:
+            tl = t.lower()
+            hit = next((l for l in layers if tl in l.name().lower()), None)
+        if hit is None or hit.id() in seen_ids:
+            continue
+        seen_ids.add(hit.id())
+        node = root.findLayer(hit.id())
+        if node is None:
+            continue
+        parent = node.parent()
+        if parent is root:
+            _move_layer_tree_node(root, node, pos)
+            pos += 1
+elif _direction == 'auto' or not _layer_name:
+    auto_order_layers(iface=None)
+else:
+    layers = list(project.mapLayers().values())
+    layer = next((l for l in layers if l.name() == _layer_name or l.id() == _layer_name), None)
+    if layer is None:
+        ql = _layer_name.lower()
+        layer = next((l for l in layers if l.name().lower() == ql), None)
+    if layer is None:
+        ql = _layer_name.lower()
+        layer = next((l for l in layers if ql in l.name().lower()), None)
+    if layer is None:
+        raise ValueError(f"Layer '{{_layer_name}}' not found. Available: {{[l.name() for l in layers]}}")
+    node = root.findLayer(layer.id())
+    if node is None:
+        raise ValueError("Layer node not found in tree.")
+    parent = node.parent()
+    idx = parent.children().index(node)
+    if _direction == "up" and idx > 0:
+        _move_layer_tree_node(parent, node, idx - 1)
+    elif _direction == "down" and idx < len(parent.children()) - 1:
+        _move_layer_tree_node(parent, node, idx + 1)
+    elif _direction == "top":
+        _move_layer_tree_node(parent, node, 0)
+    elif _direction == "bottom":
+        _move_layer_tree_node(parent, node, len(parent.children()) - 1)
+    else:
+        if _direction not in ("up", "down", "top", "bottom"):
+            raise ValueError(f"Unknown direction: '{{_direction}}'")
+if iface is not None and hasattr(iface, 'mapCanvas') and iface.mapCanvas() is not None:
+    iface.mapCanvas().refresh()
+final_names = [c.name() for c in root.children()]
+result = f"Layer order (top -> bottom): {{final_names}}"
 """
-        return await self._execute_qgis_code({"code": code})
         return await self._execute_qgis_code({"code": code})
 
     async def _execute_run_processing_algorithm(self, params: dict) -> str:
@@ -1123,6 +1327,11 @@ for k, v in res.items():
                 out[k] = v
     else:
         out[k] = str(v)
+try:
+    from aery_plugin.geospatial_tools import auto_order_layers
+    auto_order_layers(iface=None)
+except Exception:
+    pass
 try:
     if hasattr(QgsProject.instance(), 'refreshEmbeddedLayers'):
         QgsProject.instance().refreshEmbeddedLayers()

@@ -408,7 +408,10 @@ def register_eo_tools(registry: Any) -> None:
         time_range = params.get("time_range")
         max_items = int(params.get("max_items", 5))
         endpoint = params.get("endpoint", "https://planetarycomputer.microsoft.com/api/stac/v1")
-        res = await asyncio.to_thread(search_stac, collection, bbox, time_range, max_items, endpoint)
+        max_cloud_cover = params.get("max_cloud_cover")
+        res = await asyncio.to_thread(
+            search_stac, collection, bbox, time_range, max_items, endpoint, max_cloud_cover
+        )
         return json.dumps(res, indent=2)
 
     async def _load_cog_layer(params: dict) -> str:
@@ -416,10 +419,13 @@ def register_eo_tools(registry: Any) -> None:
         layer_name = params.get("layer_name", "Satellite COG")
         probe = params.get("probe", True)
         zoom_to_layer = params.get("zoom_to_layer", True)
+        background = params.get("background", False)
         code = f"""
 from aery_plugin.geospatial_tools import load_cog_layer
-res = load_cog_layer({repr(url)}, {repr(layer_name)}, iface=iface, probe={repr(bool(probe))}, zoom_to_layer={repr(bool(zoom_to_layer))})
-if res.get("success"):
+res = load_cog_layer({repr(url)}, {repr(layer_name)}, iface=iface, probe={repr(bool(probe))}, zoom_to_layer={repr(bool(zoom_to_layer))}, background={repr(bool(background))})
+if res.get("queued"):
+    result = f"Queued background QgsTask to load COG '{{res.get('layer_name')}}'."
+elif res.get("success"):
     result = f"COG layer loaded: {{res.get('layer_name')}} (CRS: {{res.get('crs')}}, zoomed: {{res.get('zoomed')}}, canvas_crs: {{res.get('canvas_crs')}})"
 else:
     result = f"Failed: {{res.get('error')}}"
@@ -430,7 +436,11 @@ if res.get("detail"):
 
     registry.register({
         "name": "search_stac",
-        "description": "Search STAC satellite imagery catalogs (Microsoft Planetary Computer or Earth Search) by collection, bounding box, and datetime.",
+        "description": (
+            "Search STAC satellite imagery catalogs (Microsoft Planetary Computer or Earth Search) "
+            "by collection, bounding box, datetime, and optional max_cloud_cover. Optical collections "
+            "(Sentinel-2/Landsat/MODIS) are auto-ranked by bbox-center containment, overlap, cloud cover, and recency."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -439,6 +449,7 @@ if res.get("detail"):
                 "time_range": {"type": "string", "description": "ISO 8601 datetime or range (e.g. '2023-01-01/2023-12-31')"},
                 "max_items": {"type": "integer", "description": "Max scenes to return (default: 5)", "default": 5},
                 "endpoint": {"type": "string", "description": "STAC API endpoint URL", "default": "https://planetarycomputer.microsoft.com/api/stac/v1"},
+                "max_cloud_cover": {"type": "number", "description": "Optional max cloud cover percentage (0-100) for optical imagery."},
             },
             "required": [],
         },
@@ -455,6 +466,7 @@ if res.get("detail"):
                 "layer_name": {"type": "string", "description": "Display name for the layer in QGIS", "default": "Satellite COG"},
                 "probe": {"type": "boolean", "description": "Preflight the URL with a 1-byte ranged GET before loading (default true).", "default": True},
                 "zoom_to_layer": {"type": "boolean", "description": "Zoom canvas to the loaded COG layer extent (default true).", "default": True},
+                "background": {"type": "boolean", "description": "Validate and mount via a non-blocking QGIS QgsTask (default false; keep false when chaining immediate GDAL clip).", "default": False},
             },
             "required": ["url"],
         },
