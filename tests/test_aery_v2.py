@@ -3271,17 +3271,8 @@ def test_geoagent_imports_all_four_capabilities(qgis_app, tmp_path, monkeypatch)
     assert "malformed or truncated JSON" in _format_llm_recovery_error(RuntimeError("JSONDecodeError: Unterminated string"))
 
     hud = AeryFloatingHud(iface=None, agent=None)
-    seen_modes = []
-    hud._permission_mode = "plan"
-    for _ in range(4):
-        hud._cycle_permission_mode()
-        seen_modes.append((hud._permission_mode, hud._mode_btn.text()))
-    assert seen_modes == [
-        ("acceptEdits", "Safe Edit"),
-        ("default", "Ask"),
-        ("bypassPermissions", "Auto"),
-        ("plan", "Inspect"),
-    ]
+    assert not hasattr(hud, "_mode_btn")
+    assert not hasattr(hud, "_cycle_permission_mode")
 
     # Clipboard image paste into _ComposerInput adds PNG attachment chip
     qimg = QImage(16, 16, QImage.Format.Format_ARGB32)
@@ -3309,3 +3300,37 @@ def test_geoagent_imports_all_four_capabilities(qgis_app, tmp_path, monkeypatch)
     assert captured == [(20, 30, 81, 61)] or captured == [(20, 30, 80, 60)]
     hud.close()
     target.close()
+
+
+def test_qgis_first_vs_gee_tool_routing_schemas():
+    """All 6 GEE tools remain always visible, while schemas steer DEM/local tasks to QGIS/STAC."""
+    from aery_plugin.prompts import build_system_prompt
+    from aery_plugin.tools import ToolRegistry
+
+    reg = ToolRegistry(executor=None, iface=None, agent=None)
+    visible = {t["function"]["name"]: t["function"] for t in reg.retrieve_tools(query="download DEM for Achimota")}
+    gee_names = {
+        "search_gee_catalog",
+        "run_gee_script",
+        "evaluate_gee_expression",
+        "inspect_gee_pixel",
+        "export_gee_to_drive",
+        "manage_gee_tasks",
+    }
+    assert gee_names.issubset(visible.keys()), "GEE tools must remain always visible"
+
+    run_gee_desc = visible["run_gee_script"]["description"].lower()
+    assert "do not use for local qgis" in run_gee_desc or "not for local" in run_gee_desc
+    assert "8-bit rgb" in run_gee_desc
+    assert "never silently clip" in visible["run_gee_script"]["parameters"]["properties"]["clip_layer"]["description"].lower()
+
+    cat_query_desc = visible["search_gee_catalog"]["parameters"]["properties"]["query"]["description"].lower()
+    assert "'dem'" not in cat_query_desc
+
+    stac_desc = visible["search_stac"]["description"].lower()
+    assert "cop-dem-glo-30" in stac_desc
+    assert "qgis-native" in stac_desc
+
+    prompt = build_system_prompt()
+    assert len(prompt) < 6000, f"System prompt exceeded 6000 chars: {len(prompt)}"
+    assert "never silently clip" in prompt.lower()

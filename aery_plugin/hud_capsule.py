@@ -1161,19 +1161,6 @@ class AeryFloatingHud(QWidget):
         )
         self._region_btn.clicked.connect(self._start_region_capture)
         inner_actions.addWidget(self._region_btn)
-
-        self._mode_btn = QPushButton("Ask")
-        self._mode_btn.setObjectName("AeryModeBtn")
-        self._mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._mode_btn.setToolTip("Permission mode: Ask before edits & execution")
-        self._mode_btn.setStyleSheet(
-            f"QPushButton {{ background:{BG_INPUT}; color:{TEXT_MAIN}; "
-            f"border:1px solid {BORDER_INPUT}; border-radius:6px; "
-            f"padding:2px 6px; font-family:{FONT_MONO}; font-size:9px; font-weight:700; }}"
-            f"QPushButton:hover {{ background:#ffffff; border-color:{BORDER_STRONG}; }}"
-        )
-        self._mode_btn.clicked.connect(self._cycle_permission_mode)
-        inner_actions.addWidget(self._mode_btn)
         inner_actions.addStretch()
 
         self._composer_send_btn = QPushButton()
@@ -1512,52 +1499,6 @@ class AeryFloatingHud(QWidget):
         else:
             clear_profile(project_dir)
             self._append_system_note("Project profile cleared.")
-
-    def _cycle_permission_mode(self) -> None:
-        """Cycle permission mode: plan -> acceptEdits -> default -> bypassPermissions -> plan."""
-        order = ["plan", "acceptEdits", "default", "bypassPermissions"]
-        cur = getattr(self, "_permission_mode", "plan")
-        try:
-            cur = self.agent.tools._permission_mode if self.agent is not None else cur
-        except Exception:
-            pass
-        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "plan"
-        self._permission_mode = nxt
-        if self.agent is not None:
-            try:
-                self.agent.tools.set_permission_mode(nxt)
-            except Exception:
-                pass
-        labels = {
-            "plan": "Inspect",
-            "acceptEdits": "Safe Edit",
-            "default": "Ask",
-            "bypassPermissions": "Auto",
-        }
-        tooltips = {
-            "plan": "Inspect only (read-only)",
-            "acceptEdits": "Safe Edit (auto-approve non-destructive edits)",
-            "default": "Ask before edits & execution",
-            "bypassPermissions": "Auto (trusted auto-approve all)",
-        }
-        colors = {
-            "plan": ACCENT,
-            "acceptEdits": "#2a7f62",
-            "default": TEXT_MAIN,
-            "bypassPermissions": "#c0392b",
-        }
-        label = labels.get(nxt, nxt)
-        color = colors.get(nxt, TEXT_MAIN)
-        btn = getattr(self, "_mode_btn", None)
-        if btn is not None:
-            btn.setText(label)
-            btn.setToolTip(f"Permission mode: {tooltips.get(nxt, label)}")
-            btn.setStyleSheet(
-                f"QPushButton {{ background:{BG_INPUT}; color:{color}; "
-                f"border:1px solid {BORDER_INPUT}; border-radius:6px; "
-                f"padding:2px 6px; font-family:{FONT_MONO}; font-size:9px; font-weight:700; }}"
-                f"QPushButton:hover {{ background:#ffffff; border-color:{BORDER_STRONG}; }}"
-            )
         if nxt == "bypassPermissions":
             self._append_system_note("WARNING: Auto mode disables all permission prompts. Use with caution.")
 

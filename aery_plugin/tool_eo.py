@@ -437,14 +437,16 @@ if res.get("detail"):
     registry.register({
         "name": "search_stac",
         "description": (
-            "Search STAC satellite imagery catalogs (Microsoft Planetary Computer or Earth Search) "
-            "by collection, bounding box, datetime, and optional max_cloud_cover. Optical collections "
-            "(Sentinel-2/Landsat/MODIS) are auto-ranked by bbox-center containment, overlap, cloud cover, and recency."
+            "Preferred QGIS-native source for downloadable Cloud-Optimized GeoTIFFs (DEMs and satellite imagery) "
+            "that work directly with all QGIS/GDAL/GRASS/SAGA tools. Searches Microsoft Planetary Computer or "
+            "Earth Search by collection (e.g. 'cop-dem-glo-30' for 30m Copernicus DEM, 'sentinel-2-l2a', "
+            "'landsat-c2-l2', 'sentinel-1-rtc', 'naip'), bounding box, datetime, and optional max_cloud_cover. "
+            "Optical collections are auto-ranked by bbox-center containment, overlap, cloud cover, and recency."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "collection": {"type": "string", "description": "STAC collection ID (e.g. 'sentinel-2-l2a', 'landsat-c2-l2')", "default": "sentinel-2-l2a"},
+                "collection": {"type": "string", "description": "STAC collection ID (e.g. 'cop-dem-glo-30', 'sentinel-2-l2a', 'landsat-c2-l2', 'sentinel-1-rtc', 'naip')", "default": "sentinel-2-l2a"},
                 "bbox": {"type": "array", "items": {"type": "number"}, "description": "Bounding box [minx, miny, maxx, maxy] in EPSG:4326"},
                 "time_range": {"type": "string", "description": "ISO 8601 datetime or range (e.g. '2023-01-01/2023-12-31')"},
                 "max_items": {"type": "integer", "description": "Max scenes to return (default: 5)", "default": 5},
@@ -458,7 +460,11 @@ if res.get("detail"):
 
     registry.register({
         "name": "load_cog_layer",
-        "description": "Load a remote Cloud-Optimized GeoTIFF (COG) directly into the QGIS map canvas using /vsicurl/ streaming.",
+        "description": (
+            "Load a remote Cloud-Optimized GeoTIFF (COG) directly into the QGIS map canvas using /vsicurl/ "
+            "streaming. Loads real numeric/multi-band GDAL raster pixels (not RGB tiles) usable directly by "
+            "native QGIS styling, terrain/slope/hillshade, hydrology, clipping, and export tools."
+        ),
         "parameters": {
             "type": "object",
             "properties": {

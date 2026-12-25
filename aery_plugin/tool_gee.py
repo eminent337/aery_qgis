@@ -288,6 +288,11 @@ result = {{'name': match.name(), 'bbox': bbox, 'geojson': json.loads(union_g.asJ
     registry.register({
         "name": "run_gee_script",
         "description": (
+            "USE ONLY when the user specifies Google Earth Engine/GEE OR when GEE gives a genuinely better "
+            "cloud-only result (multi-year cloud-free composites, Dynamic World/WorldCover LULC, Hansen forest "
+            "loss, CHIRPS/ERA5 climate, multi-year time-series). Do NOT use for local QGIS processing, "
+            "downloading DEMs/GeoTIFFs, or single-scene raster work (GEE mounts 8-bit RGB display tiles, "
+            "not local GDAL pixels — use native QGIS/GDAL/STAC tools instead). "
             "Execute a Python 3 Google Earth Engine script (`ee` and `Map` pre-initialized; "
             "NO ee.Initialize(), NO qgis imports, NO JavaScript), mount all Map.addLayer outputs "
             "live onto the QGIS canvas, and sync the script into the GEE IDE editor. "
@@ -300,7 +305,7 @@ result = {{'name': match.name(), 'bbox': bbox, 'geojson': json.loads(union_g.asJ
             "properties": {
                 "code": {"type": "string", "description": "Runnable Python 3 ee script."},
                 "title": {"type": "string", "description": "Optional short script title for the GEE IDE."},
-                "clip_layer": {"type": "string", "description": "Optional loaded QGIS vector layer name (any CRS); reprojected to WGS84 and pre-injected as `roi` (`ee.Geometry`) so you can call `image.clip(roi)` directly on GEE servers."},
+                "clip_layer": {"type": "string", "description": "Optional loaded QGIS vector layer name (ONLY pass when the user asks to clip; never silently clip unrequested). Reprojected to WGS84 and pre-injected as `roi` (`ee.Geometry`) for `image.clip(roi)`."},
             },
             "required": ["code"],
         },
@@ -309,14 +314,15 @@ result = {{'name': match.name(), 'bbox': bbox, 'geojson': json.loads(union_g.asJ
     registry.register({
         "name": "evaluate_gee_expression",
         "description": (
-            "Evaluate a Python 3 Google Earth Engine snippet returning zonal stats, counts, "
-            "band names, or JSON without adding map layers."
+            "Evaluate a Python 3 Google Earth Engine snippet on GEE cloud datasets only (NOT local QGIS layers "
+            "— use get_layer_schema, query_features, or QGIS processing for loaded layers), returning zonal "
+            "stats, counts, band names, or JSON without adding map layers."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "code": {"type": "string", "description": "Python 3 ee snippet ending in an expression or assigning `result`."},
-                "clip_layer": {"type": "string", "description": "Optional loaded QGIS vector layer name (any CRS); reprojected to WGS84 and pre-injected as `roi` (`ee.Geometry`) so you can call `image.clip(roi)` directly on GEE servers."},
+                "clip_layer": {"type": "string", "description": "Optional loaded QGIS vector layer name (ONLY pass when the user asks to clip; never silently clip unrequested). Reprojected to WGS84 and pre-injected as `roi` (`ee.Geometry`) for `image.clip(roi)`."},
             },
             "required": ["code"],
         },
@@ -342,12 +348,13 @@ result = {{'name': match.name(), 'bbox': bbox, 'geojson': json.loads(union_g.asJ
         "name": "search_gee_catalog",
         "description": (
             "Search verified Google Earth Engine dataset IDs, bands, types, and default "
-            "visualization parameters before writing GEE scripts."
+            "visualization parameters before writing GEE scripts. Only use for GEE workflows "
+            "(not for downloading DEMs or local rasters — use search_stac/load_cog_layer instead)."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Dataset keyword (e.g. 'sentinel', 'dem', 'lulc', 'rain')."},
+                "query": {"type": "string", "description": "Dataset keyword (e.g. 'lulc', 'dynamic world', 'chirps', 'era5', 'hansen', 'sentinel')."},
                 "limit": {"type": "integer", "description": "Max results (default 8)."},
             },
             "required": ["query"],
