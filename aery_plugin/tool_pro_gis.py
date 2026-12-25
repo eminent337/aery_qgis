@@ -222,8 +222,12 @@ def apply_pro_layer_style(
 
         if is_wms:
             # Live XYZ/WMS streams are pre-rendered RGB tiles — only opacity/blend mode apply.
-            if opacity is not None and layer.renderer() is not None and hasattr(layer.renderer(), "setOpacity"):
-                layer.renderer().setOpacity(max(0.0, min(1.0, float(opacity))))
+            if opacity is not None:
+                _op = max(0.0, min(1.0, float(opacity)))
+                if layer.renderer() is not None and hasattr(layer.renderer(), "setOpacity"):
+                    layer.renderer().setOpacity(_op)
+                elif hasattr(layer, "setOpacity"):
+                    layer.setOpacity(_op)
             _apply_blend_mode(layer, blend_mode)
             applied_mode = "tile_opacity_blend"
             notes.append(
@@ -232,7 +236,9 @@ def apply_pro_layer_style(
             )
         else:
             b = max(1, min(int(band or 1), max(1, layer.bandCount())))
-            if req_mode in ("auto", "pseudocolor", "single"):
+            if req_mode == "keep":
+                applied_mode = "keep"
+            elif req_mode in ("auto", "pseudocolor", "single"):
                 lo = float(min_val) if min_val is not None else None
                 hi = float(max_val) if max_val is not None else None
                 if (lo is None or hi is None) and _is_remote_raster_source(layer):
@@ -282,8 +288,12 @@ def apply_pro_layer_style(
             else:
                 notes.append(f"Unsupported raster style mode '{req_mode}', kept existing renderer.")
 
-            if opacity is not None and layer.renderer() is not None and hasattr(layer.renderer(), "setOpacity"):
-                layer.renderer().setOpacity(max(0.0, min(1.0, float(opacity))))
+            if opacity is not None:
+                _op = max(0.0, min(1.0, float(opacity)))
+                if layer.renderer() is not None and hasattr(layer.renderer(), "setOpacity"):
+                    layer.renderer().setOpacity(_op)
+                elif hasattr(layer, "setOpacity"):
+                    layer.setOpacity(_op)
             _apply_blend_mode(layer, blend_mode)
 
         layer.triggerRepaint()
@@ -305,7 +315,9 @@ def apply_pro_layer_style(
         gt = layer.geometryType()
         applied_mode = "single"
 
-        if req_mode == "graduated" and field:
+        if req_mode == "keep":
+            applied_mode = "keep"
+        elif req_mode == "graduated" and field:
             if field not in layer.fields().names():
                 raise ValueError(f"Field '{field}' not found. Available: {layer.fields().names()}")
             renderer = QgsGraduatedSymbolRenderer(field)
@@ -352,8 +364,17 @@ def apply_pro_layer_style(
             layer.setRenderer(QgsSingleSymbolRenderer(sym))
             applied_mode = "outline_only" if outline_only else f"single:{color}"
 
+        eff_opacity = None
         if opacity is not None:
-            layer.setOpacity(max(0.0, min(1.0, float(opacity))))
+            if bool(outline_only) and float(opacity) <= 0.0:
+                eff_opacity = 1.0
+                layer.setOpacity(1.0)
+                notes.append(
+                    "outline_only=True already makes the fill transparent; kept layer opacity at 1.0 so the outline remains visible."
+                )
+            else:
+                eff_opacity = max(0.0, min(1.0, float(opacity)))
+                layer.setOpacity(eff_opacity)
         _apply_blend_mode(layer, blend_mode)
 
         if label_field:
@@ -374,7 +395,7 @@ def apply_pro_layer_style(
             "layer_name": layer.name(),
             "layer_type": "vector",
             "applied_mode": applied_mode,
-            "opacity": opacity,
+            "opacity": eff_opacity,
             "label_field": label_field or None,
             **({"notes": notes} if notes else {}),
         }

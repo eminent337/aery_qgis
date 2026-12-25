@@ -155,6 +155,13 @@ def _sanitize_code(code: str) -> str:
     for pattern in dangerous_patterns:
         if pattern in code:
             raise ValueError(f"Canvas background manipulation blocked: '{pattern}' not allowed. Use proper layers instead.")
+    if "<!DOCTYPE GraphicalModel>" in code or (
+        ".model3" in code and "open(" in code and "QgsProcessingModelAlgorithm" not in code
+    ):
+        raise ValueError(
+            "Do not hand-write .model3 XML in run_qgis_code. Call the dedicated "
+            "export_processing_model tool to generate a valid QGIS .model3 file."
+        )
     return code
 def _build_globals() -> dict[str, Any]:
     """Import every useful QGIS/PyQt6/geo class once and cache."""
@@ -187,7 +194,7 @@ def _build_globals() -> dict[str, Any]:
             "QgsExpressionContext", "QgsExpressionContextUtils", "QgsFeature", "QgsFeatureRequest",
             "QgsField", "QgsFields", "QgsGeometry", "QgsLayerTreeGroup", "QgsLayerTreeLayer",
             "QgsMapLayer", "QgsMapLayerType", "QgsMapSettings", "QgsMapThemeCollection",
-            "QgsMarkerSymbol", "QgsMessageLog", "QgsPalLayerSettings", "QgsPoint", "QgsPointCloudLayer",
+            "QgsMarkerSymbol", "QgsMessageLog", "QgsPainting", "QgsPalLayerSettings", "QgsPoint", "QgsPointCloudLayer",
             "QgsPointXY", "QgsProcessing", "QgsProcessingContext", "QgsProcessingException",
             "QgsProcessingFeedback", "QgsProcessingParameterRasterDestination", "QgsProcessingUtils",
             "QgsProject", "QgsRasterBandStats", "QgsRasterLayer",
@@ -259,6 +266,7 @@ def _build_globals() -> dict[str, Any]:
     # ── Processing ──
     try:
         import processing
+        _install_processing_step_recorder(processing)
         g["processing"] = processing
     except ImportError:
         g["processing"] = None
@@ -483,6 +491,28 @@ def clear_recorded_processing_steps() -> None:
     _SESSION_PROCESSING_STEPS.clear()
 
 
+def _install_processing_step_recorder(processing_mod: Any) -> None:
+    """Idempotently wrap ``processing.run`` so steps run in ``run_qgis_code`` are recorded for ``.model3`` export."""
+    if processing_mod is None:
+        return
+    orig_run = getattr(processing_mod, "run", None)
+    if not callable(orig_run) or getattr(orig_run, "_aery_recording_wrapped", False):
+        return
+
+    def _wrapped_run(alg_or_name, parameters=None, *args, **kwargs):
+        res = orig_run(alg_or_name, parameters, *args, **kwargs)
+        try:
+            alg_id = alg_or_name.id() if hasattr(alg_or_name, "id") and callable(alg_or_name.id) else str(alg_or_name)
+            if isinstance(parameters, dict):
+                record_processing_step(alg_id, parameters, res if isinstance(res, dict) else None)
+        except Exception:
+            pass
+        return res
+
+    _wrapped_run._aery_recording_wrapped = True  # type: ignore[attr-defined]
+    processing_mod.run = _wrapped_run
+
+
 def _ensure_safe_gdal_supported_rasters() -> None:
     """Pre-populate QGIS GdalUtils raster format caches while skipping broken optional drivers.
 
@@ -671,7 +701,12 @@ def _prepare_gdal_processing_params(algorithm: str, alg, parameters: dict, ctx, 
                 elif isinstance(reproj_res, dict) and reproj_res.get("OUTPUT") is not None:
                     params["MASK"] = reproj_res["OUTPUT"]
 
-    # 2b) Guard: set proper meters-per-degree SCALE on geographic DEMs for GDAL terrain tools.
+    # 2b) Guard: map gdal:hillshade alias ELEV->ALTITUDE and set proper meters-per-degree SCALE on geographic DEMs.
+    if alg_low == "gdal:hillshade" and "ELEV" in params:
+        elev_val = params.pop("ELEV")
+        if params.get("ALTITUDE") in (None, ""):
+            params["ALTITUDE"] = elev_val
+
     _terrain_algs = (
         "gdal:slope",
         "gdal:hillshade",
@@ -688,6 +723,50 @@ def _prepare_gdal_processing_params(algorithm: str, alg, parameters: dict, ctx, 
         and params.get("SCALE") in (None, "", 1, 1.0)
     ):
         params["SCALE"] = 111120.0
+
+    # 2c) Sanitize OPTIONS / CREATION_OPTIONS so CLI flags (e.g. '-z 5.0') are never passed to GDAL '-co'.
+    _co_re = _re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+    _hs_flag_re = _re.compile(r"^-(z|alt|az|s)\s+([-+]?\d+(?:\.\d+)?)$", _re.IGNORECASE)
+    _hs_flag_map = {
+        "z": "Z_FACTOR",
+        "alt": "ALTITUDE",
+        "az": "AZIMUTH",
+        "s": "SCALE",
+    }
+    _can_extra = alg is None or alg.parameterDefinition("EXTRA") is not None
+    for _opt_key in ("OPTIONS", "CREATION_OPTIONS"):
+        _raw_opt = params.get(_opt_key)
+        if not isinstance(_raw_opt, str) or not _raw_opt.strip():
+            continue
+        _valid_co: list[str] = []
+        _extra_tokens: list[str] = []
+        for _seg in _raw_opt.split("|"):
+            _s = _seg.strip()
+            if not _s:
+                continue
+            if _co_re.match(_s):
+                _valid_co.append(_s)
+                continue
+            if alg_low == "gdal:hillshade":
+                _hm = _hs_flag_re.match(_s)
+                if _hm:
+                    _param_key = _hs_flag_map[_hm.group(1).lower()]
+                    if params.get(_param_key) in (None, ""):
+                        params[_param_key] = float(_hm.group(2))
+                    continue
+                if _s.lower() == "-compute_edges":
+                    params["COMPUTE_EDGES"] = True
+                    continue
+            if _s.startswith("-") and _can_extra:
+                _extra_tokens.append(_s)
+        params[_opt_key] = "|".join(_valid_co)
+        if _extra_tokens:
+            _existing_extra = str(params.get("EXTRA") or "").strip()
+            _cur_parts = _existing_extra.split() if _existing_extra else []
+            for _tok in _extra_tokens:
+                if _tok not in _existing_extra:
+                    _cur_parts.append(_tok)
+            params["EXTRA"] = " ".join(_cur_parts).strip()
 
     # 3) Ensure GDAL raster destinations always point to a real .tif path with an existing parent dir.
     is_gdal_raster_out = alg_id.lower() == "gdal:cliprasterbymasklayer"
@@ -732,6 +811,17 @@ def _prepare_gdal_processing_params(algorithm: str, alg, parameters: dict, ctx, 
     return params
 
 
+def _is_deleted_sip(obj: Any) -> bool:
+    """Return True if *obj* is a PyQt/SIP C++ wrapper whose underlying object was deleted."""
+    try:
+        from qgis.PyQt import sip
+        return bool(sip.isdeleted(obj))
+    except TypeError:
+        return False
+    except Exception:
+        return False
+
+
 class QGISCodeExecutor(QObject):
     """Executes Python code in QGIS's main thread safely.
 
@@ -744,6 +834,7 @@ class QGISCodeExecutor(QObject):
         self.iface = iface
         self.audit_dir = audit_dir
         self.run_id = str(uuid.uuid4())
+        self._user_vars: dict[str, Any] = {}
         # Dual-queue: priority deque for interactive / blocking requests;
         # normal queue for fire-and-forget run_code calls.
         self._priority_queue: deque = deque()
@@ -897,7 +988,13 @@ class QGISCodeExecutor(QObject):
                             g["processing"].run = (
                                 lambda alg, params, feedback=None, context=None, is_child_algorithm=False:
                                 self._run_processing_async(
-                                    alg, params, feedback, context, req_id=req_id, result_queue=result_queue
+                                    alg,
+                                    params,
+                                    feedback,
+                                    context,
+                                    req_id=req_id,
+                                    result_queue=result_queue,
+                                    is_child_algorithm=is_child_algorithm,
                                 )
                             )
                         try:
@@ -919,6 +1016,12 @@ class QGISCodeExecutor(QObject):
                             # comprehensions, lambdas, and nested functions can see top-level
                             # variables (avoids Python's two-dict exec scoping NameError).
                             exec_ns: dict[str, Any] = dict(g)
+                            for _uv_k in list(self._user_vars.keys()):
+                                _uv_v = self._user_vars[_uv_k]
+                                if _is_deleted_sip(_uv_v):
+                                    self._user_vars.pop(_uv_k, None)
+                                else:
+                                    exec_ns[_uv_k] = _uv_v
                             exec_ns.update({
                                 "iface": self.iface,
                                 "project_dir": project_dir,
@@ -947,6 +1050,22 @@ class QGISCodeExecutor(QObject):
                                 pass
                             try:
                                 exec(code, exec_ns, exec_ns)
+                                import types as _types_mod
+                                for _uk, _uv in exec_ns.items():
+                                    if (
+                                        _uk in g
+                                        or _uk in ("iface", "project_dir", "result")
+                                        or _uk.startswith("_")
+                                        or isinstance(_uv, _types_mod.ModuleType)
+                                        or _is_deleted_sip(_uv)
+                                    ):
+                                        continue
+                                    # Refresh insertion order so most recent 64 vars survive.
+                                    self._user_vars.pop(_uk, None)
+                                    self._user_vars[_uk] = _uv
+                                if len(self._user_vars) > 64:
+                                    for _old_k in list(self._user_vars.keys())[:-64]:
+                                        self._user_vars.pop(_old_k, None)
                             finally:
                                 try:
                                     _p = QgsProject.instance()
@@ -1024,7 +1143,16 @@ class QGISCodeExecutor(QObject):
         return res.get("output", {})
 
 
-    def _run_processing_async(self, algorithm, parameters, feedback=None, context=None, req_id=None, result_queue=None):
+    def _run_processing_async(
+        self,
+        algorithm,
+        parameters,
+        feedback=None,
+        context=None,
+        req_id=None,
+        result_queue=None,
+        is_child_algorithm: bool = False,
+    ):
         """Run a processing algorithm via QgsProcessingAlgRunnerTask in the
         background thread pool while pumping the Qt event loop so the UI
         stays responsive. Falls back to synchronous processing.run() if the
@@ -1159,6 +1287,43 @@ class QGISCodeExecutor(QObject):
                         f"Algorithm '{algorithm}' reported success but output file was not created: "
                         f"{out_val}. Log: {_format_processing_failure(algorithm, feedback=fb, results=results)}"
                     )
+            if alg is not None and not is_child_algorithm:
+                try:
+                    from qgis.core import (
+                        QgsMapLayer,
+                        QgsProcessingOutputMapLayer,
+                        QgsProcessingOutputMultipleLayers,
+                        QgsProcessingOutputPointCloudLayer,
+                        QgsProcessingOutputRasterLayer,
+                        QgsProcessingOutputVectorLayer,
+                    )
+                    _single_out_types = (
+                        QgsProcessingOutputVectorLayer,
+                        QgsProcessingOutputRasterLayer,
+                        QgsProcessingOutputPointCloudLayer,
+                        QgsProcessingOutputMapLayer,
+                    )
+                    for _out_def in alg.outputDefinitions():
+                        _oname = _out_def.name()
+                        if _oname not in results:
+                            continue
+                        _oval = results[_oname]
+                        if isinstance(_out_def, _single_out_types):
+                            if isinstance(_oval, str) and not isinstance(_oval, QgsMapLayer):
+                                _taken = ctx.takeResultLayer(_oval)
+                                if _taken is not None:
+                                    results[_oname] = _taken
+                        elif isinstance(_out_def, QgsProcessingOutputMultipleLayers) and isinstance(_oval, list):
+                            _resolved_list = []
+                            for _item in _oval:
+                                if isinstance(_item, str) and not isinstance(_item, QgsMapLayer):
+                                    _taken = ctx.takeResultLayer(_item)
+                                    _resolved_list.append(_taken if _taken is not None else _item)
+                                else:
+                                    _resolved_list.append(_item)
+                            results[_oname] = _resolved_list
+                except Exception:
+                    pass
             try:
                 record_processing_step(algorithm, parameters, results)
             except Exception:

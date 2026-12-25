@@ -3334,3 +3334,281 @@ def test_qgis_first_vs_gee_tool_routing_schemas():
     prompt = build_system_prompt()
     assert len(prompt) < 6000, f"System prompt exceeded 6000 chars: {len(prompt)}"
     assert "never silently clip" in prompt.lower()
+
+
+def test_qgis4_blend_mode_gdal_options_and_keep_style_fixes(tmp_path):
+    """Regression test for Mallam session errors: gdal OPTIONS, ELEV alias, mode='keep', blendMode rewrite, and classifier."""
+    import asyncio
+    import numpy as np
+    from osgeo import gdal, osr
+    from PyQt6.QtGui import QPainter
+    from qgis.core import QgsProject, QgsRasterLayer
+    from aery_plugin.error_classifier import classify
+    from aery_plugin.prompts import build_system_prompt
+    from aery_plugin.qgis_executor import _build_globals, _prepare_gdal_processing_params
+    from aery_plugin.tool_pro_gis import apply_pro_layer_style
+    from aery_plugin.tools import ToolRegistry
+
+    # 1) gdal:hillshade OPTIONS sanitizer & ELEV -> ALTITUDE alias
+    dem_path = str(tmp_path / "mallam_dem.tif")
+    drv = gdal.GetDriverByName("GTiff")
+    ds = drv.Create(dem_path, 16, 16, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform((-0.30, 0.0003, 0.0, 5.58, 0.0, -0.0003))
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(4326)
+    ds.SetProjection(srs.ExportToWkt())
+    arr = np.linspace(5.0, 75.0, 16 * 16, dtype=np.float32).reshape(16, 16)
+    ds.GetRasterBand(1).WriteArray(arr)
+    ds = None
+
+    proj = QgsProject.instance()
+    dem = QgsRasterLayer(dem_path, "Mallam Test DEM", "gdal")
+    assert dem.isValid()
+    proj.addMapLayer(dem)
+    try:
+        out_params = _prepare_gdal_processing_params(
+            "gdal:hillshade",
+            None,
+            {
+                "INPUT": "Mallam Test DEM",
+                "ELEV": 45,
+                "OPTIONS": "COMPRESS=LZW|-z 5.0",
+                "OUTPUT": str(tmp_path / "hs.tif"),
+            },
+            None,
+            None,
+        )
+        assert out_params["OPTIONS"] == "COMPRESS=LZW"
+        assert out_params["ALTITUDE"] == 45
+        assert "ELEV" not in out_params
+        assert out_params["Z_FACTOR"] == 5.0
+        assert out_params["SCALE"] == 111120.0
+
+        # 2) apply_pro_layer_style(..., mode='keep') preserves existing custom ramp while updating opacity/blend_mode
+        styled = apply_pro_layer_style("Mallam Test DEM", mode="pseudocolor", colormap="rdylgn", min_val=10.0, max_val=70.0)
+        assert styled["success"] is True
+        items_before = [
+            (it.value, it.color.name())
+            for it in dem.renderer().shader().rasterShaderFunction().colorRampItemList()
+        ]
+        kept = apply_pro_layer_style("Mallam Test DEM", mode="keep", opacity=0.65, blend_mode="multiply")
+        assert kept["success"] is True and kept["applied_mode"] == "keep"
+        items_after = [
+            (it.value, it.color.name())
+            for it in dem.renderer().shader().rasterShaderFunction().colorRampItemList()
+        ]
+        assert items_after == items_before
+        assert abs(dem.renderer().opacity() - 0.65) < 1e-6
+        assert dem.blendMode() == QPainter.CompositionMode.CompositionMode_Multiply
+
+        # _execute_set_layer_style auto-injects mode='keep' when only opacity/blend_mode are passed
+        captured = {}
+        reg = ToolRegistry(executor=None, iface=None, agent=None)
+
+        async def _fake_exec(args):
+            captured["code"] = args["code"]
+            return "ok"
+
+        reg._execute_qgis_code = _fake_exec
+        asyncio.run(reg._execute_set_layer_style({"layer_name": "Mallam Test DEM", "opacity": 0.5, "blend_mode": "normal"}))
+        assert '"mode": "keep"' in captured["code"] or '\\"mode\\": \\"keep\\"' in captured["code"]
+
+        # 3) _normalize_qgis4_code rewrites CompositionMode_Normal and setBlendMode(Qgis.BlendMode.*)
+        raw_code = (
+            "dem.setBlendMode(QPainter.CompositionMode.CompositionMode_Normal)\n"
+            "hill.setBlendMode(Qgis.BlendMode.Multiply)\n"
+        )
+        norm = ToolRegistry._normalize_qgis4_code(raw_code)
+        assert "CompositionMode_SourceOver" in norm
+        assert "CompositionMode_Normal" not in norm
+        assert "QgsPainting.getCompositionMode(Qgis.BlendMode.Multiply)" in norm
+
+        g = _build_globals()
+        assert "QgsPainting" in g
+        dem.setBlendMode(g["QgsPainting"].getCompositionMode(g["Qgis"].BlendMode.Normal))
+        assert dem.blendMode() == QPainter.CompositionMode.CompositionMode_SourceOver
+        dem.setBlendMode(g["QgsPainting"].getCompositionMode(g["Qgis"].BlendMode.Multiply))
+        assert dem.blendMode() == QPainter.CompositionMode.CompositionMode_Multiply
+    finally:
+        proj.removeMapLayer(dem.id())
+
+    # 4) error_classifier covers all 4 new failure patterns
+    assert classify(RuntimeError("QgsMapLayer.setBlendMode(): argument 1 has unexpected type 'BlendMode'"))["category"] == "blend_mode_type_mismatch"
+    assert classify(AttributeError("type object 'CompositionMode' has no attribute 'CompositionMode_Normal'"))["category"] == "composition_mode_normal"
+    assert classify(AttributeError("'QgsSingleBandPseudoColorRenderer' object has no attribute 'className'"))["category"] == "renderer_classname_missing"
+    assert classify(RuntimeError("ERROR 1: Unexpected exception: Too few arguments for '-co'. Usage: gdaldem"))["category"] == "gdal_co_options_misuse"
+
+    # 5) System prompt includes create_hillshade_layer and stays < 6000 chars
+    prompt = build_system_prompt()
+    assert "create_hillshade_layer" in prompt
+    assert len(prompt) < 6000, f"System prompt exceeded 6000 chars: {len(prompt)}"
+
+
+def test_project1_audit_fixes_outline_opacity_model3_recording_and_processing_import(tmp_path):
+    """Regression test for Project 1 audit: outline_only+opacity=0, processing.run recording, fake .model3 guard, Processing import rewrite."""
+    import types
+    import pytest
+    from qgis.core import QgsFeature, QgsGeometry, QgsProcessingModelAlgorithm, QgsProject, QgsVectorLayer
+    from aery_plugin.error_classifier import classify
+    from aery_plugin.prompts import build_system_prompt
+    from aery_plugin.qgis_executor import (
+        _install_processing_step_recorder,
+        _sanitize_code,
+        clear_recorded_processing_steps,
+        get_recorded_processing_steps,
+    )
+    from aery_plugin.tool_pro_gis import apply_pro_layer_style, export_qgis_model3
+    from aery_plugin.tools import ToolRegistry
+
+    # 1) outline_only=True with opacity=0 keeps layer opacity at 1.0 so outline remains visible
+    proj = QgsProject.instance()
+    vl = QgsVectorLayer("Polygon?crs=EPSG:4326", "District Outline Test", "memory")
+    assert vl.isValid()
+    feat = QgsFeature()
+    feat.setGeometry(QgsGeometry.fromWkt("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"))
+    vl.dataProvider().addFeatures([feat])
+    proj.addMapLayer(vl)
+    try:
+        res = apply_pro_layer_style("District Outline Test", outline_only=True, opacity=0)
+        assert res["success"] is True
+        assert res["opacity"] == 1.0
+        assert abs(vl.opacity() - 1.0) < 1e-6
+        assert any("outline_only=True" in n for n in res.get("notes", []))
+    finally:
+        proj.removeMapLayer(vl.id())
+
+    # 2) _install_processing_step_recorder wraps processing.run idempotently and feeds valid .model3 export
+    clear_recorded_processing_steps()
+    try:
+        fake_mod = types.SimpleNamespace(run=lambda alg, params, *a, **kw: {"OUTPUT": "/tmp/buf.gpkg"})
+        _install_processing_step_recorder(fake_mod)
+        wrapped_once = fake_mod.run
+        _install_processing_step_recorder(fake_mod)
+        assert fake_mod.run is wrapped_once
+        fake_mod.run("native:buffer", {"INPUT": "district", "DISTANCE": 500.0, "OUTPUT": "/tmp/buf.gpkg"})
+        steps = get_recorded_processing_steps()
+        assert len(steps) == 1
+        assert steps[0]["algorithm_id"] == "native:buffer"
+
+        model_path = str(tmp_path / "recorded_workflow.model3")
+        exp = export_qgis_model3("Recorded Solar Test", output_path=model_path)
+        assert exp["success"] is True and exp["step_count"] == 1
+        loaded = QgsProcessingModelAlgorithm()
+        assert loaded.fromFile(model_path) is True
+    finally:
+        clear_recorded_processing_steps()
+
+    # 3) _sanitize_code blocks hand-written fake .model3 XML stubs
+    with pytest.raises(ValueError, match="export_processing_model"):
+        _sanitize_code('xml = "<!DOCTYPE GraphicalModel><model></model>"')
+    with pytest.raises(ValueError, match="export_processing_model"):
+        _sanitize_code('with open("solar.model3", "w") as f: f.write("<model/>")')
+    assert "QgsProcessingModelAlgorithm" in _sanitize_code(
+        'm = QgsProcessingModelAlgorithm("ok"); m.toFile("ok.model3")'
+    )
+
+    # 4) _normalize_qgis4_code rewrites `from qgis.core import ..., Processing`
+    norm = ToolRegistry._normalize_qgis4_code("from qgis.core import QgsProject, Processing")
+    assert norm == "from qgis.core import QgsProject\nimport processing"
+    both = ToolRegistry._normalize_qgis4_code("from qgis.core import QgsProject, Qgs3DMapCanvas, Processing")
+    assert both == "from qgis.core import QgsProject\nfrom qgis._3d import Qgs3DMapCanvas\nimport processing"
+
+    # 5) error_classifier covers Processing import from qgis.core
+    err = classify(ImportError("cannot import name 'Processing' from 'qgis.core'"))
+    assert err["category"] == "processing_import_from_core"
+
+    # 6) System prompt remains < 6000 chars
+    prompt = build_system_prompt()
+    assert len(prompt) < 6000, f"System prompt exceeded 6000 chars: {len(prompt)}"
+
+
+def test_run2_fixes_async_memory_layers_multiline_imports_and_session_vars():
+    """Regression test for Project 1 Run 2: takeResultLayer ownership, AST multiline import rewrite, session vars, classifier."""
+    import queue
+    from qgis.core import QgsFeature, QgsGeometry, QgsProject, QgsVectorLayer
+    from aery_plugin.error_classifier import classify
+    from aery_plugin.qgis_executor import QGISCodeExecutor
+    from aery_plugin.tools import ToolRegistry
+
+    # 1) _run_processing_async transfers ownership of memory:/TEMPORARY_OUTPUT layers and chains cleanly
+    proj = QgsProject.instance()
+    vl = QgsVectorLayer("Polygon?crs=EPSG:4326", "Run2 District", "memory")
+    assert vl.isValid()
+    feat = QgsFeature()
+    feat.setGeometry(QgsGeometry.fromWkt("POLYGON((0 5.8, 0.1 5.8, 0.1 5.9, 0 5.9, 0 5.8))"))
+    vl.dataProvider().addFeatures([feat])
+    proj.addMapLayer(vl)
+    added_ids = [vl.id()]
+    try:
+        ex = QGISCodeExecutor(iface=None)
+        res1 = ex._run_processing_async(
+            "native:reprojectlayer",
+            {"INPUT": vl, "TARGET_CRS": "EPSG:32630", "OUTPUT": "memory:district_32630"},
+        )
+        reproj = res1["OUTPUT"]
+        assert isinstance(reproj, QgsVectorLayer), f"Expected QgsVectorLayer, got {type(reproj)}: {reproj!r}"
+        assert reproj.isValid() and reproj.crs().authid() == "EPSG:32630"
+        reproj.setName("District UTM Renamed")
+        proj.addMapLayer(reproj)
+        added_ids.append(reproj.id())
+
+        # Chain memory layer directly into downstream native:buffer
+        res2 = ex._run_processing_async(
+            "native:buffer",
+            {"INPUT": reproj, "DISTANCE": 500.0, "DISSOLVE": True, "OUTPUT": "memory:buf_32630"},
+        )
+        buf = res2["OUTPUT"]
+        assert isinstance(buf, QgsVectorLayer), f"Expected QgsVectorLayer, got {type(buf)}: {buf!r}"
+        assert buf.isValid() and buf.featureCount() == 1
+        buf.setName("Buffer UTM Renamed")
+        proj.addMapLayer(buf)
+        added_ids.append(buf.id())
+
+        # 2) Sequential executor runs persist safe user vars across calls while keeping `result` fresh
+        rq1: queue.Queue = queue.Queue()
+        ex._normal_queue.put(("r1", "osm_data = {'elements': [1, 2, 3]}\nres = {'OUTPUT': 'ok'}\nresult = 42", rq1, {}))
+        ex._process_queue()
+        resp1 = rq1.get(timeout=5)
+        assert resp1["success"] is True and resp1["result"] == 42
+
+        rq2: queue.Queue = queue.Queue()
+        ex._normal_queue.put(("r2", "out = (len(osm_data['elements']), res['OUTPUT'], result)\nresult = out", rq2, {}))
+        ex._process_queue()
+        resp2 = rq2.get(timeout=5)
+        assert resp2["success"] is True and resp2["result"] == (3, "ok", None)
+
+        # Deleted SIP wrapper is skipped & pruned cleanly on next call
+        tmp_lyr = QgsVectorLayer("Point?crs=EPSG:4326", "Ephemeral", "memory")
+        proj.addMapLayer(tmp_lyr)
+        rq3: queue.Queue = queue.Queue()
+        ex._normal_queue.put(("r3", "gone_lyr = QgsProject.instance().mapLayersByName('Ephemeral')[0]", rq3, {}))
+        ex._process_queue()
+        assert rq3.get(timeout=5)["success"] is True
+        proj.removeMapLayer(tmp_lyr.id())
+        rq4: queue.Queue = queue.Queue()
+        ex._normal_queue.put(("r4", "result = 'gone_lyr' in globals()", rq4, {}))
+        ex._process_queue()
+        resp4 = rq4.get(timeout=5)
+        assert resp4["success"] is True and resp4["result"] is False
+    finally:
+        for lid in added_ids:
+            if proj.mapLayer(lid) is not None:
+                proj.removeMapLayer(lid)
+
+    # 3) _normalize_qgis4_code handles multiline imports, lowercase processing, and QWKB
+    raw = (
+        "from qgis.core import (\n"
+        "    QgsProject, QgsVectorLayer, processing, QWKB\n"
+        ")\n"
+        "gt = QWKB.PolygonGeometry\n"
+    )
+    norm = ToolRegistry._normalize_qgis4_code(raw)
+    assert "from qgis.core import QgsProject, QgsVectorLayer, QgsWkbTypes" in norm
+    assert "import processing" in norm
+    assert "gt = QgsWkbTypes.PolygonGeometry" in norm
+    assert "QWKB" not in norm
+
+    # 4) error_classifier matches QWKB, lowercase processing, and mapLayerFromString errors
+    assert classify(ImportError("cannot import name 'processing' from 'qgis.core'"))["category"] == "processing_import_from_core"
+    assert classify(ImportError("cannot import name 'QWKB' from 'qgis.core'"))["category"] == "qwkb_import_error"
+    assert classify(TypeError("QgsProcessingUtils.mapLayerFromString(): not enough arguments"))["category"] == "maplayerfromstring_args"

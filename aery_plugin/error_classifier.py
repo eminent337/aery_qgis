@@ -41,6 +41,26 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
         "A layer object was deleted (often by removeChildNode/project.clear). Re-fetch layers via QgsProject.instance().mapLayers() and use the dedicated reorder_layers / remove_layer tools instead of project.clear().",
     ),
     (
+        "renderer_classname_missing",
+        re.compile(r".*Renderer.*has no attribute 'className'.*", re.I),
+        "QGIS raster/vector renderers have no .className() attribute. Use renderer.type() or type(renderer).__name__.",
+    ),
+    (
+        "blend_mode_type_mismatch",
+        re.compile(r".*setBlendMode.*unexpected type.*BlendMode.*", re.I),
+        "QgsMapLayer.setBlendMode() requires QPainter.CompositionMode (or QgsPainting.getCompositionMode(Qgis.BlendMode.X)), not Qgis.BlendMode directly. Prefer set_layer_style(layer_name=..., blend_mode='multiply'/'normal').",
+    ),
+    (
+        "composition_mode_normal",
+        re.compile(r".*CompositionMode.*has no attribute 'CompositionMode_Normal'.*", re.I),
+        "QPainter.CompositionMode has no 'CompositionMode_Normal'. Use QPainter.CompositionMode.CompositionMode_SourceOver, or prefer set_layer_style(layer_name=..., blend_mode='normal').",
+    ),
+    (
+        "gdal_co_options_misuse",
+        re.compile(r".*(?:Too few arguments for '-co'|Unknown option name '-co'|gdaldem.*-co).*", re.I),
+        "GDAL OPTIONS is strictly for KEY=VALUE creation options (e.g. COMPRESS=LZW|TILED=YES), not CLI flags like '-z 5.0'. Use dedicated parameters (Z_FACTOR, ALTITUDE, AZIMUTH, SCALE) or create_hillshade_layer.",
+    ),
+    (
         "attribute_error",
         re.compile(r"^AttributeError:\s+'([^']+)'\s+object\s+has\s+no\s+attribute\s+'([^']+)'"),
         "Object {0} has no attribute '{1}'. If this is a string holding a layer "
@@ -74,6 +94,21 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
             re.I,
         ),
         "In QGIS 4, 3D map/terrain classes (Qgs3DMapCanvas, Qgs3DMapSettings, QgsDemTerrainSettings, QgsCameraPose, etc.) live in 'qgis._3d', not 'qgis.gui' or 'qgis.core'. Use 'from qgis._3d import Qgs3DMapCanvas, Qgs3DMapSettings, QgsDemTerrainSettings'.",
+    ),
+    (
+        "processing_import_from_core",
+        re.compile(r".*cannot import name '[Pp]rocessing' from 'qgis\.core'.*", re.I),
+        "Processing is not in 'qgis.core'. Use 'import processing' (already available in globals) or call run_processing_algorithm.",
+    ),
+    (
+        "qwkb_import_error",
+        re.compile(r".*cannot import name 'QWKB' from 'qgis\.core'.*", re.I),
+        "Use 'QgsWkbTypes' instead of 'QWKB' in qgis.core.",
+    ),
+    (
+        "maplayerfromstring_args",
+        re.compile(r".*QgsProcessingUtils\.mapLayerFromString.*not enough arguments.*", re.I),
+        "QgsProcessingUtils.mapLayerFromString(layer_str, context) requires a QgsProcessingContext as the second argument. Note processing.run() already returns live QgsMapLayer objects for memory:/TEMPORARY_OUTPUT.",
     ),
     (
         "import_error",

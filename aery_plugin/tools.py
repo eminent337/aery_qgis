@@ -319,7 +319,7 @@ class ToolRegistry:
     def _register_core_tools(self) -> None:
         self.register({
             "name": "run_qgis_code",
-            "description": "Execute Python code inside QGIS. Full access to qgis.core, processing, iface, PyQt6. Store result in `result` variable.",
+            "description": "Execute Python code inside QGIS. Full access to qgis.core, processing, iface, PyQt6. processing.run(..., {'OUTPUT': 'memory:...'}) returns live QgsMapLayer objects. Use QgsWkbTypes (not QWKB). Store result in `result` variable.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -534,13 +534,14 @@ class ToolRegistry:
                 "Rasters: pseudocolor ramps (terrain, viridis, turbo, rdylgn, blues, reds, spectral, magma, gray), "
                 "auto min/max stats, opacity, blend_mode (normal/multiply/overlay/screen). "
                 "Vectors: single fill, outline_only=True (hollow boundaries), graduated/categorized by field, "
-                "opacity, and optional label_field."
+                "opacity, and optional label_field. "
+                "Passing only opacity/blend_mode (or mode='keep') preserves the existing renderer without replacing ramps/symbols."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "layer_name": {"type": "string", "description": "Layer name or ID."},
-                    "mode": {"type": "string", "enum": ["auto", "single", "pseudocolor", "gray", "graduated", "categorized"], "default": "auto"},
+                    "mode": {"type": "string", "enum": ["auto", "keep", "single", "pseudocolor", "gray", "graduated", "categorized"], "default": "auto"},
                     "color": {"type": "string", "default": "#19868f"},
                     "outline_only": {"type": "boolean", "default": False},
                     "outline_color": {"type": "string", "default": ""},
@@ -656,30 +657,94 @@ class ToolRegistry:
 
     @staticmethod
     def _normalize_qgis4_code(code: str) -> str:
+        import ast as _ast
         import re as _re
         if not code:
             return code
-        out = []
-        _imp_re = _re.compile(r"^(\s*)from\s+qgis\.(gui|core)\s+import\s+([^\(#]+)$")
+        _blend_re = _re.compile(r"\.setBlendMode\(\s*(Qgis\.BlendMode\.[A-Za-z0-9_]+)\s*\)")
+        _qwkb_re = _re.compile(r"\bQWKB\b")
+        lines = []
         for line in code.splitlines():
             stripped = line.strip()
             if "QgsMapCanvas.instance()" in stripped:
                 line = line.replace("QgsMapCanvas.instance()", "iface.mapCanvas()")
             if stripped.startswith("QgsProject.instance().triggerRepaint()"):
                 line = "iface.mapCanvas().refresh()"
-            m = _imp_re.match(line)
-            if m:
-                indent, mod, raw_items = m.groups()
-                items = [part.strip() for part in raw_items.split(",") if part.strip()]
-                moved = [it for it in items if it.split(" as ")[0].strip() in ToolRegistry._QGIS_3D_ONLY_SYMBOLS]
-                if moved:
-                    kept = [it for it in items if it not in moved]
-                    if kept:
-                        out.append(f"{indent}from qgis.{mod} import {', '.join(kept)}")
-                    out.append(f"{indent}from qgis._3d import {', '.join(moved)}")
+            if "CompositionMode_Normal" in line:
+                line = line.replace("CompositionMode_Normal", "CompositionMode_SourceOver")
+            if ".setBlendMode(" in line and "Qgis.BlendMode." in line:
+                line = _blend_re.sub(r".setBlendMode(QgsPainting.getCompositionMode(\1))", line)
+            lines.append(line)
+        text = "\n".join(lines)
+        if _qwkb_re.search(text):
+            text = _qwkb_re.sub("QgsWkbTypes", text)
+
+        try:
+            tree = _ast.parse(text)
+            src_lines = text.splitlines()
+            import_nodes = [
+                node for node in _ast.walk(tree)
+                if isinstance(node, _ast.ImportFrom)
+                and node.module in ("qgis.core", "qgis.gui")
+                and node.end_lineno is not None
+            ]
+            for node in sorted(import_nodes, key=lambda n: n.lineno, reverse=True):
+                mod_short = node.module.split(".")[-1]
+                first_line = src_lines[node.lineno - 1]
+                indent = first_line[: len(first_line) - len(first_line.lstrip())]
+                kept: list[str] = []
+                moved_3d: list[str] = []
+                proc_imports: list[str] = []
+                changed = False
+                for alias in node.names:
+                    orig = alias.name
+                    as_name = alias.asname
+                    fmt = f"{orig} as {as_name}" if as_name else orig
+                    if orig in ToolRegistry._QGIS_3D_ONLY_SYMBOLS:
+                        moved_3d.append(fmt)
+                        changed = True
+                    elif mod_short == "core" and orig in ("processing", "Processing"):
+                        proc_imports.append(f"import processing as {as_name}" if as_name else "import processing")
+                        changed = True
+                    else:
+                        kept.append(fmt)
+                if not changed:
                     continue
-            out.append(line)
-        return "\n".join(out)
+                repl: list[str] = []
+                if kept:
+                    repl.append(f"{indent}from qgis.{mod_short} import {', '.join(kept)}")
+                if moved_3d:
+                    repl.append(f"{indent}from qgis._3d import {', '.join(moved_3d)}")
+                for pi in proc_imports:
+                    repl.append(f"{indent}{pi}")
+                src_lines[node.lineno - 1 : node.end_lineno] = repl
+            text = "\n".join(src_lines)
+        except SyntaxError:
+            # Fallback to single-line regex normalization if user code has a syntax error.
+            out = []
+            _imp_re = _re.compile(r"^(\s*)from\s+qgis\.(gui|core)\s+import\s+([^\(#]+)$")
+            for line in text.splitlines():
+                m = _imp_re.match(line)
+                if m:
+                    indent, mod, raw_items = m.groups()
+                    items = [part.strip() for part in raw_items.split(",") if part.strip()]
+                    moved = [it for it in items if it.split(" as ")[0].strip() in ToolRegistry._QGIS_3D_ONLY_SYMBOLS]
+                    has_proc = mod == "core" and any(it.split(" as ")[0].strip() in ("processing", "Processing") for it in items)
+                    if moved or has_proc:
+                        kept = [
+                            it for it in items
+                            if it not in moved and not (mod == "core" and it.split(" as ")[0].strip() in ("processing", "Processing"))
+                        ]
+                        if kept:
+                            out.append(f"{indent}from qgis.{mod} import {', '.join(kept)}")
+                        if moved:
+                            out.append(f"{indent}from qgis._3d import {', '.join(moved)}")
+                        if has_proc:
+                            out.append(f"{indent}import processing")
+                        continue
+                out.append(line)
+            text = "\n".join(out)
+        return text
 
     def _build_dry_run_preview(self, code: str) -> dict:
         from aery_plugin.sandbox import check_ast
@@ -1056,6 +1121,18 @@ result = "Visibility toggled"
 
     async def _execute_set_layer_style(self, params: dict) -> str:
         payload = dict(params or {})
+        _keep_triggers = ("opacity", "blend_mode", "label_field")
+        _rebuild_keys = (
+            "colormap", "min_val", "max_val", "discrete", "band",
+            "color", "outline_only", "outline_color", "outline_width",
+            "field", "classes", "method",
+        )
+        if (
+            not str(payload.get("mode") or "").strip()
+            and any(k in payload and payload[k] not in (None, "") for k in _keep_triggers)
+            and not any(k in payload for k in _rebuild_keys)
+        ):
+            payload["mode"] = "keep"
         code = (
             "import json\n"
             "from aery_plugin.tool_pro_gis import apply_pro_layer_style\n"
