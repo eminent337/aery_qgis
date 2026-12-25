@@ -20,6 +20,7 @@ from typing import Any, Callable, Optional
 
 from aery_plugin.logger import logger
 from aery_plugin.tool_eo import register_eo_tools
+from aery_plugin.tool_gee import register_gee_tools
 from aery_plugin.tool_policy import (
     ALWAYS_DESTRUCTIVE_TOOLS,
     CURATED_QGIS_TOOLS,
@@ -112,6 +113,8 @@ class ToolRegistry:
         "search_sentinel1_live_scenes", "search_sentinel2_recent_scenes",
         "compute_satellite_swath_footprint", "convert_geodetic_height",
         "fetch_place_boundary", "geocode_place", "draw_polygon_layer",
+        "run_gee_script", "evaluate_gee_expression", "inspect_gee_pixel",
+        "search_gee_catalog", "export_gee_to_drive", "manage_gee_tasks",
     })
     _context_invalidating_tools = frozenset({
         "run_qgis_code", "run_processing_algorithm", "load_basemap",
@@ -119,12 +122,15 @@ class ToolRegistry:
         "search_sentinel1_live_scenes", "search_sentinel2_recent_scenes",
         "compute_satellite_swath_footprint", "fetch_place_boundary",
         "draw_polygon_layer", "load_layer", "load_cog_layer", "georeference_image",
+        "run_gee_script",
     })
 
     def __init__(self, executor, iface=None, agent=None):
         self.executor = executor
         self.iface = iface
         self._agent = agent
+        self.gee_runtime: Optional[Any] = None
+        self._gee_widget: Optional[Any] = None
         self._tools: dict[str, dict] = {}
         self._project_context_cache: Optional[str] = None
         self._project_context_dirty = True
@@ -138,12 +144,19 @@ class ToolRegistry:
         self._register_processing_discovery()
         self._register_dedicated_tools()
         register_eo_tools(self)
+        register_gee_tools(self)
         register_web_and_image_tools(self)
         self._register_default_hooks()
 
-        # Keep only the curated 39-tool surface active.
+        # Keep only the curated 45-tool surface active.
         self._tools = {k: v for k, v in self._tools.items() if k in CURATED_QGIS_TOOLS}
         self._initialized = True
+
+    def attach_gee_widget(self, widget: Any) -> None:
+        """Share ``GeeRuntime`` and enable live script syncing with the GEE IDE widget."""
+        self._gee_widget = widget
+        if widget is not None and getattr(widget, "runtime", None) is not None:
+            self.gee_runtime = widget.runtime
 
     def _register_default_hooks(self) -> None:
         async def pre_validate(**kwargs):
@@ -529,8 +542,21 @@ class ToolRegistry:
             "execute": self._execute_remove_layer,
         })
         self.register({
+            "name": "reorder_layers",
+            "description": "Move a layer up or down in the layer tree without removing it. Use this to place DEMs beneath vector boundaries, for example.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "layer_name": {"type": "string"},
+                    "direction": {"type": "string", "enum": ["up", "down", "bottom", "top"]},
+                },
+                "required": ["layer_name", "direction"],
+            },
+            "execute": self._execute_reorder_layers,
+        })
+        self.register({
             "name": "run_processing_algorithm",
-            "description": "Run a QGIS processing algorithm by id (e.g. 'native:buffer'). Parameters may reference layers by name or id.",
+            "description": "Run a QGIS processing algorithm by id (e.g. 'native:buffer', 'gdal:cliprasterbymasklayer', 'native:clip'). Parameters may reference layers by name or id. Prefer this over run_qgis_code for standard raster/vector operations. Use processing help to confirm required parameters.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -641,6 +667,7 @@ result = {{"id": layer.id(), "name": layer.name(), "type": "vector" if isinstanc
         code = f"""
 import os
 from qgis.core import QgsProject, QgsVectorLayer, QgsRasterLayer
+from aery_plugin.geospatial_tools import zoom_canvas_to_layer
 p = {repr(path)}
 name = {repr(layer_name)} or os.path.splitext(os.path.basename(p))[0]
 _, ext = os.path.splitext(p.lower())
@@ -648,8 +675,19 @@ layer = QgsVectorLayer(p, name, 'ogr') if ext in ('.gpkg', '.shp', '.geojson', '
 if not layer.isValid():
     raise RuntimeError(f"Failed to load layer from '{{p}}'")
 QgsProject.instance().addMapLayer(layer)
-iface.mapCanvas().refresh()
-result = f"Successfully loaded '{{layer.name()}}' (type={{'vector' if isinstance(layer, QgsVectorLayer) else 'raster'}}, id={{layer.id()}}) into QGIS."
+ltype = 'vector' if isinstance(layer, QgsVectorLayer) else 'raster'
+lcrs = layer.crs().authid() if layer.crs() and layer.crs().isValid() else ''
+lext = layer.extent()
+if lext and lext.isFinite() and lext.width() > 0 and lext.height() > 0:
+    z = zoom_canvas_to_layer(layer, iface, padding=1.1, ensure_visible=True)
+    if z.get("success"):
+        result = f"Successfully loaded '{{layer.name()}}' (type={{ltype}}, id={{layer.id()}}, crs={{lcrs}}, canvas_crs={{z.get('canvas_crs')}}, extent={{z.get('extent')}}) into QGIS."
+    else:
+        iface.mapCanvas().refresh()
+        result = f"Successfully loaded '{{layer.name()}}' (type={{ltype}}, id={{layer.id()}}, crs={{lcrs}}) into QGIS. Zoom warning: {{z.get('error')}}"
+else:
+    iface.mapCanvas().refresh()
+    result = f"Successfully loaded '{{layer.name()}}' (type={{ltype}}, id={{layer.id()}}, crs={{lcrs}}, extent=DEGENERATE) into QGIS. WARNING: extent is invalid (xmin==xmax or ymin==ymax). Clip to a known boundary before use."
 """
         return await self._execute_qgis_code({"code": code})
 
@@ -675,13 +713,23 @@ result = f"Georeferenced successfully: '{{res.get('output_path')}}' ({{res.get('
         layer_name = params["layer_name"]
         code = f"""
 from qgis.core import QgsProject
-layer = next((l for l in QgsProject.instance().mapLayers().values() if l.name() == {repr(layer_name)} or l.id() == {repr(layer_name)}), None)
+from aery_plugin.geospatial_tools import zoom_canvas_to_layer
+q = {repr(layer_name)}.strip()
+layers = list(QgsProject.instance().mapLayers().values())
+layer = next((l for l in layers if l.name() == q or l.id() == q), None)
 if layer is None:
-    raise ValueError("Layer not found.")
-canvas = iface.mapCanvas()
-canvas.setExtent(layer.extent())
-canvas.refresh()
-result = "Zoomed to layer"
+    ql = q.lower()
+    layer = next((l for l in layers if l.name().lower() == ql), None)
+if layer is None:
+    ql = q.lower()
+    layer = next((l for l in layers if ql and ql in l.name().lower()), None)
+if layer is None:
+    available = [l.name() for l in layers]
+    raise ValueError(f"Layer '{{q}}' not found. Available layers: {{available}}")
+z = zoom_canvas_to_layer(layer, iface, padding=1.1)
+if not z.get("success"):
+    raise RuntimeError(z.get("error", "Failed to zoom to layer."))
+result = f"Zoomed to '{{layer.name()}}' (layer_crs={{z.get('layer_crs')}}, canvas_crs={{z.get('canvas_crs')}}, extent={{z.get('extent')}})"
 """
         return await self._execute_qgis_code({"code": code})
 
@@ -692,13 +740,25 @@ result = "Zoomed to layer"
 from qgis.core import QgsRectangle, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsProject
 rect = QgsRectangle({xmin}, {ymin}, {xmax}, {ymax})
 src_crs = QgsCoordinateReferenceSystem({repr(crs)})
-dest_crs = QgsProject.instance().crs()
-if src_crs.isValid() and src_crs != dest_crs:
-    rect = QgsCoordinateTransform(src_crs, dest_crs, QgsProject.instance()).transformBoundingBox(rect)
+proj = QgsProject.instance()
 canvas = iface.mapCanvas()
+dest_crs = canvas.mapSettings().destinationCrs()
+if not dest_crs.isValid() or not dest_crs.authid():
+    dest_crs = proj.crs()
+if not dest_crs.isValid() or not dest_crs.authid():
+    dest_crs = QgsCoordinateReferenceSystem("EPSG:3857")
+    proj.setCrs(dest_crs)
+if src_crs.isValid() and dest_crs.isValid() and src_crs != dest_crs:
+    if src_crs.isGeographic() and dest_crs.authid() == "EPSG:3857":
+        rect = QgsRectangle(rect.xMinimum(), max(-85.05, rect.yMinimum()), rect.xMaximum(), min(85.05, rect.yMaximum()))
+    rect = QgsCoordinateTransform(src_crs, dest_crs, proj).transformBoundingBox(rect)
+canvas.setDestinationCrs(dest_crs)
+canvas.setRenderFlag(True)
 canvas.setExtent(rect)
+if hasattr(canvas, "refreshAllLayers"):
+    canvas.refreshAllLayers()
 canvas.refresh()
-result = "Extent set"
+result = f"Extent set (crs={{dest_crs.authid()}}, extent=[{{rect.xMinimum()}}, {{rect.yMinimum()}}, {{rect.xMaximum()}}, {{rect.yMaximum()}}])"
 """
         return await self._execute_qgis_code({"code": code})
 
@@ -883,6 +943,35 @@ result = "Layer removed"
 """
         return await self._execute_qgis_code({"code": code})
 
+    async def _execute_reorder_layers(self, params: dict) -> str:
+        layer_name = params["layer_name"]
+        direction = params["direction"]
+        code = f"""
+from qgis.core import QgsProject
+project = QgsProject.instance()
+layer = next((l for l in project.mapLayers().values() if l.name() == {repr(layer_name)} or l.id() == {repr(layer_name)}), None)
+if layer is None:
+    raise ValueError("Layer not found.")
+root = project.layerTreeRoot()
+node = root.findLayer(layer.id())
+if node is None:
+    raise ValueError("Layer node not found in tree.")
+parent = node.parent()
+idx = parent.children().index(node)
+if {repr(direction)} == "up" and idx > 0:
+    parent.insertChildNode(idx - 1, parent.takeChild(node))
+elif {repr(direction)} == "down" and idx < len(parent.children()) - 1:
+    parent.insertChildNode(idx + 1, parent.takeChild(node))
+elif {repr(direction)} == "top":
+    parent.insertChildNode(0, parent.takeChild(node))
+elif {repr(direction)} == "bottom":
+    parent.insertChildNode(len(parent.children()) - 1, parent.takeChild(node))
+iface.mapCanvas().refresh()
+result = "Layer reordered"
+"""
+        return await self._execute_qgis_code({"code": code})
+        return await self._execute_qgis_code({"code": code})
+
     async def _execute_run_processing_algorithm(self, params: dict) -> str:
         algorithm = params["algorithm"]
         alg_params = params.get("parameters", {})
@@ -944,15 +1033,72 @@ result = {{"resolved": resolved, "is_memory": is_memory}}
                     logger.warning("Out-of-process execution failed: %s; falling back to in-process.", e)
 
         code = f"""
+import os, re, tempfile, time
 import processing
-from qgis.core import QgsProject, QgsVectorLayer, QgsRasterLayer
+from qgis.core import QgsApplication, QgsProcessingParameterRasterDestination, QgsProject, QgsVectorLayer, QgsRasterLayer
+_alg_id = {repr(algorithm)}
 resolved = {{}}
 for k, v in {repr(alg_params)}.items():
     if isinstance(v, str):
         resolved[k] = next((l for l in QgsProject.instance().mapLayers().values() if l.name() == v or l.id() == v), v)
     else:
         resolved[k] = v
-res = processing.run({repr(algorithm)}, resolved)
+
+# 1) Guard: reject live XYZ/WMS tile streams (e.g. GEE layers) passed into gdal:* algorithms.
+_inp = resolved.get('INPUT')
+if _alg_id.startswith('gdal:') and isinstance(_inp, QgsRasterLayer) and _inp.providerType() == 'wms':
+    raise RuntimeError(
+        f"Layer '{{_inp.name()}}' is a live XYZ/WMS tile stream (provider='wms'), not a local GDAL raster. "
+        "If it came from Google Earth Engine, clip it natively on GEE servers with "
+        "run_gee_script(..., clip_layer=...) using image.clip(roi)."
+    )
+
+# 2) Guard: auto-reproject mismatched MASK vector CRS for gdal:cliprasterbymasklayer.
+if _alg_id == 'gdal:cliprasterbymasklayer':
+    _msk = resolved.get('MASK')
+    if (
+        isinstance(_inp, QgsRasterLayer)
+        and isinstance(_msk, QgsVectorLayer)
+        and _inp.crs().isValid()
+        and _msk.crs().isValid()
+        and _inp.crs() != _msk.crs()
+    ):
+        _reproj_out = os.path.join(tempfile.gettempdir(), f"aery_reproj_mask_{{int(time.time() * 1000)}}.gpkg")
+        _reproj = processing.run(
+            'native:reprojectlayer',
+            {{'INPUT': _msk, 'TARGET_CRS': _inp.crs(), 'OUTPUT': _reproj_out}},
+        )['OUTPUT']
+        resolved['MASK'] = _reproj
+
+# 3) Guard: GDAL raster destination algorithms require a real file path (.tif), not memory:/TEMPORARY_OUTPUT.
+_is_gdal_raster_out = (_alg_id == 'gdal:cliprasterbymasklayer')
+if _alg_id.startswith('gdal:') and not _is_gdal_raster_out:
+    try:
+        _alg_obj = QgsApplication.processingRegistry().algorithmById(_alg_id)
+        if _alg_obj is not None:
+            _out_def = _alg_obj.parameterDefinition('OUTPUT')
+            if isinstance(_out_def, QgsProcessingParameterRasterDestination):
+                _is_gdal_raster_out = True
+    except Exception:
+        pass
+
+if _is_gdal_raster_out:
+    _out_val = resolved.get('OUTPUT')
+    _out_str = str(_out_val).strip() if _out_val is not None else ''
+    _bad_out = (
+        not _out_str
+        or _out_str.upper() == 'TEMPORARY_OUTPUT'
+        or _out_str.lower().startswith('memory:')
+        or not _out_str.lower().endswith(('.tif', '.tiff', '.img', '.vrt', '.gpkg'))
+    )
+    if _bad_out:
+        _proj_file = QgsProject.instance().fileName()
+        _out_dir = os.path.join(os.path.dirname(_proj_file), 'outputs') if _proj_file else tempfile.gettempdir()
+        os.makedirs(_out_dir, exist_ok=True)
+        _slug = re.sub(r'[^a-zA-Z0-9_-]+', '_', _alg_id.split(':')[-1]).strip('_') or 'gdal_out'
+        resolved['OUTPUT'] = os.path.join(_out_dir, f"{{_slug}}_{{int(time.time() * 1000)}}.tif")
+
+res = processing.run(_alg_id, resolved)
 out = {{}}
 for k, v in res.items():
     if hasattr(v, 'id'):
@@ -963,9 +1109,30 @@ for k, v in res.items():
         except Exception:
             pass
         out[k] = v.id()
+    elif isinstance(v, str) and os.path.isfile(v) and v.lower().endswith(('.tif', '.tiff', '.img', '.vrt')):
+        _existing = next((l for l in QgsProject.instance().mapLayers().values() if l.source() == v), None)
+        if _existing is not None:
+            out[k] = {{'path': v, 'layer_name': _existing.name(), 'layer_id': _existing.id()}}
+        else:
+            _lname = os.path.splitext(os.path.basename(v))[0]
+            _rl = QgsRasterLayer(v, _lname, 'gdal')
+            if _rl.isValid():
+                QgsProject.instance().addMapLayer(_rl)
+                out[k] = {{'path': v, 'layer_name': _rl.name(), 'layer_id': _rl.id()}}
+            else:
+                out[k] = v
     else:
         out[k] = str(v)
-QgsProject.instance().refreshEmbeddedLayers()
+try:
+    if hasattr(QgsProject.instance(), 'refreshEmbeddedLayers'):
+        QgsProject.instance().refreshEmbeddedLayers()
+except Exception:
+    pass
+try:
+    if iface is not None and hasattr(iface, 'mapCanvas') and iface.mapCanvas() is not None:
+        iface.mapCanvas().refresh()
+except Exception:
+    pass
 result = f"Algorithm execution complete: {{out}}"
 """
         result = await self._execute_qgis_code({"code": code})

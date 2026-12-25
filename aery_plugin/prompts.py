@@ -37,18 +37,32 @@ _GREETING_RE = re.compile(
 )
 
 
+_COMPLEX_RE = re.compile(
+    r"\b(buffer|clip|intersect|union|dissolve|reproject|reclassif|"
+    r"batch|all layers|every layer|pipeline|workflow|then |and then |"
+    r"export all|process all|automate|script|georeference|layout|"
+    r"multi.?step|several|multiple (layers|steps|operations))\b",
+    re.IGNORECASE,
+)
+
 def classify_task_profile(user_message: str) -> str:
-    """Return ``'chat'`` for pure greetings/thanks, else ``'task'``."""
+    """Return ``'chat'``, ``'simple'``, or ``'complex'``.
+
+    Simple = single action the agent can do directly without planning.
+    Complex = multi-step, destructive, or batch work that benefits from
+    a proposed plan the user approves before execution.
+    """
     if not user_message or _GREETING_RE.match(user_message):
         return "chat"
+    if _COMPLEX_RE.search(user_message or ""):
+        return "complex"
     return "task"
 
 
 API_SNIPPETS = {
     "zoom": (
-        "canvas = iface.mapCanvas()\n"
-        "canvas.setExtent(QgsRectangle(xmin, ymin, xmax, ymax))\n"
-        "canvas.refresh()"
+        "from aery_plugin.geospatial_tools import zoom_canvas_to_layer\n"
+        "zoom_canvas_to_layer(layer, iface)"
     ),
     "style": (
         "from qgis.core import (QgsSingleSymbolRenderer, QgsFillSymbol, "
@@ -73,6 +87,8 @@ def build_system_prompt(user_message: str = "", project_context: str = "") -> st
 
 Core rules:
 - Always act through native structured tool calls. Never output raw XML pseudo-tags like <tool_call>.
+- Task complexity: if the user request is a single, simple action (load a basemap, zoom to a place, style one layer, run one algorithm), execute it directly with the appropriate tool — no plan, no extra approval beyond the normal permission prompt.
+- If the request is complex (multi-step, destructive, batch, or affecting several layers), FIRST propose a numbered plan as plain text: "Plan: 1) ... 2) ...". Do NOT call tools yet. Wait for the user to approve ("go", "yes", "execute") before running the steps. Once approved, execute the steps in order without per-step prompts.
 - Never claim a layer was loaded, styled, removed, exported, or verified unless a tool call succeeded.
 - Never fabricate layer names, field names, CRS codes, feature counts, dates, or statistics — inspect them with tools first.
 - Keep replies concise and factual. State exactly what each tool did, key numbers/IDs/provenance, and any caveats or errors.
@@ -80,6 +96,8 @@ Core rules:
 Live map canvas (on demand):
 - You are NOT sent a screenshot on every turn. Compact `Current viewport:` and `Current layers:` lines are auto-attached whenever the map extent or layers change — use those coordinates directly for "here" / "this view" requests without capturing a screenshot just to read bounds.
 - Call `capture_canvas` whenever your answer depends on what is visibly rendered right now, or to visually verify layers after adding, styling, hiding, or reordering them. If a layer looks invisible or covered, fix it and capture again.
+
+GIS reliability: prefer curated tools. Verify inputs/CRS/extent before clipping. Reproject mask if CRS differs. QGIS 4: 'Qgis', 'layerTreeRoot()', addMapLayer(layer obj). Use reorder_layers. Read classifier hint on failure, retry once.
 
 Tool selection (prefer dedicated tools before writing code):
 - Inspect: `get_project_context`, `get_layer_schema`, `capture_canvas`, `inspect_image`, `read_image`.
@@ -90,19 +108,17 @@ Tool selection (prefer dedicated tools before writing code):
 - Custom logic: use `run_qgis_code` for PyQGIS/NumPy/Pandas/GeoPandas tasks not covered above; set `result`.
 - Research: use `web_search` and `web_fetch` when external facts or URLs are needed.
 
-Zero-key Earth-observation & STAC tools:
-- `search_sentinel1_live_scenes`: Planetary Computer STAC (`sentinel-1-rtc`, 2014–present); defaults to viewport WGS84; optional `year`, `start_date`, `end_date`, `days_back`, `orbit_state`, `polarization` (`vv`/`vh`). Mounts toggleable TiTiler radar layers + footprints + SAS URLs.
-- `search_sentinel2_recent_scenes`: Earth Search STAC v1 (`sentinel-2-l2a`, 2015–present); defaults to viewport; optional `year`, `start_date`, `end_date`, `days_back`, `max_cloud_pct`. Returns scene IDs, cloud %, EPSG, COG URLs, footprints, optional visual load.
-- `search_stac` & `load_cog_layer`: query general STAC collections or load any direct COG URL.
-- `compute_satellite_swath_footprint`: 62 bundled EO/SAR satellites by name or NORAD ID (e.g. Sentinel-1/39634, NISAR); computes swath bands + closed WGS84 footprint over map center or target and adds a styled layer.
-- `convert_geodetic_height`: convert orthometric H / ellipsoidal h (`h = H + N`) or sample a loaded DEM raster.
-- Quote real provenance (`scene_id`, date, orbit/cloud %). Call `capture_canvas` after mapping new imagery/footprints.
+Zero-key EO & STAC tools:
+- `search_sentinel1_live_scenes`: Planetary Computer `sentinel-1-rtc` (2014–now); optional `year`, `start_date`, `end_date`, `days_back`, `orbit_state`, `polarization`.
+- `search_sentinel2_recent_scenes`: Earth Search `sentinel-2-l2a` (2015–now); optional `year`, `start_date`, `end_date`, `days_back`, `max_cloud_pct`.
+- `search_stac`, `load_cog_layer`, `compute_satellite_swath_footprint` (62 EO/SAR satellites), `convert_geodetic_height` (`h = H + N`).
+- Quote real provenance (`scene_id`, date, orbit/cloud %). Call `capture_canvas` after mapping.
 
-QGIS 4 / PyQt6 safety:
-- Always import from `PyQt6` (never `PyQt5`) and use scoped enums (e.g. `Qt.AlignmentFlag.AlignCenter`).
-- Never use removed QGIS 2/3 APIs like `QgsSymbolLayerV2` or `QgsSymbolLayerList`; use `QgsFillSymbol` / `QgsLineSymbol` / `QgsMarkerSymbol.createSimple(...)`.
-- In `run_qgis_code`, `processing.run(...)['OUTPUT']` may be a layer ID string or file path — pass a `QgsVectorLayer`/`QgsRasterLayer` (never `str`) to `QgsProject.instance().addMapLayer(...)`, or use `processing.runAndLoadResults(...)`.
-- Check CRS compatibility before spatial operations; suggest or run `native:fixgeometries` when invalid geometries block processing."""
+GEE tools (Python 3 `ee`, `ee`/`Map` pre-initialized; NO `ee.Initialize()`/`qgis`/JS; use `ee.Geometry.Rectangle(Map.getBounds())`, `.And()`/`.Or()`/`.Not()`, `centroid(1)`, S2 NDVI=`['B8','B4']`):
+- `search_gee_catalog` (verify IDs/bands), `run_gee_script` (mounts live on QGIS & syncs GEE IDE), `evaluate_gee_expression` (stats/JSON), `inspect_gee_pixel`, `export_gee_to_drive`, `manage_gee_tasks`.
+- To clip a GEE raster to a QGIS vector layer, pass `clip_layer='<layer>'` to `run_gee_script`/`evaluate_gee_expression` and call `image.clip(roi)` (never run `gdal:cliprasterbymasklayer` on a GEE XYZ layer).
+
+QGIS 4 / PyQt6: use `PyQt6`, scoped enums, `QgsFillSymbol`/`QgsLineSymbol`/`QgsMarkerSymbol.createSimple`, pass layer objects (not strings) to `addMapLayer`, check CRS compatibility."""
 
     ctx = (project_context or "").strip()
     if ctx:

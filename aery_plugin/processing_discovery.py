@@ -470,99 +470,6 @@ def get_algorithm_parameters(
         return {"error": f"Failed to read algorithm parameters: {e}", "algorithm_id": algorithm_id}
 
 
-def generate_algorithm_tool_defs() -> list[dict]:
-    """
-    Generate individual tool definitions for all registered QGIS Processing algorithms.
-
-    Iterates the QGIS Processing registry and creates a tool definition for
-    each registered algorithm (native, GDAL, GRASS, SAGA, third-party plugins).
-    Each tool def includes a unique name, display name, parameter schema, and
-    the algorithm ID needed for execution.
-
-    Returns a list of tool definition dicts ready for registration.
-    """
-    try:
-        from qgis.core import QgsApplication
-    except ImportError:
-        return []
-
-    registry = QgsApplication.processingRegistry()
-    if registry is None:
-        return []
-
-    try:
-        algorithms = list(registry.algorithms())
-    except Exception:
-        return []
-
-    tools = []
-    for alg in algorithms:
-        try:
-            alg_id = alg.id()
-            safe_name = f"run_{alg_id.replace(':', '_').replace('-', '_').replace('.', '_')}"
-
-            # Build description from algorithm metadata
-            desc_parts = [alg.displayName()]
-            short_desc = alg.shortDescription() or ""
-            if short_desc:
-                desc_parts.append(f": {short_desc}")
-            description = "".join(desc_parts)
-            if len(description) > 500:
-                description = description[:497] + "..."
-
-            # Build parameter schema from QGIS parameter definitions
-            properties = {}
-            required_params = []
-            try:
-                for param in alg.parameterDefinitions():
-                    is_dest = param.isDestination() if hasattr(param, "isDestination") else False
-                    if is_dest:
-                        continue  # Skip outputs - they are handled automatically
-                    param_name = param.name()
-                    if not param_name:
-                        continue
-                    param_desc = param.description() or ""
-                    param_type = _get_parameter_type_name(param)
-                    is_optional = param.isOptional() if hasattr(param, "isOptional") else bool(getattr(param, "flags", lambda: 0)() & getattr(qc.QgsProcessingParameterDefinition, "FlagOptional", 1))
-                    default_val = _safe_value(param.defaultValue()) if hasattr(param, "defaultValue") else None
-                    prop = {
-                        "type": "string",
-                        "description": f"{param_desc} (type: {param_type}){' (optional)' if is_optional else ''}",
-                    }
-                    if default_val is not None:
-                        prop["default"] = str(default_val)
-
-                    # Add enum options if applicable
-                    try:
-                        from qgis.core import QgsProcessingParameterEnum
-                        if isinstance(param, QgsProcessingParameterEnum):
-                            prop["options"] = list(param.options())
-                    except Exception:
-                        pass
-
-                    properties[param_name] = prop
-                    if not is_optional:
-                        required_params.append(param_name)
-            except Exception:
-                pass
-
-            tool_def = {
-                "name": safe_name,
-                "description": description,
-                "algorithm_id": alg_id,
-                "parameters": {
-                    "type": "object",
-                    "properties": properties,
-                    "required": required_params,
-                },
-            }
-            tools.append(tool_def)
-        except Exception:
-            # Skip algorithms that fail to process
-            continue
-
-
-
 def resolve_algorithm_param(
     algorithm_id: str = "",
     param_name: str = "",
@@ -1086,13 +993,31 @@ def chain_processing_algorithms(
         # Execute this step
         try:
             import processing as _processing
-            from qgis.core import QgsProcessingFeedback
+            from qgis.core import QgsProcessingContext, QgsProcessingFeedback, QgsProject
 
             alg = registry.algorithmById(algorithm_id)
             if alg is None:
                 raise ValueError(f"Algorithm '{algorithm_id}' not found in processing registry.")
 
             feedback = QgsProcessingFeedback()
+            ctx = QgsProcessingContext()
+            ctx.setProject(QgsProject.instance())
+            try:
+                ctx.setTransformContext(QgsProject.instance().transformContext())
+            except Exception:
+                pass
+            if isinstance(algorithm_id, str) and algorithm_id.lower().startswith("gdal:"):
+                try:
+                    from aery_plugin.qgis_executor import (
+                        _ensure_safe_gdal_supported_rasters,
+                        _prepare_gdal_processing_params,
+                    )
+                    _ensure_safe_gdal_supported_rasters()
+                    resolved_params = _prepare_gdal_processing_params(
+                        algorithm_id, alg, resolved_params, ctx, feedback
+                    )
+                except ImportError:
+                    pass
             # Default unset destination parameters to temporary outputs, the
             # same way the executor's task runner now does — otherwise
             # 'native:buffer' etc. fail with "Could not create destination
@@ -1103,7 +1028,7 @@ def chain_processing_algorithms(
                         resolved_params[dest.name()] = "TEMPORARY_OUTPUT"
             except Exception:
                 pass
-            raw_result = _processing.run(algorithm_id, resolved_params, feedback=feedback)
+            raw_result = _processing.run(algorithm_id, resolved_params, feedback=feedback, context=ctx)
 
             # Summarize the result for the response, and collect raw resolvable
             # values for later steps' {step_N} references.

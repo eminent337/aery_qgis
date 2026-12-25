@@ -15,7 +15,7 @@ ALWAYS_DESTRUCTIVE_TOOLS = frozenset({
     "pip_install",
 })
 
-# Full working QGIS + EO toolset (39 tools; legacy unsafe/meta bloat stays excluded).
+# Full working QGIS + EO + GEE toolset (45 tools; legacy unsafe/meta bloat stays excluded).
 CURATED_QGIS_TOOLS = frozenset({
     # Inspection (5)
     "get_project_context",
@@ -61,6 +61,13 @@ CURATED_QGIS_TOOLS = frozenset({
     "load_cog_layer",
     "web_search",
     "web_fetch",
+    # Google Earth Engine (6)
+    "run_gee_script",
+    "evaluate_gee_expression",
+    "inspect_gee_pixel",
+    "search_gee_catalog",
+    "export_gee_to_drive",
+    "manage_gee_tasks",
 })
 
 # Tools that never mutate project data or execute code. In "plan" mode only
@@ -80,6 +87,9 @@ READ_ONLY_TOOLS = frozenset({
     "convert_geodetic_height",
     "geocode_place",
     "fetch_place_boundary",
+    "search_gee_catalog",
+    "evaluate_gee_expression",
+    "inspect_gee_pixel",
     "discover_qgis_algorithms",
     "validate_algorithm_run",
     "get_algorithm_parameters",

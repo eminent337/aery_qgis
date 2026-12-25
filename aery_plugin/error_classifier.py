@@ -103,6 +103,127 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
 ]
 
 
+
+# Extra GIS-specific patterns appended to _PATTERNS at import time.
+_GIS_EXTRA_PATTERNS = [
+    (
+        "crs_mismatch",
+        __import__("re").compile(r".*(?:crs|coordinate reference system).*(?:mismatch|differ|not match)", __import__("re").I),
+        "CRS mismatch detected. Reproject one layer to match the other before spatial operations, or set the target CRS explicitly in the algorithm parameters.",
+    ),
+    (
+        "invalid_geometry",
+        __import__("re").compile(r".*invalid geometry.*", __import__("re").I),
+        "Invalid geometry encountered. Run native:fixgeometries on the layer before analysis.",
+    ),
+    (
+        "remote_cog_not_found",
+        __import__("re").compile(r".*could not load source layer.*vsicurl.*not found.*", __import__("re").I),
+        "Remote COG could not be loaded. Download it locally first or verify the URL is accessible. Use /vsicurl/ prefix for HTTP-accessible COGs.",
+    ),
+    (
+        "layer_not_found",
+        __import__("re").compile(r".*(?:layer|input).*(?:not found|does not exist|could not be loaded)", __import__("re").I),
+        "Layer/input not found. Verify the layer name or id with get_project_context before retrying.",
+    ),
+    (
+        "raster_nodata",
+        __import__("re").compile(r".*(?:nodata|no data|empty raster|all values nodata).*", __import__("re").I),
+        "Raster appears empty or all nodata. Check source path, band selection, and extent; clip to a valid study area first.",
+    ),
+    (
+        "qgis_import_capitalization",
+        __import__("re").compile(r".*cannot import name 'QGis' from 'qgis.core'.*", __import__("re").I),
+        "QGIS 4 uses 'Qgis' (lowercase i), not 'QGis'. Use 'from qgis.core import Qgis' or avoid Qgis entirely. Prefer dedicated tools over run_qgis_code.",
+    ),
+    (
+        "addmaplayer_str",
+        __import__("re").compile(r".*addMapLayer.*unexpected type.*str.*", __import__("re").I),
+        "QgsProject.addMapLayer() requires a QgsVectorLayer/QgsRasterLayer object, not a string ID/path. Resolve the layer first: layer = QgsProject.instance().mapLayer(id) or QgsVectorLayer(path, name, 'ogr').",
+    ),
+    (
+        "treeroot_attribute",
+        __import__("re").compile(r".*QgsProject.*treeRoot.*", __import__("re").I),
+        "QgsProject has no 'treeRoot' attribute. Use QgsProject.instance().layerTreeRoot() instead.",
+    ),
+    (
+        "clip_output_format",
+        __import__("re").compile(r".*cliprasterbymasklayer.*output format.*invalid.*", __import__("re").I),
+        "gdal:cliprasterbymasklayer output format invalid. Set OUTPUT to a .tif file path (not 'TEMPORARY_OUTPUT' or memory:). Use a local .tif path like '/tmp/clipped.tif'.",
+    ),
+    (
+        "missing_import",
+        __import__("re").compile(r".*name '(QgsStyle|QgsRasterTransparency|QgsRasterLayer|QgsVectorLayer)' is not defined.*", __import__("re").I),
+        "Missing import. Add 'from qgis.core import QgsStyle, QgsRasterTransparency, QgsRasterLayer, QgsVectorLayer' at the top of your run_qgis_code. Prefer the set_layer_style tool instead of writing styling code manually.",
+    ),
+    (
+        "raster_transparency_api",
+        __import__("re").compile(r".*TransparentSingleValueRange.*", __import__("re").I),
+        "QgsRasterTransparency has no 'TransparentSingleValueRange' in QGIS 4. Use 'TransparentSingleValuePixel' instead, or use the set_layer_style tool for simple styling.",
+    ),
+    (
+        "degenerate_extent",
+        __import__("re").compile(r".*(?:degenerate|extent.*invalid|xmin.*==.*xmax|ymin.*==.*ymax).*", __import__("re").I),
+        "Raster has a degenerate extent (xmin==xmax or ymin==ymax). Clip it to a known boundary polygon first, then reload the clipped output.",
+    ),
+    (
+        "raster_custom_transparency",
+        __import__("re").compile(r".*customRasterTransparency.*", __import__("re").I),
+        "QGIS 4 removed 'customRasterTransparency' from QgsRasterLayer. Use layer.renderer().setOpacity() for transparency, or use the set_layer_style tool instead of run_qgis_code.",
+    ),
+    (
+        "raster_transparency_pixel_list",
+        __import__("re").compile(r".*setTransparentPixelList.*", __import__("re").I),
+        "QgsRasterTransparency has no 'setTransparentPixelList' in QGIS 4. Use addTransparentSingleValuePixel() or configure transparency via the layer renderer. Prefer set_layer_style tool.",
+    ),
+    (
+        "undefined_shader",
+        __import__("re").compile(r".*name 'shader' is not defined.*", __import__("re").I),
+        "Undefined variable 'shader'. Define it first: 'shader = QgsColorRampShader()' with proper constructor args. Or better, use set_layer_style tool instead of run_qgis_code.",
+    ),
+    (
+        "pseudo_color_renderer_arg",
+        __import__("re").compile(r".*QgsSingleBandPseudoColorRenderer.*unexpected type.*QgsColorRampShader.*", __import__("re").I),
+        "QgsSingleBandPseudoColorRenderer constructor expects a QgsColorRampShader as the shader arg, not a renderer. Check QGIS 4 signature: QgsSingleBandPseudoColorRenderer(provider, band, shader). Use set_layer_style tool instead.",
+    ),
+    (
+        "raster_dataprovider_all",
+        __import__("re").compile(r".*QgsRasterDataProvider.*has no attribute 'All'.*", __import__("re").I),
+        "QgsRasterDataProvider has no 'All' in QGIS 4. Use Qgis.RasterBandStats.All (note: 'Qgis' lowercase i) or just omit stats flag. Prefer dedicated tools over run_qgis_code.",
+    ),
+    (
+        "bbox_type_error",
+        __import__("re").compile(r".*Parameter 'bbox' expected array, got str.*", __import__("re").I),
+        "bbox must be a list/array of 4 numbers, not a string. Pass bbox=[west, south, east, north] as a Python list.",
+    ),
+    (
+        "raster_setvisible",
+        __import__("re").compile(r".*QgsRasterLayer.*has no attribute 'setVisible'.*", __import__("re").I),
+        "QgsRasterLayer has no setVisible() in QGIS 4. Use the layer tree: layerTreeRoot().findLayer(layer.id()).setItemVisibilityChecked(True/False), or use the toggle_layer_visibility tool instead of run_qgis_code.",
+    ),
+    (
+        "clip_output_format_invalid",
+        __import__("re").compile(r".*cliprasterbymasklayer.*output format.*invalid.*", __import__("re").I),
+        "gdal:cliprasterbymasklayer output format invalid. Use a .tif output path like '/tmp/clipped.tif', not TEMPORARY_OUTPUT or memory:. Ensure mask and raster share the same CRS.",
+    ),
+    (
+        "missing_odc_module",
+        __import__("re").compile(r".*No module named 'odc'.*", __import__("re").I),
+        "The 'odc' module is not installed. Use built-in QGIS processing or rasterio instead. Do not attempt to import odc.",
+    ),
+    (
+        "undefined_variable",
+        __import__("re").compile(r".*name '(v|shader|extent)' is not defined.*", __import__("re").I),
+        "Undefined variable in generated code. Define all variables before use. Prefer dedicated tools over run_qgis_code to avoid variable scoping issues.",
+    ),
+]
+_PATTERNS.extend(_GIS_EXTRA_PATTERNS)
+
+_GIS_EXTRA_PATTERNS.append((
+    "qgis_api_mismatch",
+    __import__("re").compile(r".*has no attribute 'setMinimumMaximumEnhancement'.*", __import__("re").I),
+    "QGIS API version mismatch (setMinimumMaximumEnhancement removed in QGIS 4). This is a QGIS internal styling issue, not a data problem. Skip raster auto-styling and proceed with the workflow; the layer is still loaded correctly.",
+))
 RETRYABLE_CATEGORIES = frozenset({
     "algorithm_failed",
 })

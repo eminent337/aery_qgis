@@ -606,11 +606,192 @@ def _probe_cog_url(url: str, timeout: int = 15) -> str | None:
         return f"network error: {e}"
 
 
+def zoom_canvas_to_layer(
+    layer,
+    iface,
+    padding: float = 1.1,
+    ensure_visible: bool = False,
+) -> dict:
+    """Zoom the QGIS map canvas to a layer using proper CRS transformation and bridge flushing.
+
+    Handles:
+    - GEE / XYZ layers carrying ``customProperty("aery/roi_bbox")`` (WGS84 ``[w, s, e, n]``).
+    - Geographic layers (e.g. EPSG:4326 DEMs) on projected canvases (e.g. EPSG:3857) and UTM
+      layers on geographic/Mercator canvases, clamping latitude to ``[-85.05, 85.05]`` for
+      Web Mercator so global rasters never blow up to infinity.
+    - Empty/unset project CRS (adopts layer CRS, falling back to EPSG:3857).
+    - Deferred ``QgsLayerTreeMapCanvasBridge`` extent resets via ``processEvents()`` +
+      ``QTimer.singleShot(0, _reapply)``.
+    """
+    import json
+    import math
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsCoordinateTransform,
+        QgsProject,
+        QgsRectangle,
+        QgsVectorLayer,
+    )
+
+    if layer is None or not layer.isValid():
+        return {"success": False, "error": "Layer is missing or invalid."}
+    if iface is None or not hasattr(iface, "mapCanvas"):
+        return {"success": False, "error": "QGIS iface/mapCanvas is unavailable."}
+    canvas = iface.mapCanvas()
+    if canvas is None:
+        return {"success": False, "error": "QGIS mapCanvas is None."}
+
+    proj = QgsProject.instance()
+    ext = None
+    src_crs = None
+
+    # 1) Prefer tight WGS84 ROI bbox stored on mounted GEE XYZ layers.
+    try:
+        roi_prop = layer.customProperty("aery/roi_bbox", "")
+        if roi_prop:
+            parsed = json.loads(roi_prop) if isinstance(roi_prop, str) else roi_prop
+            if isinstance(parsed, (list, tuple)) and len(parsed) == 4:
+                vals = [float(v) for v in parsed]
+                if all(math.isfinite(v) for v in vals) and vals[0] < vals[2] and vals[1] < vals[3]:
+                    ext = QgsRectangle(vals[0], vals[1], vals[2], vals[3])
+                    src_crs = QgsCoordinateReferenceSystem("EPSG:4326")
+    except Exception:
+        ext = None
+        src_crs = None
+
+    # 2) Otherwise use the layer's native extent and CRS.
+    if ext is None:
+        ext = layer.extent()
+        src_crs = layer.crs()
+
+    if ext is None or ext.isEmpty() or not ext.isFinite():
+        return {"success": False, "error": "Layer extent is empty or non-finite."}
+
+    if ext.width() <= 0 or ext.height() <= 0:
+        if (
+            isinstance(layer, QgsVectorLayer)
+            and math.isfinite(ext.xMinimum())
+            and math.isfinite(ext.yMinimum())
+        ):
+            pad = 0.005 if (src_crs is not None and src_crs.isValid() and src_crs.isGeographic()) else 250.0
+            ext = QgsRectangle(
+                ext.xMinimum() - pad,
+                ext.yMinimum() - pad,
+                ext.xMaximum() + pad,
+                ext.yMaximum() + pad,
+            )
+        else:
+            return {"success": False, "error": "Layer extent is degenerate (zero width or height)."}
+
+    # 3) Resolve destination CRS.
+    dst_crs = canvas.mapSettings().destinationCrs()
+    if not dst_crs.isValid() or not dst_crs.authid():
+        dst_crs = proj.crs()
+    if not dst_crs.isValid() or not dst_crs.authid():
+        if src_crs is not None and src_crs.isValid() and src_crs.authid():
+            dst_crs = src_crs
+        else:
+            dst_crs = QgsCoordinateReferenceSystem("EPSG:3857")
+        proj.setCrs(dst_crs)
+
+    # 4) Transform bounding box if CRSs differ (clamp geographic lat for EPSG:3857).
+    target_rect = QgsRectangle(ext)
+    transformed = False
+    if src_crs is not None and src_crs.isValid() and dst_crs.isValid() and src_crs != dst_crs:
+        if src_crs.isGeographic() and dst_crs.authid() == "EPSG:3857":
+            target_rect = QgsRectangle(
+                target_rect.xMinimum(),
+                max(-85.05, target_rect.yMinimum()),
+                target_rect.xMaximum(),
+                min(85.05, target_rect.yMaximum()),
+            )
+        try:
+            target_rect = QgsCoordinateTransform(src_crs, dst_crs, proj).transformBoundingBox(target_rect)
+            transformed = True
+        except Exception as exc:
+            return {
+                "success": False,
+                "error": f"CRS transform failed ({src_crs.authid()} -> {dst_crs.authid()}): {exc}",
+            }
+
+    if target_rect is None or target_rect.isEmpty() or not target_rect.isFinite():
+        return {"success": False, "error": "Transformed layer extent is empty or non-finite."}
+
+    if padding and float(padding) != 1.0:
+        target_rect.scale(float(padding))
+
+    if ensure_visible:
+        try:
+            node = proj.layerTreeRoot().findLayer(layer.id())
+            if node is not None:
+                node.setItemVisibilityChecked(True)
+        except Exception:
+            pass
+
+    # 5) Flush QgsLayerTreeMapCanvasBridge before setting extent.
+    try:
+        from qgis.PyQt.QtCore import QCoreApplication
+
+        app = QCoreApplication.instance()
+        if app is not None:
+            app.processEvents()
+    except Exception:
+        pass
+
+    canvas.setDestinationCrs(dst_crs)
+    canvas.setRenderFlag(True)
+    canvas.setExtent(target_rect)
+    try:
+        layer.triggerRepaint()
+    except Exception:
+        pass
+    if hasattr(canvas, "refreshAllLayers"):
+        canvas.refreshAllLayers()
+    canvas.refresh()
+
+    # 6) Guard against secondary queued bridge extent resets on the next tick.
+    saved_rect = QgsRectangle(target_rect)
+    saved_crs = QgsCoordinateReferenceSystem(dst_crs)
+
+    def _reapply() -> None:
+        try:
+            canvas.setDestinationCrs(saved_crs)
+            canvas.setExtent(saved_rect)
+            if hasattr(canvas, "refreshAllLayers"):
+                canvas.refreshAllLayers()
+            canvas.refresh()
+        except Exception:
+            pass
+
+    try:
+        from qgis.PyQt.QtCore import QTimer
+
+        QTimer.singleShot(0, _reapply)
+    except Exception:
+        pass
+
+    return {
+        "success": True,
+        "layer_name": layer.name(),
+        "layer_id": layer.id(),
+        "layer_crs": src_crs.authid() if (src_crs is not None and src_crs.isValid()) else "",
+        "canvas_crs": dst_crs.authid() if dst_crs.isValid() else "",
+        "transformed": bool(transformed),
+        "extent": [
+            target_rect.xMinimum(),
+            target_rect.yMinimum(),
+            target_rect.xMaximum(),
+            target_rect.yMaximum(),
+        ],
+    }
+
+
 def load_cog_layer(
     url: str,
     layer_name: str = "Satellite COG",
     iface=None,
     probe: bool = True,
+    zoom_to_layer: bool = True,
 ) -> dict:
     """Load a remote Cloud-Optimized GeoTIFF (COG) directly into the QGIS map canvas.
 
@@ -650,14 +831,23 @@ def load_cog_layer(
         return result
 
     QgsProject.instance().addMapLayer(layer)
+    zoomed = False
+    canvas_crs = ""
     if iface:
-        iface.mapCanvas().refresh()
+        if zoom_to_layer:
+            z = zoom_canvas_to_layer(layer, iface, padding=1.1, ensure_visible=True)
+            zoomed = bool(z.get("success"))
+            canvas_crs = str(z.get("canvas_crs") or "")
+        else:
+            iface.mapCanvas().refresh()
 
     return {
         "success": True,
         "layer_name": layer.name(),
         "layer_id": layer.id(),
         "crs": layer.crs().authid(),
+        "zoomed": zoomed,
+        "canvas_crs": canvas_crs,
     }
 
 

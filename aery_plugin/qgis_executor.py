@@ -188,7 +188,9 @@ def _build_globals() -> dict[str, Any]:
             "QgsField", "QgsFields", "QgsGeometry", "QgsLayerTreeGroup", "QgsLayerTreeLayer",
             "QgsMapLayer", "QgsMapLayerType", "QgsMapSettings", "QgsMapThemeCollection",
             "QgsMarkerSymbol", "QgsMessageLog", "QgsPalLayerSettings", "QgsPoint", "QgsPointCloudLayer",
-            "QgsPointXY", "QgsProcessingFeedback", "QgsProject", "QgsRasterBandStats", "QgsRasterLayer",
+            "QgsPointXY", "QgsProcessing", "QgsProcessingContext", "QgsProcessingException",
+            "QgsProcessingFeedback", "QgsProcessingParameterRasterDestination", "QgsProcessingUtils",
+            "QgsProject", "QgsRasterBandStats", "QgsRasterLayer",
             "QgsRectangle", "QgsRendererRange", "QgsSingleSymbolRenderer", "QgsSpatialIndex",
             "QgsSymbol", "QgsSymbolLayer", "QgsTextFormat", "QgsVectorDataProvider", "QgsVectorFileWriter",
             "QgsVectorLayer", "QgsVectorLayerUtils", "QgsWkbTypes",
@@ -281,6 +283,7 @@ def _build_globals() -> dict[str, Any]:
             get_city_bbox as _get_city_bbox,
             search_stac as _search_stac,
             load_cog_layer as _load_cog_layer,
+            zoom_canvas_to_layer as _zoom_canvas_to_layer,
             get_gee_tile_url as _get_gee_tile_url,
             load_gee_tile_layer as _load_gee_tile_layer,
             resolve_layer as _resolve_layer,
@@ -305,6 +308,7 @@ def _build_globals() -> dict[str, Any]:
             "get_city_bbox": _get_city_bbox,
             "search_stac": _search_stac,
             "load_cog_layer": _load_cog_layer,
+            "zoom_canvas_to_layer": _zoom_canvas_to_layer,
             "get_gee_tile_url": _get_gee_tile_url,
             "load_gee_tile_layer": _load_gee_tile_layer,
             "resolve_layer": _resolve_layer,
@@ -424,6 +428,184 @@ def _process_question(req_id: str, result_queue: queue.Queue, params: dict) -> d
     response = {"error": "Question timed out after 120 s"}
     result_queue.put(response)
     return response
+
+
+def _ensure_safe_gdal_supported_rasters() -> None:
+    """Pre-populate QGIS GdalUtils raster format caches while skipping broken optional drivers.
+
+    Prevents optional GDAL driver load failures (for example ``libpodofo.so.5`` missing
+    on Arch Linux) from crashing ``supportedOutputRasterLayerFormatAndExtensions()`` and
+    turning valid ``TEMPORARY_OUTPUT`` calls into ``Output format is invalid``.
+    """
+    candidates = []
+    for mod_name in ("gdalprovider.gdal_utils", "processing.algs.gdal.GdalUtils"):
+        try:
+            mod = __import__(mod_name, fromlist=["GdalUtils"])
+            gu = getattr(mod, "GdalUtils", None)
+            if gu is not None:
+                candidates.append(gu)
+        except Exception:
+            continue
+    if not candidates:
+        return
+    try:
+        from osgeo import gdal
+    except Exception:
+        return
+
+    try:
+        if gdal.GetDriverCount() == 0:
+            gdal.AllRegister()
+    except Exception:
+        return
+
+    supported: dict[str, list[str]] = {"GTiff": ["tif", "tiff"]}
+    supported_out: dict[str, list[str]] = {"GTiff": ["tif", "tiff"]}
+    for i in range(gdal.GetDriverCount()):
+        try:
+            driver = gdal.GetDriver(i)
+            if driver is None:
+                continue
+            short_name = driver.ShortName
+            metadata = driver.GetMetadata()
+            if not metadata or metadata.get(gdal.DCAP_RASTER) != "YES":
+                continue
+            if gdal.DMD_EXTENSIONS in metadata:
+                exts = metadata[gdal.DMD_EXTENSIONS].split(" ")
+                if exts:
+                    supported[short_name] = exts
+                    if metadata.get(gdal.DCAP_CREATE) == "YES" or metadata.get(gdal.DCAP_CREATECOPY) == "YES":
+                        supported_out[short_name] = exts
+        except Exception:
+            # Skip broken optional drivers (e.g. missing libpodofo.so)
+            continue
+
+    for gu in candidates:
+        try:
+            if getattr(gu, "supportedRasters", None) is None:
+                gu.supportedRasters = dict(supported)
+            if getattr(gu, "supportedOutputRasters", None) is None:
+                gu.supportedOutputRasters = dict(supported_out)
+        except Exception:
+            continue
+
+
+def _prepare_gdal_processing_params(algorithm: str, alg, parameters: dict, ctx, fb) -> dict:
+    """Apply shared GDAL safety guards before running any ``gdal:*`` algorithm."""
+    import re as _re
+    import tempfile as _tempfile
+    import time as _time
+    from qgis.core import (
+        QgsApplication,
+        QgsProcessingException,
+        QgsProcessingParameterRasterDestination,
+        QgsProject,
+        QgsRasterLayer,
+        QgsVectorLayer,
+    )
+
+    params = dict(parameters or {})
+    alg_id = (algorithm or "").strip()
+    if not alg_id.lower().startswith("gdal:"):
+        return params
+
+    proj = QgsProject.instance()
+    layers = list(proj.mapLayers().values())
+
+    def _resolve_layer_param(key: str):
+        val = params.get(key)
+        if isinstance(val, str) and val and not os.path.exists(val):
+            hit = next((l for l in layers if l.name() == val or l.id() == val), None)
+            if hit is None:
+                vl = val.lower()
+                hit = next((l for l in layers if l.name().lower() == vl), None)
+            if hit is not None:
+                params[key] = hit
+
+    _resolve_layer_param("INPUT")
+    _resolve_layer_param("MASK")
+
+    # 1) Reject live XYZ/WMS tile streams (e.g. GEE layers) passed into gdal:* algorithms.
+    inp = params.get("INPUT")
+    if isinstance(inp, QgsRasterLayer) and inp.providerType() == "wms":
+        raise QgsProcessingException(
+            f"Layer '{inp.name()}' is a live XYZ/WMS tile stream (provider='wms'), not a local GDAL raster. "
+            "If it came from Google Earth Engine, clip it natively on GEE servers with "
+            "run_gee_script(..., clip_layer=...) using image.clip(roi)."
+        )
+
+    # 2) Auto-reproject mismatched MASK vector CRS for gdal:cliprasterbymasklayer.
+    if alg_id.lower() == "gdal:cliprasterbymasklayer":
+        msk = params.get("MASK")
+        if (
+            isinstance(inp, QgsRasterLayer)
+            and isinstance(msk, QgsVectorLayer)
+            and inp.crs().isValid()
+            and msk.crs().isValid()
+            and inp.crs() != msk.crs()
+        ):
+            reproj_alg = QgsApplication.processingRegistry().algorithmById("native:reprojectlayer")
+            if reproj_alg is not None:
+                reproj_out = os.path.join(
+                    _tempfile.gettempdir(), f"aery_reproj_mask_{int(_time.time() * 1000)}.gpkg"
+                )
+                reproj_res = reproj_alg.run(
+                    {
+                        "INPUT": msk,
+                        "TARGET_CRS": inp.crs(),
+                        "OUTPUT": reproj_out,
+                    },
+                    ctx,
+                    fb,
+                )
+                if isinstance(reproj_res, tuple):
+                    res_dict, ok = reproj_res
+                    if ok and isinstance(res_dict, dict) and res_dict.get("OUTPUT") is not None:
+                        params["MASK"] = res_dict["OUTPUT"]
+                elif isinstance(reproj_res, dict) and reproj_res.get("OUTPUT") is not None:
+                    params["MASK"] = reproj_res["OUTPUT"]
+
+    # 3) Ensure GDAL raster destinations always point to a real .tif path with an existing parent dir.
+    is_gdal_raster_out = alg_id.lower() == "gdal:cliprasterbymasklayer"
+    if not is_gdal_raster_out and alg is not None:
+        try:
+            out_def = alg.parameterDefinition("OUTPUT")
+            if isinstance(out_def, QgsProcessingParameterRasterDestination):
+                is_gdal_raster_out = True
+        except Exception:
+            pass
+
+    if is_gdal_raster_out:
+        out_val = params.get("OUTPUT")
+        out_str = str(out_val).strip() if out_val is not None else ""
+        bad_out = (
+            not out_str
+            or out_str.upper() == "TEMPORARY_OUTPUT"
+            or out_str.lower().startswith("memory:")
+            or not out_str.lower().endswith((".tif", ".tiff", ".img", ".vrt", ".gpkg"))
+        )
+        if bad_out:
+            proj_file = proj.fileName()
+            out_dir = os.path.join(os.path.dirname(proj_file), "outputs") if proj_file else _tempfile.gettempdir()
+            os.makedirs(out_dir, exist_ok=True)
+            slug = _re.sub(r"[^a-zA-Z0-9_-]+", "_", alg_id.split(":")[-1]).strip("_") or "gdal_out"
+            params["OUTPUT"] = os.path.join(out_dir, f"{slug}_{int(_time.time() * 1000)}.tif")
+        else:
+            parent_dir = os.path.dirname(os.path.abspath(out_str))
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
+            params["OUTPUT"] = out_str
+    elif isinstance(params.get("OUTPUT"), str):
+        out_str = params["OUTPUT"].strip()
+        if out_str and out_str.upper() != "TEMPORARY_OUTPUT" and not out_str.lower().startswith("memory:"):
+            parent_dir = os.path.dirname(os.path.abspath(out_str))
+            if parent_dir:
+                try:
+                    os.makedirs(parent_dir, exist_ok=True)
+                except Exception:
+                    pass
+
+    return params
 
 
 class QGISCodeExecutor(QObject):
@@ -588,8 +770,11 @@ class QGISCodeExecutor(QObject):
                         _orig_processing_run = None
                         if g.get("processing") is not None:
                             _orig_processing_run = g["processing"].run
-                            g["processing"].run = lambda alg, params, fb=None, ctx=None: self._run_processing_async(
-                                alg, params, fb, ctx, req_id=req_id, result_queue=result_queue
+                            g["processing"].run = (
+                                lambda alg, params, feedback=None, context=None, is_child_algorithm=False:
+                                self._run_processing_async(
+                                    alg, params, feedback, context, req_id=req_id, result_queue=result_queue
+                                )
                             )
                         try:
                             # DEFENSIVE: Clear any stale canvas background on GUI thread before executing tool code
@@ -606,11 +791,15 @@ class QGISCodeExecutor(QObject):
                                 pass
                             # Sanitize code to block canvas background manipulation
                             _sanitize_code(code)
-                            local_vars: dict[str, Any] = {
+                            # Use a single per-run shallow copy so generator expressions,
+                            # comprehensions, lambdas, and nested functions can see top-level
+                            # variables (avoids Python's two-dict exec scoping NameError).
+                            exec_ns: dict[str, Any] = dict(g)
+                            exec_ns.update({
                                 "iface": self.iface,
                                 "project_dir": project_dir,
                                 "result": None,
-                            }
+                            })
                             # stdout capture for progress reporting & result fallback
                             _captured_output = []
                             def _on_stdout_line(line):
@@ -625,7 +814,7 @@ class QGISCodeExecutor(QObject):
                             )
                             _sys_mod.stdout = _tee
                             try:
-                                exec(code, g, local_vars)
+                                exec(code, exec_ns, exec_ns)
                             finally:
                                 try:
                                     _tee.flush()
@@ -644,7 +833,7 @@ class QGISCodeExecutor(QObject):
                         except Exception:
                             pass
                         # If script produced no explicit 'result = ...', fallback to captured stdout
-                        final_res = local_vars.get("result")
+                        final_res = exec_ns.get("result")
                         if final_res is None and _captured_output:
                             final_res = "\n".join(_captured_output).strip()
 
@@ -711,20 +900,35 @@ class QGISCodeExecutor(QObject):
             QgsProcessingException,
         )
         from PyQt6.QtWidgets import QApplication
-        import processing as _processing
 
-        alg = QgsApplication.processingRegistry().algorithmById(algorithm)
+        # Route QuickOSM algorithms through the native Overpass helper first
+        # (even if the QuickOSM plugin isn't installed in the registry).
+        if isinstance(algorithm, str):
+            if algorithm.lower().startswith("quickosm:"):
+                return self._run_quickosm_native(algorithm, parameters, result_queue)
+            alg = QgsApplication.processingRegistry().algorithmById(algorithm)
+        else:
+            alg = algorithm
+
         if alg is None:
-            return _processing.run(algorithm, parameters, feedback, context)
+            raise QgsProcessingException(
+                f"Algorithm '{algorithm}' not found in QGIS Processing registry. "
+                "Call discover_qgis_algorithms to verify the exact algorithm ID."
+            )
 
-        # Route QuickOSM algorithms through the native Overpass helper — the
-        # QuickOSM plugin's own processing algorithms are unreliable in some
-        # QGIS versions (internal IndexError in process_road, missing params).
-        if isinstance(algorithm, str) and algorithm.lower().startswith("quickosm:"):
-            return self._run_quickosm_native(algorithm, parameters, result_queue)
-
+        from qgis.core import QgsProject
         ctx = context or QgsProcessingContext()
+        if ctx.project() is None:
+            ctx.setProject(QgsProject.instance())
+        try:
+            ctx.setTransformContext(QgsProject.instance().transformContext())
+        except Exception:
+            pass
         fb = feedback or QgsProcessingFeedback()
+
+        if isinstance(algorithm, str) and algorithm.lower().startswith("gdal:"):
+            _ensure_safe_gdal_supported_rasters()
+            parameters = _prepare_gdal_processing_params(algorithm, alg, parameters, ctx, fb)
 
         # The task-based runner does not apply the default temporary-destination
         # handling that processing.run() provides: a destination parameter left
@@ -804,6 +1008,17 @@ class QGISCodeExecutor(QObject):
                 raise QgsProcessingException(
                     _format_processing_failure(algorithm, feedback=fb, results=results)
                 )
+            if isinstance(algorithm, str) and algorithm.lower().startswith("gdal:"):
+                out_val = results.get("OUTPUT")
+                if (
+                    isinstance(out_val, str)
+                    and out_val.lower().endswith((".tif", ".tiff", ".img", ".vrt"))
+                    and not os.path.isfile(out_val)
+                ):
+                    raise QgsProcessingException(
+                        f"Algorithm '{algorithm}' reported success but output file was not created: "
+                        f"{out_val}. Log: {_format_processing_failure(algorithm, feedback=fb, results=results)}"
+                    )
             return results
         finally:
             if was_running and self._timer is not None:

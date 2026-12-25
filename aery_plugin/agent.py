@@ -25,6 +25,7 @@ from aery_plugin.context_utils import format_compact_layers, format_compact_view
 from aery_plugin.llm_client import APIError, create_client
 from aery_plugin.logger import logger
 from aery_plugin.prompts import build_system_prompt, classify_task_profile
+from aery_plugin.project_profile import load_profile
 from aery_plugin.tools import ToolRegistry
 
 try:
@@ -140,6 +141,10 @@ class Agent(QObject):
         self._messages: list[dict] = []
         self._session_id: Optional[str] = None
         self._project_dir: Optional[str] = None
+        # Baseline layer IDs distinguish layers present when the session began
+        # from layers added later. We deliberately call these "session-added"
+        # rather than "agent-created" because users can add layers too.
+        self._initial_layer_ids: set[str] = set()
 
         self._last_viewport: Optional[str] = None
         self._last_layer_context: Optional[str] = None
@@ -319,6 +324,11 @@ class Agent(QObject):
             self._session_id = create_session(project_dir)
             self._last_viewport = None
             self._last_layer_context = None
+            try:
+                from qgis.core import QgsProject
+                self._initial_layer_ids = set(QgsProject.instance().mapLayers().keys())
+            except Exception:
+                self._initial_layer_ids = set()
         return self._session_id
 
     def get_history(self) -> list[dict]:
@@ -363,26 +373,26 @@ class Agent(QObject):
                     continue
                 while self._messages and self._messages[0].get("role") == "tool":
                     self._messages.pop(0)
+            # After trimming, never leave an orphaned assistant(tool_calls) or tool
+            # message at the front — that breaks the function-call ordering the API
+            # requires (assistant tool_calls must follow user or tool response).
+            while self._messages and self._messages[0].get("role") in ("assistant", "tool"):
+                # Only strip assistant messages that carry tool_calls (orphaned),
+                # or tool messages with no preceding assistant.
+                if self._messages[0].get("role") == "assistant" and not self._messages[0].get("tool_calls"):
+                    break
+                self._messages.pop(0)
 
     # ── Error Diagnosis ────────────────────────────────────────────────────
 
     @staticmethod
-    def _diagnose_error(error_str: str, _tool_name: str = "") -> str:
-        low = error_str.lower()
-        hints: list[str] = []
-        if "crs" in low or "coordinate" in low:
-            hints.append("[Hint] Check layer CRS match before spatial operations.")
-        if "invalid geometry" in low:
-            hints.append("[Hint] Run native:fixgeometries before analysis.")
-        if "no module named" in low:
-            m = re.search(r"no module named '([^']+)'", low)
-            hints.append(f"[Hint] Missing package{f' {m.group(1)!r}' if m else ''}.")
-        if "keyerror" in low or "not in" in low:
-            hints.append("[Hint] Inspect field names with get_layer_schema first.")
-        if hints:
-            return "\n".join(hints) + "\n" + error_str
-        lines = error_str.strip().splitlines()
-        return "\n".join(lines[-12:]) if len(lines) > 15 else error_str
+    def _diagnose_error(error_str: str, tool_name: str = "") -> str:
+        try:
+            from aery_plugin.error_classifier import classify_from_string, wrap_tool_error
+            return wrap_tool_error(tool_name, error_str)
+        except Exception:
+            lines = error_str.strip().splitlines()
+            return "\n".join(lines[-12:]) if len(lines) > 15 else error_str
 
     def _model_max_tokens(self) -> int:
         try:
@@ -396,6 +406,16 @@ class Agent(QObject):
 
     # ── Core Turn Loop ─────────────────────────────────────────────────────
 
+    def _session_added_layers(self) -> str:
+        """Return a compact, honest list of layers added after session start."""
+        try:
+            from qgis.core import QgsProject
+            current = QgsProject.instance().mapLayers()
+            names = [layer.name() for lid, layer in current.items() if lid not in self._initial_layer_ids]
+            return ", ".join(names[:12]) + (" …" if len(names) > 12 else "")
+        except Exception:
+            return ""
+
     def _build_turn_context_prefix(self) -> str:
         sections: list[str] = []
         snap = self._pending_turn_snapshot
@@ -405,17 +425,36 @@ class Agent(QObject):
         else:
             viewport = format_compact_viewport(self.iface)
             layers_ctx = format_compact_layers(iface=self.iface)
-        if viewport and viewport != self._last_viewport:
+        # State is compact and included every turn: correctness matters more
+        # than saving a small number of prompt tokens.
+        if viewport:
             sections.append(f"Current viewport: {viewport}")
             self._last_viewport = viewport
-        if layers_ctx and layers_ctx != "(unavailable)" and layers_ctx != self._last_layer_context:
+        if layers_ctx and layers_ctx != "(unavailable)":
             sections.append(f"Current layers:\n{layers_ctx}")
             self._last_layer_context = layers_ctx
+        session_added = self._session_added_layers()
+        if session_added:
+            sections.append(f"Layers added since this session started: {session_added}")
+        try:
+            prof = load_profile(getattr(self, "_project_dir", None))
+            if prof:
+                sections.append(f"Project profile (curated facts):\n{prof}")
+        except Exception:
+            pass
+        try:
+            mode = self.tools._permission_mode
+            sections.append(f"Permission mode: {mode} ({'propose only, no execution' if mode == 'plan' else 'per-tool approval' if mode == 'default' else 'auto, no prompts'})")
+        except Exception:
+            pass
         return ("\n\n".join(sections) + "\n\n") if sections else ""
 
     async def run(self, user_message: str, on_event: Optional[Callable[[dict], None]] = None) -> str:
         self._cancelled = False
         profile = classify_task_profile(user_message)
+        if profile == "complex":
+            # Hint to the agent that this is complex and should be planned first.
+            user_message = user_message + "\n\n[This is a complex multi-step request. Propose a numbered plan before executing.]"
         if profile == "chat":
             reply = "Hi — what would you like to do in QGIS?"
             with self._lock:
@@ -439,6 +478,7 @@ class Agent(QObject):
         turn_prefix = self._build_turn_context_prefix()
         last_hash = ""
         loop_hits = 0
+        error_guidance_used = False
 
         for _turn in range(self.MAX_TURNS):
             if self._cancelled:
@@ -549,8 +589,20 @@ class Agent(QObject):
                 exec_results, _ = await self.dispatcher.execute_all(tool_calls, on_event)
                 with self._lock:
                     for tc, name, result, _had_err in exec_results:
+                        if _had_err and not error_guidance_used:
+                            error_guidance_used = True
+                            result = self._diagnose_error(result, name)
+                            if on_event:
+                                on_event({
+                                    "type": "self_correction",
+                                    "tool": name,
+                                    "message": "Tool failed; inspecting the error and retrying once with a corrected approach.",
+                                })
                         pair = self._client.format_message_pair(tc, result)
                         self._messages.extend(pair)
+                        # Persist BOTH the assistant tool_calls message and the tool result,
+                        # so session reload keeps the correct function-call ordering.
+                        self._persist_message(pair[0])
                         self._persist_message({
                             "role": "tool",
                             "tool_call_id": tc.get("id", ""),

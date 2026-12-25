@@ -29,12 +29,14 @@ from PyQt6.QtWidgets import (
     QFrame,
     QGraphicsDropShadowEffect,
     QGridLayout,
+    QInputDialog,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QStackedWidget,
     QTextBrowser,
     QTextEdit,
     QVBoxLayout,
@@ -42,6 +44,7 @@ from PyQt6.QtWidgets import (
 )
 
 from aery_plugin.logger import logger
+from aery_plugin.project_profile import clear_profile, load_profile, save_profile
 
 # ── Aerynel "signal" warm-stone light glass design tokens ──────────────────
 BG_BACKGROUND = "#faf8f5"
@@ -81,6 +84,7 @@ FONT_MONO = "'JetBrains Mono', 'Fira Code', monospace"
 CAPSULE_WIDTH = 292
 COLLAPSED_WIDTH = CAPSULE_WIDTH
 EXPANDED_WIDTH = CAPSULE_WIDTH
+GEE_IDE_WIDTH = 520
 CAPSULE_HEIGHT = 36
 CARD_GAP = 8
 MAX_CARD_HEIGHT = 480
@@ -465,13 +469,24 @@ class _ProjectGuardCard(QFrame):
         if self._resolved:
             return
         from qgis.core import QgsProject
+        from PyQt6.QtWidgets import QMessageBox
 
-        self._resolved = True
         name = self._name_input.text().strip() or "my_project"
         base_dir = self._dir_input.text().strip() or os.path.expanduser("~/Documents")
         project_dir = os.path.join(base_dir, name)
         os.makedirs(project_dir, exist_ok=True)
         project_path = os.path.join(project_dir, f"{name}.qgz")
+        if os.path.exists(project_path):
+            reply = QMessageBox.question(
+                self,
+                "Overwrite Project?",
+                f"A project already exists at:\n{project_path}\n\nOverwrite it?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        self._resolved = True
         proj = QgsProject.instance()
         proj.setFileName(project_path)
         proj.write()
@@ -504,7 +519,7 @@ class _ProjectGuardCard(QFrame):
 class _ToolPill(QFrame):
     """Collapsible warm-stone tool execution pill matching Aerynel's transcript."""
 
-    def __init__(self, tool_name: str, parent: Optional[QWidget] = None):
+    def __init__(self, tool_name: str, rationale: str = "", parent: Optional[QWidget] = None):
         super().__init__(parent)
         self.tool_name = tool_name
         self._expanded = False
@@ -536,6 +551,15 @@ class _ToolPill(QFrame):
         )
         row.addWidget(self._status_lbl)
         lay.addLayout(row)
+
+        self._rationale = QLabel(rationale)
+        self._rationale.setWordWrap(True)
+        self._rationale.setStyleSheet(
+            f"color:{TEXT_DIM}; font-family:{FONT_SANS}; font-size:9.5px; "
+            f"background:transparent; border:none;"
+        )
+        self._rationale.setVisible(False)
+        lay.addWidget(self._rationale)
 
         self._details = QLabel("")
         self._details.setWordWrap(True)
@@ -570,6 +594,7 @@ class _ToolPill(QFrame):
             return
         self._expanded = not self._expanded
         self._details.setVisible(self._expanded)
+        self._rationale.setVisible(self._expanded and bool(self._rationale.text()))
 
 
 class _PermissionCard(QFrame):
@@ -685,6 +710,9 @@ class AeryFloatingHud(QWidget):
         self._last_tool_name: Optional[str] = None
         self._project_guard: Optional[_ProjectGuardCard] = None
         self._pending_project_prompt: Optional[tuple[str, list[tuple[str, str]]]] = None
+        self._permission_mode = "default"
+        self._workspace_mode = "aery"
+        self._gee_widget: Any = None
 
         self.setObjectName("AeryFloatingHud")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -842,7 +870,7 @@ class AeryFloatingHud(QWidget):
 
         self._provider_btn = QPushButton("Sign in ⌄")
         self._provider_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._provider_btn.setMaximumWidth(106)
+        self._provider_btn.setMaximumWidth(86)
         self._provider_btn.setToolTip("Switch AI provider or model")
         self._provider_btn.setStyleSheet(
             f"QPushButton {{ background:{BG_INPUT}; color:{TEXT_MAIN}; "
@@ -852,6 +880,21 @@ class AeryFloatingHud(QWidget):
         )
         self._provider_btn.clicked.connect(self._open_settings)
         h_lay.addWidget(self._provider_btn)
+
+        self._mode_switch_btn = QPushButton("GEE")
+        self._mode_switch_btn.setObjectName("AeryModeSwitchBtn")
+        self._mode_switch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._mode_switch_btn.setFixedHeight(21)
+        self._mode_switch_btn.setMaximumWidth(46)
+        self._mode_switch_btn.setToolTip("Switch to Google Earth Engine Studio")
+        self._mode_switch_btn.setStyleSheet(
+            f"QPushButton {{ background:{ACCENT_SOFT}; color:{ACCENT}; "
+            f"border:1px solid {ACCENT_SOFT_BORDER}; border-radius:6px; "
+            f"padding:2px 7px; font-family:{FONT_MONO}; font-size:9px; font-weight:700; }}"
+            f"QPushButton:hover {{ background:{ACCENT}; color:{ACCENT_FG}; border-color:{ACCENT}; }}"
+        )
+        self._mode_switch_btn.clicked.connect(self.toggle_workspace_mode)
+        h_lay.addWidget(self._mode_switch_btn)
 
         self._clear_btn = QPushButton()
         self._clear_btn.setObjectName("AeryClearBtn")
@@ -890,6 +933,14 @@ class AeryFloatingHud(QWidget):
 
         card_lay.addWidget(header)
 
+        # Body stack: page 0 = AeryQGIS Assistant, page 1 = GEE Studio (Bot + IDE)
+        self._body_stack = QStackedWidget()
+        self._aery_page = QWidget()
+        self._aery_page.setStyleSheet("background:transparent;")
+        aery_lay = QVBoxLayout(self._aery_page)
+        aery_lay.setContentsMargins(0, 0, 0, 0)
+        aery_lay.setSpacing(0)
+
         # Scrollable transcript body
         self._scroll = QScrollArea()
         self._scroll.setWidgetResizable(True)
@@ -911,7 +962,7 @@ class AeryFloatingHud(QWidget):
         self._feed_layout.addStretch()
 
         self._scroll.setWidget(self._feed_widget)
-        card_lay.addWidget(self._scroll, 1)
+        aery_lay.addWidget(self._scroll, 1)
 
         # Activity strip (only visible while running)
         self._activity_lbl = QLabel("")
@@ -921,7 +972,7 @@ class AeryFloatingHud(QWidget):
             f"border-top:1px solid {ACCENT_SOFT_BORDER}; padding:4px 10px; "
             f"font-family:{FONT_MONO}; font-size:9.5px; font-weight:700;"
         )
-        card_lay.addWidget(self._activity_lbl)
+        aery_lay.addWidget(self._activity_lbl)
 
         # Attachment strip
         self._attach_bar = QFrame()
@@ -931,7 +982,7 @@ class AeryFloatingHud(QWidget):
         self._attach_layout.setContentsMargins(10, 4, 10, 0)
         self._attach_layout.setSpacing(4)
         self._attach_layout.addStretch()
-        card_lay.addWidget(self._attach_bar)
+        aery_lay.addWidget(self._attach_bar)
 
         # Footer Composer (contextual chips appear ONLY when relevant!)
         composer = QFrame()
@@ -1013,7 +1064,23 @@ class AeryFloatingHud(QWidget):
 
         box_lay.addLayout(inner_actions)
         footer_lay.addWidget(self._composer_box)
-        card_lay.addWidget(composer)
+        aery_lay.addWidget(composer)
+
+        self._body_stack.addWidget(self._aery_page)
+
+        from aery_plugin.gee.gee_widget import GeeStudioWidget
+        self._gee_widget = GeeStudioWidget(iface=self.iface, agent=self.agent, parent=self._body_stack)
+        self._gee_widget.request_open_settings.connect(lambda: self._open_settings(initial_tab="gee"))
+        self._gee_widget.project_ready.connect(self._on_external_project_ready)
+        if (
+            self.agent is not None
+            and getattr(self.agent, "tools", None) is not None
+            and hasattr(self.agent.tools, "attach_gee_widget")
+        ):
+            self.agent.tools.attach_gee_widget(self._gee_widget)
+        self._body_stack.addWidget(self._gee_widget)
+
+        card_lay.addWidget(self._body_stack, 1)
 
         self._card.setVisible(False)
         root.addWidget(self._card, 0, Qt.AlignmentFlag.AlignRight)
@@ -1155,12 +1222,53 @@ class AeryFloatingHud(QWidget):
             self._reposition()
         return super().eventFilter(obj, event)
 
+    def set_workspace_mode(self, mode: str) -> None:
+        m = "gee" if str(mode).lower() == "gee" else "aery"
+        self._workspace_mode = m
+        if m == "gee":
+            self._brand_title.setText("AERY GEE")
+            self._mode_switch_btn.setText("Aery")
+            self._mode_switch_btn.setToolTip("Switch back to AeryQGIS Assistant")
+            self._pill_input.setPlaceholderText("Ask GEE IDE AI...")
+            self._body_stack.setCurrentIndex(1)
+            if self._gee_widget is not None:
+                self._gee_widget.refresh_gee_status()
+            if not self._expanded:
+                self.expand()
+                return
+        else:
+            self._brand_title.setText("AERYQGIS")
+            self._mode_switch_btn.setText("GEE")
+            self._mode_switch_btn.setToolTip("Switch to Google Earth Engine Studio")
+            self._pill_input.setPlaceholderText("Ask AeryQGIS...")
+            self._body_stack.setCurrentIndex(0)
+        self._reposition()
+
+    def toggle_workspace_mode(self) -> None:
+        self.set_workspace_mode("aery" if self._workspace_mode == "gee" else "gee")
+
+    def refresh_gee_status(self) -> None:
+        if self._gee_widget is not None:
+            self._gee_widget.refresh_gee_status()
+
     def _reposition(self) -> None:
         parent = self.parentWidget()
-        width = CAPSULE_WIDTH
+        in_ide = (
+            self._expanded
+            and self._workspace_mode == "gee"
+            and self._gee_widget is not None
+        )
+        if in_ide:
+            max_w = (parent.width() - 32) if parent is not None else GEE_IDE_WIDTH
+            width = max(CAPSULE_WIDTH, min(GEE_IDE_WIDTH, max_w))
+        else:
+            width = CAPSULE_WIDTH
+
+        self._card.setFixedWidth(width)
         if self._expanded:
             ph = parent.height() if parent is not None else 700
-            card_h = max(MIN_CARD_HEIGHT, min(MAX_CARD_HEIGHT, ph - CAPSULE_HEIGHT - 40))
+            max_h = 540 if in_ide else MAX_CARD_HEIGHT
+            card_h = max(MIN_CARD_HEIGHT, min(max_h, ph - CAPSULE_HEIGHT - 40))
             self._card.setFixedHeight(card_h)
             total_h = CAPSULE_HEIGHT + CARD_GAP + card_h
         else:
@@ -1184,8 +1292,8 @@ class AeryFloatingHud(QWidget):
             short = model.split("/")[-1] if "/" in model else model
             full = f"{name} · {short}" if short else name
             pill_text = short or name or "Sign in"
-            if len(pill_text) > 14:
-                pill_text = pill_text[:13] + "…"
+            if len(pill_text) > 10:
+                pill_text = pill_text[:9] + "…"
             self._provider_btn.setText(f"{pill_text} ⌄")
             self._provider_btn.setToolTip(f"Active: {full} (click to switch)")
         except Exception:
@@ -1221,6 +1329,17 @@ class AeryFloatingHud(QWidget):
             self._dispatch_prompt(pending[0], pending[1])
         else:
             self.refresh_contextual_chips()
+        if self._gee_widget is not None:
+            self._gee_widget.on_project_changed(project_path)
+
+    def _on_external_project_ready(self, project_path: str) -> None:
+        """Called when the user creates/loads a project from the GEE IDE guard."""
+        if self.agent is not None and project_path:
+            try:
+                self.agent.start_session(os.path.dirname(project_path))
+            except Exception as exc:
+                logger.debug("hud: start_session failed: %s", exc)
+        self.on_project_changed()
 
     def on_project_changed(self) -> None:
         """Auto-dismiss the save/load guard and run any queued prompt once saved."""
@@ -1232,21 +1351,81 @@ class AeryFloatingHud(QWidget):
             except Exception:
                 pass
             self._complete_project_guard(project_path)
+            if self._gee_widget is not None:
+                self._gee_widget.on_project_changed(project_path)
             return
+        if self._gee_widget is not None and _is_project_saved():
+            self._gee_widget.on_project_changed()
         self.refresh_contextual_chips()
 
-    def _open_settings(self) -> None:
+    def _edit_project_profile(self) -> None:
+        """Let the user view, edit, or clear compact project facts."""
+        project_dir = getattr(self.agent, "_project_dir", "") if self.agent else ""
+        if not project_dir:
+            self._append_system_note("Save or load a project before editing its profile.")
+            return
+        current = load_profile(project_dir)
+        text, accepted = QInputDialog.getMultiLineText(
+            self,
+            "Project profile",
+            "Facts Aery should remember for this project (blank clears; max 500 tokens):",
+            current,
+        )
+        if not accepted:
+            return
+        if text.strip():
+            save_profile(project_dir, text)
+            self._append_system_note("Project profile saved.")
+        else:
+            clear_profile(project_dir)
+            self._append_system_note("Project profile cleared.")
+
+    def _cycle_permission_mode(self) -> None:
+        """Cycle permission mode: plan -> ask -> auto -> plan."""
+        order = ["plan", "default", "bypassPermissions"]
+        cur = getattr(self, "_permission_mode", "plan")
+        try:
+            cur = self.agent.tools._permission_mode if self.agent is not None else cur
+        except Exception:
+            pass
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "plan"
+        self._permission_mode = nxt
+        if self.agent is not None:
+            try:
+                self.agent.tools.set_permission_mode(nxt)
+            except Exception:
+                pass
+        label = {"plan": "Plan", "default": "Ask", "bypassPermissions": "Auto"}.get(nxt, nxt)
+        self._mode_btn.setText(label)
+        self._mode_btn.setToolTip(f"Permission mode: {label}")
+        color = {"plan": ACCENT, "default": TEXT_MAIN, "bypassPermissions": "#c0392b"}.get(nxt, TEXT_MAIN)
+        self._mode_btn.setStyleSheet(
+            f"QPushButton {{ background:{BG_INPUT}; color:{color}; "
+            f"border:1px solid {BORDER_INPUT}; border-radius:6px; "
+            f"padding:2px 5px; font-family:{FONT_MONO}; font-size:9px; font-weight:700; }}"
+            f"QPushButton:hover {{ background:#ffffff; border-color:{BORDER_STRONG}; }}"
+        )
+        if nxt == "bypassPermissions":
+            self._append_system_note("WARNING: Auto mode disables all permission prompts. Use with caution.")
+
+    def _open_settings(self, initial_tab: str = "ai") -> None:
         if callable(self._on_open_settings):
-            self._on_open_settings()
+            try:
+                self._on_open_settings(initial_tab=initial_tab)
+            except TypeError:
+                self._on_open_settings()
             self.refresh_provider_label()
+            self.refresh_gee_status()
             return
         try:
             from aery_plugin.provider_settings import AerySettingsDialog
-            dlg = AerySettingsDialog(self.window())
+            project_dir = getattr(self.agent, "_project_dir", "") if self.agent is not None else ""
+            dlg = AerySettingsDialog(self.window(), project_dir=project_dir, initial_tab=initial_tab)
             dlg.exec()
             if self.agent is not None:
                 self.agent.reinitialize()
             self.refresh_provider_label()
+            self.refresh_gee_status()
         except Exception as exc:
             self._append_bubble("error", f"Settings error: {exc}")
 
@@ -1262,6 +1441,9 @@ class AeryFloatingHud(QWidget):
             self._append_bubble("error", f"Tool registry error: {exc}")
 
     def _clear_conversation(self) -> None:
+        if self._workspace_mode == "gee" and self._gee_widget is not None:
+            self._gee_widget.clear_editor()
+            return
         if self.agent is not None:
             try:
                 self.agent.reset()
@@ -1294,6 +1476,9 @@ class AeryFloatingHud(QWidget):
             return
         self._pill_input.clear()
         self.expand()
+        if self._workspace_mode == "gee" and self._gee_widget is not None:
+            self._gee_widget.ask_ide_ai(text)
+            return
         self.send_prompt(text)
 
     def _on_composer_submit(self) -> None:
@@ -1587,7 +1772,7 @@ class AeryFloatingHud(QWidget):
             self._streaming_bubble = None
             self._streaming_card = None
             self._streaming_text = ""
-            pill = _ToolPill(name)
+            pill = _ToolPill(name, str(ev.get("rationale", "")))
             self._active_tools[name] = pill
             self._insert_feed_widget(pill)
             self._set_running(True, status=f"✻ Running {name}...")
@@ -1597,6 +1782,8 @@ class AeryFloatingHud(QWidget):
             pill = self._active_tools.pop(name, None)
             if pill is not None:
                 pill.set_done(str(ev.get("result", "")))
+        elif etype == "self_correction":
+            self._append_system_note(str(ev.get("message", "Correcting tool failure.")))
         elif etype == "tool_error":
             name = ev.get("tool", "tool")
             err = str(ev.get("error", "Tool error"))
@@ -1642,6 +1829,11 @@ class AeryFloatingHud(QWidget):
         self._scroll_to_bottom_settled()
 
     def closeEvent(self, event) -> None:
+        if self._gee_widget is not None:
+            try:
+                self._gee_widget.cleanup()
+            except Exception:
+                pass
         parent = self.parent()
         if parent is not None:
             try:

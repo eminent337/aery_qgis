@@ -57,11 +57,19 @@ def format_compact_viewport(iface: Any) -> Optional[str]:
                 return None
 
         crs_auth = ""
-        wgs84_extent = extent
         try:
             src_crs = canvas.mapSettings().destinationCrs()
             crs_auth = src_crs.authid() if hasattr(src_crs, "authid") else ""
-            if crs_auth and crs_auth != "EPSG:4326":
+        except Exception:
+            src_crs = None
+
+        west = float(extent.xMinimum())
+        south = float(extent.yMinimum())
+        east = float(extent.xMaximum())
+        north = float(extent.yMaximum())
+
+        if src_crs is not None and crs_auth and crs_auth != "EPSG:4326":
+            try:
                 from qgis.core import (
                     QgsCoordinateReferenceSystem,
                     QgsCoordinateTransform,
@@ -69,17 +77,23 @@ def format_compact_viewport(iface: Any) -> Optional[str]:
                 )
                 if isinstance(src_crs, QgsCoordinateReferenceSystem) and src_crs.isValid():
                     dst_crs = QgsCoordinateReferenceSystem("EPSG:4326")
-                    wgs84_extent = QgsCoordinateTransform(
-                        src_crs, dst_crs, QgsProject.instance()
-                    ).transformBoundingBox(extent)
-        except Exception:
-            pass
+                    transform = QgsCoordinateTransform(src_crs, dst_crs, QgsProject.instance())
+                    c1 = transform.transform(extent.xMinimum(), extent.yMinimum())
+                    c2 = transform.transform(extent.xMaximum(), extent.yMinimum())
+                    c3 = transform.transform(extent.xMaximum(), extent.yMaximum())
+                    c4 = transform.transform(extent.xMinimum(), extent.yMaximum())
+                    xs = [c.x() for c in (c1, c2, c3, c4)]
+                    ys = [c.y() for c in (c1, c2, c3, c4)]
+                    west = min(xs)
+                    east = max(xs)
+                    south = min(ys)
+                    north = max(ys)
+            except Exception:
+                pass
 
-        west = float(wgs84_extent.xMinimum())
-        south = float(wgs84_extent.yMinimum())
-        east = float(wgs84_extent.xMaximum())
-        north = float(wgs84_extent.yMaximum())
         if east <= west or north <= south:
+            return None
+        if (east - west) < 1e-6 or (north - south) < 1e-6:
             return None
 
         # Clamp WGS84 bounds safely when transformed

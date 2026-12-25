@@ -25,6 +25,9 @@ class Response:
         if self.status_code >= 400:
             raise HTTPStatusError(self)
 
+    async def aread(self):
+        return self.text.encode("utf-8")
+
     def json(self):
         return json.loads(self.text)
 

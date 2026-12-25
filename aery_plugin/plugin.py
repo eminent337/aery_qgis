@@ -43,6 +43,11 @@ class AeryPlugin:
             agent=self.agent,
             on_open_settings=self._open_settings,
         )
+        # Default to plan mode: agent proposes, user approves the whole plan.
+        try:
+            self.agent.tools.set_permission_mode("default")
+        except Exception:
+            pass
 
         icon_path = os.path.join(os.path.dirname(__file__), "resources", "icons", "aery.svg")
         icon = QIcon(icon_path) if os.path.exists(icon_path) else QIcon()
@@ -78,9 +83,10 @@ class AeryPlugin:
         else:
             self.hud.collapse()
 
-    def _open_settings(self) -> None:
+    def _open_settings(self, initial_tab: str = "ai") -> None:
         parent = self.iface.mainWindow() if self.iface is not None else None
-        dlg = AerySettingsDialog(parent)
+        project_dir = getattr(self.agent, "_project_dir", "") if self.agent is not None else ""
+        dlg = AerySettingsDialog(parent, project_dir=project_dir, initial_tab=initial_tab)
         dlg.exec()
         if self.agent is not None:
             try:
@@ -89,6 +95,8 @@ class AeryPlugin:
                 logger.debug("v2: reinitialize after settings failed: %s", exc)
         if self.hud is not None:
             self.hud.refresh_provider_label()
+            if hasattr(self.hud, "refresh_gee_status"):
+                self.hud.refresh_gee_status()
 
     def _refresh_model_catalogs(self) -> None:
         try:

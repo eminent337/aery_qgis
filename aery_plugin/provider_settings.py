@@ -28,8 +28,10 @@ from PyQt6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -611,22 +613,39 @@ class SessionSwitcherDialog(QDialog):
 
 
 class AerySettingsDialog(QDialog):
-    """Enterprise-grade, modern AI settings panel for Provider and Models."""
+    """Enterprise-grade, modern AI, Project Profile & Earth Engine settings dialog."""
 
-    def __init__(self, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        parent: Optional[QWidget] = None,
+        project_dir: str = "",
+        initial_tab: str = "ai",
+    ):
         super().__init__(parent)
-        self.setWindowTitle("Aerynel AI Configuration")
-        self.setFixedSize(460, 440)
+        self.setWindowTitle("AeryQGIS Settings")
+        self.setFixedSize(480, 500)
         self.setModal(True)
         self.setStyleSheet(_dialog_stylesheet())
+        self._project_dir = (project_dir or "").strip()
+        if not self._project_dir:
+            try:
+                from qgis.core import QgsProject
+                pf = QgsProject.instance().fileName()
+                if pf:
+                    self._project_dir = os.path.dirname(pf)
+            except Exception:
+                self._project_dir = ""
 
         self._build_ui()
         self._refresh()
+        self._refresh_gee_tab()
+        tab_map = {"ai": 0, "profile": 1, "gee": 2}
+        self._tabs.setCurrentIndex(tab_map.get(str(initial_tab).lower(), 0))
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(22, 20, 22, 20)
-        root.setSpacing(14)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(12)
 
         # Header with Logo
         header = QHBoxLayout()
@@ -641,9 +660,9 @@ class AerySettingsDialog(QDialog):
 
         title_col = QVBoxLayout()
         title_col.setSpacing(1)
-        h_title = QLabel("AI Configuration")
+        h_title = QLabel("AeryQGIS Settings")
         h_title.setStyleSheet(f"font-size: 15px; font-weight: 800; color: {TEXT_PRIMARY}; letter-spacing: -0.01em;")
-        h_sub = QLabel("Model provider and active intelligence model")
+        h_sub = QLabel("AI providers, project profile, and Google Earth Engine")
         h_sub.setStyleSheet(f"font-size: 11px; color: {TEXT_MUTED};")
         title_col.addWidget(h_title)
         title_col.addWidget(h_sub)
@@ -651,6 +670,22 @@ class AerySettingsDialog(QDialog):
         header.addStretch()
 
         root.addLayout(header)
+
+        # Tabbed body
+        self._tabs = QTabWidget()
+        self._tabs.setStyleSheet(
+            f"QTabWidget::pane {{ border: 1px solid {BORDER}; border-radius: 8px; background: {BG_DARK}; top: -1px; }}"
+            f"QTabBar::tab {{ background: {BG_PANEL}; color: {TEXT_MUTED}; border: 1px solid {BORDER}; "
+            f"border-bottom: none; border-top-left-radius: 6px; border-top-right-radius: 6px; "
+            f"padding: 6px 14px; font-size: 11px; font-weight: 600; margin-right: 3px; }}"
+            f"QTabBar::tab:selected {{ background: {BG_CARD}; color: {ACCENT}; border-color: {BORDER_LIGHT}; }}"
+        )
+
+        # ── Tab 0: AI Provider ──
+        ai_tab = QWidget()
+        ai_lay = QVBoxLayout(ai_tab)
+        ai_lay.setContentsMargins(12, 12, 12, 12)
+        ai_lay.setSpacing(12)
 
         # Provider Card
         prov_card = QFrame()
@@ -710,7 +745,7 @@ class AerySettingsDialog(QDialog):
         auth_lay.addWidget(self._auth_btn)
 
         prov_lay.addWidget(auth_inner)
-        root.addWidget(prov_card)
+        ai_lay.addWidget(prov_card)
 
         # Model Selection Card
         model_card = QFrame()
@@ -729,9 +764,154 @@ class AerySettingsDialog(QDialog):
         self._model_combo.currentIndexChanged.connect(self._on_model_changed)
         model_lay.addWidget(self._model_combo)
 
-        root.addWidget(model_card)
+        ai_lay.addWidget(model_card)
+        ai_lay.addStretch()
+        self._tabs.addTab(ai_tab, "AI Provider")
 
-        root.addStretch()
+        # ── Tab 1: Project Profile ──
+        prof_tab = QWidget()
+        prof_lay = QVBoxLayout(prof_tab)
+        prof_lay.setContentsMargins(12, 12, 12, 12)
+        prof_lay.setSpacing(10)
+
+        prof_card = QFrame()
+        prof_card.setObjectName("card")
+        pc_lay = QVBoxLayout(prof_card)
+        pc_lay.setContentsMargins(14, 14, 14, 14)
+        pc_lay.setSpacing(8)
+
+        p_hdr = QLabel("SAVED PROJECT PROFILE")
+        p_hdr.setStyleSheet(f"font-size: 10px; font-weight: 700; color: {TEXT_MUTED}; letter-spacing: 0.08em;")
+        pc_lay.addWidget(p_hdr)
+
+        p_hint = QLabel(
+            "Facts Aery remembers for this QGIS project (AOI, CRS conventions, goals). Max 500 tokens."
+        )
+        p_hint.setWordWrap(True)
+        p_hint.setStyleSheet(f"font-size: 10.5px; color: {TEXT_MUTED};")
+        pc_lay.addWidget(p_hint)
+
+        self._profile_edit = QPlainTextEdit()
+        self._profile_edit.setPlaceholderText("e.g. Study area is Tarkwa mining basin, EPSG:32630, focus on Sentinel-1 subsidence...")
+        self._profile_edit.setStyleSheet(
+            f"QPlainTextEdit {{ background: {BG_INPUT}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER}; "
+            f"border-radius: 6px; padding: 8px; font-size: 11px; }}"
+        )
+        pc_lay.addWidget(self._profile_edit, 1)
+
+        self._profile_status = QLabel("")
+        self._profile_status.setStyleSheet(f"font-size: 10px; color: {TEXT_MUTED};")
+        pc_lay.addWidget(self._profile_status)
+
+        p_btns = QHBoxLayout()
+        self._profile_save_btn = QPushButton("Save Profile")
+        self._profile_save_btn.setFixedHeight(28)
+        self._profile_save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._profile_save_btn.setStyleSheet(
+            f"QPushButton {{ background: {ACCENT}; color: {BG_DARK}; border: none; "
+            f"border-radius: 6px; font-size: 11px; font-weight: 700; padding: 0 12px; }}"
+        )
+        self._profile_save_btn.clicked.connect(self._save_project_profile)
+
+        self._profile_clear_btn = QPushButton("Clear Profile")
+        self._profile_clear_btn.setFixedHeight(28)
+        self._profile_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._profile_clear_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {TEXT_MUTED}; border: 1px solid {BORDER_LIGHT}; "
+            f"border-radius: 6px; font-size: 11px; font-weight: 600; padding: 0 12px; }}"
+            f"QPushButton:hover {{ color: {DANGER}; border-color: {DANGER}; }}"
+        )
+        self._profile_clear_btn.clicked.connect(self._clear_project_profile)
+        p_btns.addWidget(self._profile_save_btn)
+        p_btns.addWidget(self._profile_clear_btn)
+        p_btns.addStretch()
+        pc_lay.addLayout(p_btns)
+
+        prof_lay.addWidget(prof_card, 1)
+        self._load_project_profile_tab()
+        self._tabs.addTab(prof_tab, "Project Profile")
+
+        # ── Tab 2: Earth Engine ──
+        gee_tab = QWidget()
+        gee_lay = QVBoxLayout(gee_tab)
+        gee_lay.setContentsMargins(12, 12, 12, 12)
+        gee_lay.setSpacing(12)
+
+        gee_card = QFrame()
+        gee_card.setObjectName("card")
+        gc_lay = QVBoxLayout(gee_card)
+        gc_lay.setContentsMargins(14, 14, 14, 14)
+        gc_lay.setSpacing(10)
+
+        g_hdr = QHBoxLayout()
+        g_title = QLabel("GOOGLE EARTH ENGINE")
+        g_title.setStyleSheet(f"font-size: 10px; font-weight: 700; color: {TEXT_MUTED}; letter-spacing: 0.08em;")
+        g_hdr.addWidget(g_title)
+        g_hdr.addStretch()
+        self._gee_badge = QLabel("Not Signed In")
+        self._gee_badge.setFixedHeight(22)
+        g_hdr.addWidget(self._gee_badge)
+        gc_lay.addLayout(g_hdr)
+
+        g_lbl = QLabel("Google Cloud Project ID")
+        g_lbl.setStyleSheet(f"font-size: 11px; font-weight: 600; color: {TEXT_PRIMARY};")
+        gc_lay.addWidget(g_lbl)
+
+        self._gee_project_edit = QLineEdit()
+        self._gee_project_edit.setPlaceholderText("e.g. ee-your-project-id")
+        self._gee_project_edit.setFixedHeight(32)
+        self._gee_project_edit.setStyleSheet(
+            f"QLineEdit {{ background: {BG_INPUT}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER}; "
+            f"border-radius: 6px; padding: 0 10px; font-size: 11px; }}"
+            f"QLineEdit:focus {{ border-color: {ACCENT}; }}"
+        )
+        gc_lay.addWidget(self._gee_project_edit)
+
+        self._gee_msg = QLabel("Uses local Python earthengine-api OAuth credentials (~/.config/earthengine).")
+        self._gee_msg.setWordWrap(True)
+        self._gee_msg.setStyleSheet(f"font-size: 10px; color: {TEXT_MUTED};")
+        gc_lay.addWidget(self._gee_msg)
+
+        g_btns = QHBoxLayout()
+        self._gee_signin_btn = QPushButton("Sign in with Google")
+        self._gee_signin_btn.setFixedHeight(30)
+        self._gee_signin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gee_signin_btn.setStyleSheet(
+            f"QPushButton {{ background: {ACCENT}; color: {BG_DARK}; border: none; "
+            f"border-radius: 6px; font-size: 11px; font-weight: 700; padding: 0 12px; }}"
+        )
+        self._gee_signin_btn.clicked.connect(self._on_gee_signin)
+
+        self._gee_init_btn = QPushButton("Save && Test")
+        self._gee_init_btn.setFixedHeight(30)
+        self._gee_init_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gee_init_btn.setStyleSheet(
+            f"QPushButton {{ background: {BG_CARD}; color: {TEXT_PRIMARY}; border: 1px solid {BORDER_LIGHT}; "
+            f"border-radius: 6px; font-size: 11px; font-weight: 600; padding: 0 10px; }}"
+        )
+        self._gee_init_btn.clicked.connect(self._on_gee_save_and_test)
+
+        self._gee_signout_btn = QPushButton("Disconnect")
+        self._gee_signout_btn.setFixedHeight(30)
+        self._gee_signout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gee_signout_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {TEXT_MUTED}; border: 1px solid {BORDER_LIGHT}; "
+            f"border-radius: 6px; font-size: 11px; font-weight: 600; padding: 0 10px; }}"
+            f"QPushButton:hover {{ color: {DANGER}; border-color: {DANGER}; }}"
+        )
+        self._gee_signout_btn.clicked.connect(self._on_gee_signout)
+
+        g_btns.addWidget(self._gee_signin_btn)
+        g_btns.addWidget(self._gee_init_btn)
+        g_btns.addWidget(self._gee_signout_btn)
+        g_btns.addStretch()
+        gc_lay.addLayout(g_btns)
+
+        gee_lay.addWidget(gee_card)
+        gee_lay.addStretch()
+        self._tabs.addTab(gee_tab, "Earth Engine")
+
+        root.addWidget(self._tabs, 1)
 
         # Footer Actions
         footer = QHBoxLayout()
@@ -746,10 +926,127 @@ class AerySettingsDialog(QDialog):
             f" border-radius: 6px; font-size: 11px; font-weight: 700; }}"
             f" QPushButton:hover {{ background: {ACCENT_HOVER}; }}"
         )
-        done_btn.clicked.connect(self.accept)
+        done_btn.clicked.connect(self._on_done)
         footer.addWidget(done_btn)
 
         root.addLayout(footer)
+
+    def _on_done(self) -> None:
+        try:
+            from aery_plugin.gee.gee_auth import save_gee_project_id
+            pid = self._gee_project_edit.text().strip()
+            if pid:
+                save_gee_project_id(pid)
+        except Exception:
+            pass
+        self.accept()
+
+    # ── Project Profile Tab Helpers ────────────────────────────────────────
+
+    def _load_project_profile_tab(self) -> None:
+        if not self._project_dir:
+            self._profile_edit.setEnabled(False)
+            self._profile_save_btn.setEnabled(False)
+            self._profile_clear_btn.setEnabled(False)
+            self._profile_status.setText("Save or open a QGIS project to edit its profile.")
+            return
+        from aery_plugin.project_profile import load_profile
+        self._profile_edit.setPlainText(load_profile(self._project_dir))
+        self._profile_status.setText(f"Project folder: {self._project_dir}")
+
+    def _save_project_profile(self) -> None:
+        if not self._project_dir:
+            return
+        from aery_plugin.project_profile import clear_profile, save_profile
+        text = self._profile_edit.toPlainText().strip()
+        if text:
+            save_profile(self._project_dir, text)
+            self._profile_status.setText("Project profile saved.")
+        else:
+            clear_profile(self._project_dir)
+            self._profile_status.setText("Project profile cleared.")
+
+    def _clear_project_profile(self) -> None:
+        if not self._project_dir:
+            return
+        from aery_plugin.project_profile import clear_profile
+        clear_profile(self._project_dir)
+        self._profile_edit.clear()
+        self._profile_status.setText("Project profile cleared.")
+
+    # ── Earth Engine Tab Helpers ───────────────────────────────────────────
+
+    def _refresh_gee_tab(self) -> None:
+        from aery_plugin.gee.gee_auth import get_gee_status, load_gee_project_id
+        st = get_gee_status()
+        self._gee_project_edit.setText(load_gee_project_id())
+        if st.get("initialized"):
+            self._gee_badge.setText("● Connected")
+            self._gee_badge.setStyleSheet(
+                f"background: rgba(63, 185, 80, 0.15); color: {SUCCESS}; border: 1px solid rgba(63, 185, 80, 0.3);"
+                f" border-radius: 11px; font-size: 10px; font-weight: 600; padding: 0 8px;"
+            )
+            self._gee_msg.setText(f"Earth Engine initialized (project: {st.get('project_id') or 'default'}).")
+        elif st.get("authenticated"):
+            self._gee_badge.setText("● Credentials Ready")
+            self._gee_badge.setStyleSheet(
+                f"background: rgba(45, 212, 191, 0.15); color: {ACCENT}; border: 1px solid rgba(45, 212, 191, 0.3);"
+                f" border-radius: 11px; font-size: 10px; font-weight: 600; padding: 0 8px;"
+            )
+            self._gee_msg.setText("OAuth credentials found. Click 'Save & Test' to initialize Earth Engine.")
+        else:
+            self._gee_badge.setText("● Not Signed In")
+            self._gee_badge.setStyleSheet(
+                f"background: rgba(248, 81, 73, 0.12); color: {DANGER}; border: 1px solid rgba(248, 81, 73, 0.3);"
+                f" border-radius: 11px; font-size: 10px; font-weight: 600; padding: 0 8px;"
+            )
+            if not st.get("ee_installed"):
+                self._gee_msg.setText(st.get("error") or "earthengine-api is not installed.")
+
+    def _on_gee_save_and_test(self) -> None:
+        from aery_plugin.gee.gee_auth import initialize_gee, save_gee_project_id
+        pid = self._gee_project_edit.text().strip()
+        save_gee_project_id(pid)
+        st = initialize_gee(project_id=pid)
+        self._refresh_gee_tab()
+        if st.get("initialized"):
+            self._gee_msg.setText(f"Connected to Earth Engine (project: {pid or 'default'}).")
+        else:
+            self._gee_msg.setText(f"Error: {st.get('error') or 'Initialization failed.'}")
+
+    def _on_gee_signin(self) -> None:
+        from aery_plugin.gee.gee_auth import authenticate_gee_browser, save_gee_project_id
+        pid = self._gee_project_edit.text().strip()
+        if pid:
+            save_gee_project_id(pid)
+        self._gee_signin_btn.setEnabled(False)
+        self._gee_msg.setText("Opening browser for Google Earth Engine sign-in...")
+        res: dict = {}
+
+        def _done(ok: bool, msg: str) -> None:
+            res["ok"] = ok
+            res["msg"] = msg
+
+        def _on_url(url: str) -> None:
+            res["url"] = url
+
+        t = authenticate_gee_browser(on_done=_done, on_url=_on_url, project_id=pid, force=True)
+
+        def _poll() -> None:
+            if t.is_alive():
+                QTimer.singleShot(350, _poll)
+                return
+            self._gee_signin_btn.setEnabled(True)
+            self._gee_msg.setText(res.get("msg") or "Done.")
+            self._refresh_gee_tab()
+
+        QTimer.singleShot(350, _poll)
+
+    def _on_gee_signout(self) -> None:
+        from aery_plugin.gee.gee_auth import sign_out_gee
+        sign_out_gee()
+        self._refresh_gee_tab()
+        self._gee_msg.setText("Earth Engine disconnected from AeryQGIS.")
     def _populate_models(self) -> None:
         pid = self._prov_combo.currentData() or "kilo"
         self._model_combo.blockSignals(True)

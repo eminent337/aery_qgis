@@ -415,11 +415,12 @@ def register_eo_tools(registry: Any) -> None:
         url = params["url"]
         layer_name = params.get("layer_name", "Satellite COG")
         probe = params.get("probe", True)
+        zoom_to_layer = params.get("zoom_to_layer", True)
         code = f"""
 from aery_plugin.geospatial_tools import load_cog_layer
-res = load_cog_layer({repr(url)}, {repr(layer_name)}, iface=iface, probe={repr(bool(probe))})
+res = load_cog_layer({repr(url)}, {repr(layer_name)}, iface=iface, probe={repr(bool(probe))}, zoom_to_layer={repr(bool(zoom_to_layer))})
 if res.get("success"):
-    result = f"COG layer loaded: {{res.get('layer_name')}} (CRS: {{res.get('crs')}})"
+    result = f"COG layer loaded: {{res.get('layer_name')}} (CRS: {{res.get('crs')}}, zoomed: {{res.get('zoomed')}}, canvas_crs: {{res.get('canvas_crs')}})"
 else:
     result = f"Failed: {{res.get('error')}}"
 if res.get("detail"):
@@ -453,6 +454,7 @@ if res.get("detail"):
                 "url": {"type": "string", "description": "Direct HTTP(S) URL to the COG GeoTIFF file."},
                 "layer_name": {"type": "string", "description": "Display name for the layer in QGIS", "default": "Satellite COG"},
                 "probe": {"type": "boolean", "description": "Preflight the URL with a 1-byte ranged GET before loading (default true).", "default": True},
+                "zoom_to_layer": {"type": "boolean", "description": "Zoom canvas to the loaded COG layer extent (default true).", "default": True},
             },
             "required": ["url"],
         },

@@ -69,6 +69,18 @@ class ToolDispatcher:
             return None
         return None
 
+    def _rationale_for(self, tool_name: str) -> str:
+        """Return a compact, user-visible reason for this tool invocation."""
+        try:
+            tool = getattr(self.agent.tools, "_tools", {}).get(tool_name, {})
+            description = str(tool.get("description", "")).strip()
+            if description:
+                first = description.split(".", 1)[0].strip()
+                return first[:180]
+        except Exception:
+            pass
+        return f"Run {tool_name.replace('_', ' ')}"
+
     async def execute_all(
         self,
         tool_calls: list[dict],
@@ -108,7 +120,7 @@ class ToolDispatcher:
                 return tc, name, err, True
 
         if on_event:
-            on_event({"type": "tool_start", "tool": name, "params": args})
+            on_event({"type": "tool_start", "tool": name, "params": args, "rationale": self._rationale_for(name)})
 
         # Pre-dispatch schema check (matches Aerynel Zod guardrails)
         validation_err = validate_tool_args(self._schema_for(name), args)
