@@ -56,6 +56,11 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
         "There is no 'native:savevectorlayer' algorithm; use the export_layer tool or 'native:savefeatures'.",
     ),
     (
+        "layout_page_collection_setpagesize",
+        re.compile(r".*QgsLayoutPageCollection.*has no attribute 'setPageSize'.*", re.I),
+        "Call setPageSize(...) on layout.pageCollection().page(0) (after layout.initializeDefaults()), not on QgsLayoutPageCollection — or use the multi_map_layout tool.",
+    ),
+    (
         "blend_mode_type_mismatch",
         re.compile(r".*setBlendMode.*unexpected type.*BlendMode.*", re.I),
         "QgsMapLayer.setBlendMode() requires QPainter.CompositionMode (or QgsPainting.getCompositionMode(Qgis.BlendMode.X)), not Qgis.BlendMode directly. Prefer set_layer_style(layer_name=..., blend_mode='multiply'/'normal').",
@@ -121,6 +126,11 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
         "QgsProcessingUtils.mapLayerFromString(layer_str, context) requires a QgsProcessingContext as the second argument. Note processing.run() already returns live QgsMapLayer objects for memory:/TEMPORARY_OUTPUT.",
     ),
     (
+        "qgs_module_typo",
+        re.compile(r".*No module named 'qgs'.*", re.I),
+        "Typo: module name is 'qgis' (e.g. 'from qgis.core import ...'), not 'qgs'.",
+    ),
+    (
         "import_error",
         re.compile(r"^ImportError:\s+(?:cannot\s+import\s+name\s+)'?([^'\s]+)'?"),
         "Cannot import {0}. If the error reads \"cannot import name X from "
@@ -149,6 +159,11 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
         "gdal:warpreproject, clip to the area of interest first, or load a "
         "smaller COG overview. For heavy vector layers, add a spatial or "
         "attribute filter before the operation. Then retry the smaller job.",
+    ),
+    (
+        "gpkg_unique_fid_constraint",
+        re.compile(r".*UNIQUE constraint failed.*\.fid.*", re.I),
+        "GeoPackage export failed due to duplicate 'fid' values (common after native:multiparttosingleparts). Use the export_layer tool (which auto-drops duplicate 'fid' so GPKG assigns fresh unique IDs), or drop 'fid' via native:deletecolumn before saving.",
     ),
     (
         "algorithm_failed",

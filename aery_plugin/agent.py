@@ -161,7 +161,7 @@ class Agent(QObject):
 
     MAX_TOOL_RESULT_CHARS = 12_000
     MAX_HISTORY_MESSAGES = 60
-    MAX_TURNS = 25
+    MAX_TURNS = 40
 
     def __init__(self, executor=None, iface=None):
         super().__init__()

@@ -672,6 +672,10 @@ class ToolRegistry:
                 line = "iface.mapCanvas().refresh()"
             if "CompositionMode_Normal" in line:
                 line = line.replace("CompositionMode_Normal", "CompositionMode_SourceOver")
+            if line.lstrip().startswith("from qgs."):
+                line = line.replace("from qgs.", "from qgis.", 1)
+            elif line.lstrip().startswith("import qgs."):
+                line = line.replace("import qgs.", "import qgis.", 1)
             if ".setBlendMode(" in line and "Qgis.BlendMode." in line:
                 line = _blend_re.sub(r".setBlendMode(QgsPainting.getCompositionMode(\1))", line)
             lines.append(line)
@@ -1145,21 +1149,45 @@ result = "Visibility toggled"
         layer_name, output_path = params["layer_name"], params["output_path"]
         driver = params.get("driver", "GeoPackage")
         code = f"""
-import os, processing
-from qgis.core import QgsProject
+import os
+from qgis.core import QgsProject, QgsVectorFileWriter, QgsVectorLayer
 layer = next((l for l in QgsProject.instance().mapLayers().values() if l.name() == {repr(layer_name)} or l.id() == {repr(layer_name)}), None)
 if layer is None:
     raise ValueError("Layer not found.")
 out_path = {repr(output_path)}
 if not os.path.isabs(out_path) and project_dir:
     out_path = os.path.abspath(os.path.join(project_dir, out_path))
-processing.run("native:savefeatures", {{
-    'INPUT': layer,
-    'OUTPUT': out_path,
-    'LAYER_NAME': layer.name(),
-    'DATASOURCE_OPTIONS': f'driver={driver}'
-}})
-result = f"Exported to {{out_path}}"
+os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+_drv_raw = str({repr(driver)} or "").strip()
+_drv_low = _drv_raw.lower()
+_ext_low = os.path.splitext(out_path)[1].lower()
+if _drv_low in ("geopackage", "gpkg") or (not _drv_raw and _ext_low == ".gpkg") or _ext_low == ".gpkg":
+    _ogr_driver = "GPKG"
+elif _drv_low == "geojson" or _ext_low == ".geojson":
+    _ogr_driver = "GeoJSON"
+elif _drv_low in ("shapefile", "shp", "esri shapefile") or _ext_low == ".shp":
+    _ogr_driver = "ESRI Shapefile"
+else:
+    _ogr_driver = _drv_raw or "GPKG"
+if not isinstance(layer, QgsVectorLayer):
+    raise ValueError(f"export_layer currently supports vector layers; got '{{type(layer).__name__}}'.")
+opts = QgsVectorFileWriter.SaveVectorOptions()
+opts.driverName = _ogr_driver
+opts.fileEncoding = "UTF-8"
+opts.layerName = layer.name()
+opts.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteFile
+if _ogr_driver == "GPKG":
+    # Drop any pre-existing 'fid' column so OGR/SQLite assigns fresh unique primary keys
+    # (avoids UNIQUE constraint failed after native:multiparttosingleparts).
+    _keep_idx = [i for i, f in enumerate(layer.fields()) if f.name().lower() != "fid"]
+    if len(_keep_idx) < len(layer.fields()):
+        opts.attributes = _keep_idx
+err, err_msg, new_file, new_layer = QgsVectorFileWriter.writeAsVectorFormatV3(
+    layer, out_path, QgsProject.instance().transformContext(), opts
+)
+if err != QgsVectorFileWriter.WriterError.NoError:
+    raise RuntimeError(f"Failed to export '{{layer.name()}}' to '{{out_path}}': {{err_msg or err}}")
+result = f"Exported to {{new_file or out_path}}"
 """
         return await self._execute_qgis_code({"code": code})
 
@@ -1182,7 +1210,7 @@ result = "Layer removed"
         order = params.get("order") or []
         code = f"""
 from qgis.core import QgsProject
-from aery_plugin.geospatial_tools import _move_layer_tree_node, auto_order_layers
+from aery_plugin.geospatial_tools import _layer_cartographic_rank, _move_layer_tree_node, auto_order_layers
 project = QgsProject.instance()
 root = project.layerTreeRoot()
 try:
@@ -1217,6 +1245,16 @@ if _order:
         if parent is root:
             _move_layer_tree_node(root, node, pos)
             pos += 1
+    # Never leave unlisted non-basemap layers buried underneath an opaque XYZ/WMS basemap
+    def _is_basemap_node(n):
+        lyr = n.layer() if hasattr(n, "layer") else None
+        return lyr is not None and _layer_cartographic_rank(lyr) >= 5
+    children_now = list(root.children())
+    first_bm_idx = next((idx for idx, n in enumerate(children_now) if _is_basemap_node(n)), None)
+    if first_bm_idx is not None:
+        trapped = [n for n in children_now[first_bm_idx + 1:] if not _is_basemap_node(n)]
+        for offset, tnode in enumerate(trapped):
+            _move_layer_tree_node(root, tnode, first_bm_idx + offset)
 elif _direction == 'auto' or not _layer_name:
     auto_order_layers(iface=None)
 else:

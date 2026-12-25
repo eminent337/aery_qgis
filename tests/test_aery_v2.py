@@ -2587,12 +2587,13 @@ def test_cartographic_auto_order_and_reorder_layers_tool(qgis_app, tmp_path):
     asyncio.run(reg._execute_reorder_layers({"layer_name": "Survey Benchmarks", "direction": "top"}))
     assert [c.name() for c in proj.layerTreeRoot().children()][0] == "Survey Benchmarks"
 
-    # Explicit order=[...] arranges stack in one call
+    # Explicit order=[...] places named non-basemap layers at the top while keeping basemaps below unlisted layers
     asyncio.run(reg._execute_reorder_layers({
         "order": ["Achimota Boundary", "Clipped Achimota DEM", "OpenStreetMap"],
     }))
-    top3 = [c.name() for c in proj.layerTreeRoot().children()[:3]]
-    assert top3 == ["Achimota Boundary", "Clipped Achimota DEM", "OpenStreetMap"]
+    names = [c.name() for c in proj.layerTreeRoot().children()]
+    assert names[:2] == ["Achimota Boundary", "Clipped Achimota DEM"]
+    assert names[-1] == "OpenStreetMap"
 
     # direction="auto" restores standard cartographic order
     asyncio.run(reg._execute_reorder_layers({"direction": "auto"}))
@@ -3757,3 +3758,180 @@ def test_fetch_osm_features_all_geom_types_boundary_clip_and_utm_reproject(monke
     prompt = build_system_prompt("2 layers loaded")
     assert "fetch_osm_features" in prompt
     assert len(prompt) < 6000, f"System prompt exceeded 6000 chars: {len(prompt)}"
+
+
+def test_multi_map_layout_qgis4_pdf_reorder_basemap_guard_and_classifier(tmp_path):
+    """QGIS 4 multi_map_layout exports valid PDF w/ legend/scalebar/north arrow in right CRS, and reorder_layers keeps vectors above basemaps."""
+    import asyncio
+    import os
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsFeature,
+        QgsGeometry,
+        QgsLayoutItemLegend,
+        QgsLayoutItemMap,
+        QgsLayoutItemScaleBar,
+        QgsProject,
+        QgsRasterLayer,
+        QgsVectorLayer,
+    )
+    from aery_plugin.error_classifier import classify
+    from aery_plugin.geospatial_tools import multi_map_layout
+    from aery_plugin.tools import ToolRegistry
+
+    proj = QgsProject.instance()
+    old_crs = proj.crs()
+    proj.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+
+    # Polygon in EPSG:32630 over Shai-Osudoku, Ghana (around 0.05E, 5.95N -> ~837k E, 658k N in UTM 30N)
+    vl = QgsVectorLayer("Polygon?crs=EPSG:32630", "Solar Candidates Layout Test", "memory")
+    assert vl.isValid()
+    f = QgsFeature()
+    f.setGeometry(QgsGeometry.fromWkt("POLYGON((820000 645000, 860000 645000, 860000 675000, 820000 675000, 820000 645000))"))
+    vl.dataProvider().addFeatures([f])
+    proj.addMapLayer(vl)
+
+    riv = QgsVectorLayer("LineString?crs=EPSG:32630", "Unlisted Rivers Test", "memory")
+    assert riv.isValid()
+    rf = QgsFeature()
+    rf.setGeometry(QgsGeometry.fromWkt("LINESTRING(825000 650000, 855000 670000)"))
+    riv.dataProvider().addFeatures([rf])
+    proj.addMapLayer(riv)
+
+    bm = QgsRasterLayer(
+        "type=xyz&url=https://tile.openstreetmap.org/{z}/{x}/{y}.png&zmax=19&zmin=0",
+        "Test OSM Basemap",
+        "wms",
+    )
+    proj.addMapLayer(bm)
+
+    try:
+        # 1) multi_map_layout single A4 landscape PDF auto-fits layer in EPSG:3857 (Ghana, NOT Nigeria!)
+        pdf_path = str(tmp_path / "solar_layout_a4.pdf")
+        res = multi_map_layout(
+            "Solar A4 Test",
+            pdf_path,
+            paper_format="A4",
+            orientation="landscape",
+            panels=[{"title": "Shai Osudoku Solar Suitability", "layer_set": ["Solar Candidates Layout Test"]}],
+        )
+        assert res["success"] is True
+        assert os.path.isfile(pdf_path) and res["bytes"] > 1000
+        assert res["crs"] == "EPSG:3857"
+
+        layout = proj.layoutManager().layoutByName("Solar A4 Test")
+        assert layout is not None
+        items = layout.items()
+        maps = [it for it in items if isinstance(it, QgsLayoutItemMap)]
+        legends = [it for it in items if isinstance(it, QgsLayoutItemLegend)]
+        scalebars = [it for it in items if isinstance(it, QgsLayoutItemScaleBar)]
+        assert len(maps) == 1 and len(legends) == 1 and len(scalebars) == 1
+        ext = maps[0].extent()
+        # Ghana longitude (-0.1..0.3) in EPSG:3857 is roughly -11k..+33k (NOT Nigeria ~800k!)
+        assert -50000 < ext.xMinimum() < 50000 and ext.xMaximum() < 100000
+
+        # 2) Explicit WGS84 degree extent auto-transforms to EPSG:3857 meters
+        pdf_deg = str(tmp_path / "solar_deg.pdf")
+        res_deg = multi_map_layout(
+            "Solar Deg Test",
+            pdf_deg,
+            paper_format="A4",
+            orientation="landscape",
+            panels=[{"title": "Deg Extent Test", "layer_set": ["Solar Candidates Layout Test"], "extent": "-0.1,5.8,0.3,6.1"}],
+        )
+        assert res_deg["success"] is True
+        ext_deg = [it for it in proj.layoutManager().layoutByName("Solar Deg Test").items() if isinstance(it, QgsLayoutItemMap)][0].extent()
+        assert ext_deg.xMinimum() < -5000 and ext_deg.xMaximum() > 25000 and ext_deg.yMinimum() > 600000
+
+        # 3) reorder_layers(order=[...]) keeps unlisted non-basemap layers ABOVE basemap
+        captured = {}
+        reg = ToolRegistry(executor=None, iface=None, agent=None)
+
+        async def _fake_exec(args):
+            captured["code"] = args["code"]
+            return "ok"
+
+        reg._execute_qgis_code = _fake_exec
+        asyncio.run(reg._execute_reorder_layers({"order": ["Solar Candidates Layout Test", "Test OSM Basemap"]}))
+        ns = {"iface": None, "result": None}
+        exec(captured["code"], ns, ns)
+        final_names = [c.name() for c in proj.layerTreeRoot().children()]
+        assert final_names.index("Unlisted Rivers Test") < final_names.index("Test OSM Basemap"), (
+            f"Unlisted vector layer was buried under basemap: {final_names}"
+        )
+    finally:
+        for nm in ("Solar A4 Test", "Solar Deg Test"):
+            ly = proj.layoutManager().layoutByName(nm)
+            if ly is not None:
+                proj.layoutManager().removeLayout(ly)
+        for lyr in (vl, riv, bm):
+            if proj.mapLayer(lyr.id()) is not None:
+                proj.removeMapLayer(lyr.id())
+        if old_crs.isValid():
+            proj.setCrs(old_crs)
+
+    # 4) Classifier hint for QgsLayoutPageCollection.setPageSize
+    assert classify(AttributeError("'QgsLayoutPageCollection' object has no attribute 'setPageSize'"))["category"] == "layout_page_collection_setpagesize"
+
+
+def test_run5_export_layer_duplicate_fid_max_turns_and_classifier(tmp_path):
+    """Regression test for Run 5 max-turns: export_layer drops duplicate GPKG fid, MAX_TURNS>=40, qgs typo rewrite, classifier hints."""
+    import asyncio
+    from PyQt6.QtCore import QMetaType
+    from qgis.core import QgsFeature, QgsField, QgsGeometry, QgsProject, QgsVectorLayer
+    from aery_plugin.agent import Agent
+    from aery_plugin.error_classifier import classify
+    from aery_plugin.tools import ToolRegistry
+
+    # 1) Layer with duplicate fid=1 (reproducing native:multiparttosingleparts output) exports cleanly to GPKG
+    proj = QgsProject.instance()
+    vl = QgsVectorLayer("Polygon?crs=EPSG:32630", "Dup FID Candidates", "memory")
+    assert vl.isValid()
+    vl.dataProvider().addAttributes([
+        QgsField("fid", QMetaType.Type.Int),
+        QgsField("area_ha", QMetaType.Type.Double),
+    ])
+    vl.updateFields()
+    expected_areas = [120.5, 45.2, 88.9]
+    feats = []
+    for idx, area in enumerate(expected_areas):
+        f = QgsFeature(vl.fields())
+        x0 = idx * 1000.0
+        f.setGeometry(QgsGeometry.fromWkt(f"POLYGON(({x0} 0, {x0+500} 0, {x0+500} 500, {x0} 500, {x0} 0))"))
+        f.setAttributes([1, area])  # intentionally duplicate fid=1
+        feats.append(f)
+    vl.dataProvider().addFeatures(feats)
+    proj.addMapLayer(vl)
+
+    class _SyncReg(ToolRegistry):
+        async def _execute_qgis_code(self, params: dict, on_progress=None) -> str:
+            ns = {"iface": None, "project_dir": str(tmp_path), "result": None}
+            exec(params["code"], ns, ns)
+            return str(ns.get("result", ""))
+
+    reg = _SyncReg(executor=None, iface=None, agent=None)
+    try:
+        for drv_label, fname in (("GPKG", "cand_gpkg.gpkg"), ("GeoPackage", "cand_geopackage.gpkg")):
+            out_p = str(tmp_path / fname)
+            msg = asyncio.run(reg._execute_export_layer({
+                "layer_name": "Dup FID Candidates",
+                "output_path": out_p,
+                "driver": drv_label,
+            }))
+            assert "Exported to" in msg
+            loaded = QgsVectorLayer(out_p, "Loaded Test", "ogr")
+            assert loaded.isValid() and loaded.featureCount() == 3
+            got_areas = sorted(f["area_ha"] for f in loaded.getFeatures())
+            assert got_areas == sorted(expected_areas)
+    finally:
+        proj.removeMapLayer(vl.id())
+
+    # 2) MAX_TURNS raised to give complex multi-step workflows headroom
+    assert Agent.MAX_TURNS >= 40
+
+    # 3) `from qgs.` typo rewrite
+    assert ToolRegistry._normalize_qgis4_code("from qgs.core import QgsProject") == "from qgis.core import QgsProject"
+
+    # 4) Classifier hints for duplicate fid & qgs typo
+    assert classify(RuntimeError("UNIQUE constraint failed: solar_candidates_gt25ha.fid"))["category"] == "gpkg_unique_fid_constraint"
+    assert classify(ModuleNotFoundError("No module named 'qgs'"))["category"] == "qgs_module_typo"

@@ -1584,107 +1584,324 @@ def set_layer_style(layer: str, style: str, band: int = 1,
 def multi_map_layout(layout_name: str, output_path: str,
                      paper_format: str = "A3", orientation: str = "landscape",
                      grid: str = "", panels: list = None,
-                     margin_mm: float = 20, iface=None) -> dict:
-    """Create a single print-layout PDF with multiple map panels arranged in a grid.
+                     margin_mm: float = 15, iface=None) -> dict:
+    """Create a QGIS 4 print-layout PDF (single map w/ legend+scalebar+north arrow, or multi-panel grid).
 
     Args:
         layout_name: Name for the new QgsPrintLayout.
-        output_path: Full path to export (PDF).
+        output_path: Output PDF path (relative to project dir if saved).
         paper_format: Paper size (A2, A3, A4, Letter).
         orientation: 'portrait' or 'landscape'.
         grid: 'rows,cols' e.g. '2,2' (default: auto from panel count).
-        panels: List of dicts with 'title', 'layer_set', 'extent'.
-        margin_mm: Page margin in mm (default: 20).
+        panels: List of dicts with 'title', 'layer_set', 'extent' ('xmin,ymin,xmax,ymax' or list).
+        margin_mm: Page margin in mm (default: 15).
         iface: QGIS iface object (auto-injected by executor).
 
     Returns:
-        Dict with success status and output path.
+        Dict with success status, output path, layout metadata, and byte size.
     """
+    import math
+    import os
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QColor, QFont
     from qgis.core import (
-        QgsProject, QgsPrintLayout, QgsLayoutItemPage,
-        QgsLayoutItemMap, QgsLayoutItemLabel, QgsLayoutExporter,
-        QgsLayoutPoint, QgsLayoutSize, QgsRectangle, QFont,
+        QgsCoordinateReferenceSystem,
+        QgsCoordinateTransform,
+        QgsLayoutExporter,
+        QgsLayoutItemLabel,
+        QgsLayoutItemLegend,
+        QgsLayoutItemMap,
+        QgsLayoutItemPage,
+        QgsLayoutItemScaleBar,
+        QgsLayoutMeasurement,
+        QgsLayoutPoint,
+        QgsLayoutSize,
+        QgsPrintLayout,
+        QgsProject,
+        QgsRectangle,
+        QgsUnitTypes,
     )
-    from PyQt6.QtCore import QRectF
 
-    panels = panels or []
+    MM = QgsUnitTypes.LayoutUnit.LayoutMillimeters
     proj = QgsProject.instance()
+    root = proj.layerTreeRoot()
     mgr = proj.layoutManager()
 
-    # Remove existing layout with same name
-    for i in range(mgr.printLayouts().count()):
-        if mgr.printLayouts().at(i).name() == layout_name:
-            mgr.removeLayout(mgr.printLayouts().at(i))
+    # Resolve output path & ensure parent directory exists
+    out_file = str(output_path or "").strip()
+    if not out_file:
+        raise ValueError("output_path is required for multi_map_layout.")
+    if not os.path.isabs(out_file):
+        pf = proj.fileName()
+        base_dir = os.path.dirname(pf) if pf else os.getcwd()
+        out_file = os.path.abspath(os.path.join(base_dir, out_file))
+    parent_dir = os.path.dirname(out_file)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+
+    # Remove any existing layout with the same name (QGIS 4 returns a Python list)
+    for existing in list(mgr.printLayouts()):
+        if existing.name() == layout_name:
+            mgr.removeLayout(existing)
 
     layout = QgsPrintLayout(proj)
-    page = layout.pageCollection().pages()[0]
-    page.setPageSize(paper_format,
-                     QgsLayoutItemPage.Orientation.Landscape if orientation == "landscape"
-                     else QgsLayoutItemPage.Orientation.Portrait)
+    layout.initializeDefaults()
+    layout.setName(layout_name)
+    page = layout.pageCollection().page(0)
+    page.setPageSize(
+        paper_format,
+        QgsLayoutItemPage.Orientation.Landscape
+        if str(orientation).strip().lower() == "landscape"
+        else QgsLayoutItemPage.Orientation.Portrait,
+    )
+    page_w = float(page.pageSize().width())
+    page_h = float(page.pageSize().height())
+    margin = max(6.0, float(margin_mm or 15.0))
 
-    usable_w = page.pageSize().width() - margin_mm * 2
-    usable_h = page.pageSize().height() - margin_mm * 2
+    # Build ordered map of layers in layer-tree order (top -> bottom)
+    tree_layers = [l for l in root.layerOrder() if l is not None and l.isValid()]
+    if not tree_layers:
+        tree_layers = [l for l in proj.mapLayers().values() if l.isValid()]
+    visible_layers = []
+    for lyr in tree_layers:
+        node = root.findLayer(lyr.id())
+        if node is None or node.isVisible():
+            visible_layers.append(lyr)
 
-    n_panels = len(panels) if panels else 1
-    if grid == "auto" or not grid:
-        cols = math.ceil(math.sqrt(n_panels))
-        rows = math.ceil(n_panels / cols)
+    def _is_basemap_lyr(lyr) -> bool:
+        try:
+            src = str(lyr.source() or "").lower()
+            prov = str(lyr.providerType() or "").lower()
+            return prov == "wms" and "type=xyz" in src and "earthengine.googleapis.com" not in src
+        except Exception:
+            return False
+
+    def _resolve_panel_layers(layer_set) -> list:
+        if not layer_set:
+            return list(visible_layers)
+        want = [str(nm or "").strip() for nm in layer_set if str(nm or "").strip()]
+        want_low = [w.lower() for w in want]
+        picked = []
+        seen = set()
+        for lyr in tree_layers:
+            nm_low = lyr.name().lower()
+            if lyr.name() in want or lyr.id() in want or nm_low in want_low:
+                if lyr.id() not in seen:
+                    picked.append(lyr)
+                    seen.add(lyr.id())
+        # Fallback: substring match for any unresolved names
+        if len(picked) < len(want):
+            for w_low in want_low:
+                for lyr in tree_layers:
+                    if lyr.id() not in seen and w_low in lyr.name().lower():
+                        picked.append(lyr)
+                        seen.add(lyr.id())
+                        break
+        return picked if picked else list(visible_layers)
+
+    proj_crs = proj.crs()
+    if not proj_crs.isValid():
+        proj_crs = QgsCoordinateReferenceSystem("EPSG:4326")
+    wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+
+    def _compute_panel_extent(pdef: dict, panel_layers: list) -> QgsRectangle:
+        ext_raw = pdef.get("extent")
+        if ext_raw:
+            try:
+                if isinstance(ext_raw, (list, tuple)) and len(ext_raw) == 4:
+                    xy = [float(v) for v in ext_raw]
+                else:
+                    xy = [float(v.strip()) for v in str(ext_raw).split(",") if v.strip()]
+                if len(xy) == 4:
+                    xmin, ymin, xmax, ymax = xy[0], xy[1], xy[2], xy[3]
+                    if xmin > xmax:
+                        xmin, xmax = xmax, xmin
+                    if ymin > ymax:
+                        ymin, ymax = ymax, ymin
+                    rect = QgsRectangle(xmin, ymin, xmax, ymax)
+                    # Auto-transform degree extents into projected project CRS
+                    if (
+                        not proj_crs.isGeographic()
+                        and abs(xmin) <= 180.0
+                        and abs(xmax) <= 180.0
+                        and abs(ymin) <= 90.0
+                        and abs(ymax) <= 90.0
+                    ):
+                        xf = QgsCoordinateTransform(wgs84, proj_crs, proj.transformContext())
+                        rect = xf.transformBoundingBox(rect)
+                    if not rect.isEmpty() and rect.width() > 0 and rect.height() > 0:
+                        return rect
+            except Exception:
+                pass
+
+        union_rect = QgsRectangle()
+        for lyr in panel_layers:
+            if _is_basemap_lyr(lyr):
+                continue
+            ext = lyr.extent()
+            if ext.isEmpty() or ext.isNull():
+                continue
+            try:
+                if lyr.crs().isValid() and lyr.crs() != proj_crs:
+                    xf = QgsCoordinateTransform(lyr.crs(), proj_crs, proj.transformContext())
+                    ext = xf.transformBoundingBox(ext)
+            except Exception:
+                continue
+            if union_rect.isEmpty():
+                union_rect = QgsRectangle(ext)
+            else:
+                union_rect.combineExtentWith(ext)
+
+        if not union_rect.isEmpty() and union_rect.width() > 0 and union_rect.height() > 0:
+            union_rect.scale(1.08)
+            return union_rect
+
+        if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
+            canvas_ext = iface.mapCanvas().extent()
+            c_crs = iface.mapCanvas().mapSettings().destinationCrs()
+            if c_crs.isValid() and c_crs != proj_crs:
+                try:
+                    canvas_ext = QgsCoordinateTransform(c_crs, proj_crs, proj.transformContext()).transformBoundingBox(canvas_ext)
+                except Exception:
+                    pass
+            if not canvas_ext.isEmpty():
+                return canvas_ext
+        return QgsRectangle(-180, -90, 180, 90)
+
+    eff_panels = list(panels) if panels else [{"title": layout_name, "layer_set": []}]
+    n_panels = len(eff_panels)
+
+    # Top title banner
+    title_h = 12.0
+    title_lbl = QgsLayoutItemLabel(layout)
+    title_lbl.setText(eff_panels[0].get("title") or layout_name if n_panels == 1 else layout_name)
+    title_lbl.setFont(QFont("Sans Serif", 14, QFont.Weight.Bold))
+    title_lbl.attemptMove(QgsLayoutPoint(margin, margin - 4.0, MM))
+    title_lbl.attemptResize(QgsLayoutSize(page_w - 2 * margin, title_h, MM))
+    layout.addLayoutItem(title_lbl)
+
+    body_top = margin + title_h - 1.0
+    body_h = page_h - body_top - margin
+
+    if n_panels == 1:
+        pdef = eff_panels[0]
+        sidebar_w = min(64.0, max(50.0, page_w * 0.22))
+        gap = 6.0
+        map_w = page_w - 2 * margin - sidebar_w - gap
+        map_h = body_h
+
+        panel_layers = _resolve_panel_layers(pdef.get("layer_set"))
+        map_itm = QgsLayoutItemMap(layout)
+        map_itm.attemptMove(QgsLayoutPoint(margin, body_top, MM))
+        map_itm.attemptResize(QgsLayoutSize(map_w, map_h, MM))
+        map_itm.setCrs(proj_crs)
+        map_itm.setLayers(panel_layers)
+        map_itm.setKeepLayerSet(True)
+        map_itm.setFrameEnabled(True)
+        map_itm.setFrameStrokeWidth(QgsLayoutMeasurement(0.3, MM))
+        rect = _compute_panel_extent(pdef, panel_layers)
+        map_itm.zoomToExtent(rect)
+        layout.addLayoutItem(map_itm)
+
+        sb_x = margin + map_w + gap
+        # North Arrow
+        north_lbl = QgsLayoutItemLabel(layout)
+        north_lbl.setText("N\n▲")
+        north_lbl.setFont(QFont("Sans Serif", 16, QFont.Weight.Bold))
+        north_lbl.setHAlign(Qt.AlignmentFlag.AlignHCenter)
+        north_lbl.setVAlign(Qt.AlignmentFlag.AlignVCenter)
+        north_lbl.attemptMove(QgsLayoutPoint(sb_x, body_top, MM))
+        north_lbl.attemptResize(QgsLayoutSize(sidebar_w, 16.0, MM))
+        layout.addLayoutItem(north_lbl)
+
+        # Legend linked to map item
+        leg = QgsLayoutItemLegend(layout)
+        leg.setTitle("Legend")
+        leg.setLinkedMap(map_itm)
+        leg.setLegendFilterByMapEnabled(False)
+        leg.setAutoUpdateModel(True)
+        try:
+            leg.setResizeToContents(True)
+        except Exception:
+            pass
+        leg.attemptMove(QgsLayoutPoint(sb_x, body_top + 18.0, MM))
+        leg.attemptResize(QgsLayoutSize(sidebar_w, max(40.0, map_h - 46.0), MM))
+        layout.addLayoutItem(leg)
+
+        # Scale Bar
+        sb = QgsLayoutItemScaleBar(layout)
+        sb.setLinkedMap(map_itm)
+        sb.setStyle("Single Box")
+        sb.setNumberOfSegments(2)
+        sb.setNumberOfSegmentsLeft(0)
+        sb.applyDefaultSize()
+        sb.attemptMove(QgsLayoutPoint(sb_x, body_top + map_h - 22.0, MM))
+        layout.addLayoutItem(sb)
+
+        # CRS caption
+        crs_lbl = QgsLayoutItemLabel(layout)
+        crs_lbl.setText(f"CRS: {proj_crs.authid()}")
+        crs_lbl.setFont(QFont("Sans Serif", 8))
+        crs_lbl.attemptMove(QgsLayoutPoint(sb_x, body_top + map_h - 6.0, MM))
+        crs_lbl.attemptResize(QgsLayoutSize(sidebar_w, 6.0, MM))
+        layout.addLayoutItem(crs_lbl)
     else:
-        p = grid.split(",")
-        rows = int(p[0]) if len(p) > 0 else math.ceil(math.sqrt(n_panels))
-        cols = int(p[1]) if len(p) > 1 else rows
-
-    gap = 20
-    cell_w = (usable_w - gap * (cols - 1)) / cols
-    cell_h = (usable_h - gap * (rows - 1)) / rows
-    all_layers = {l.name(): l for l in proj.mapLayers().values() if l.isValid()}
-
-    # Save original visibility state so we can restore it even on failure
-    original_visibility = {name: lyr.isVisible() for name, lyr in all_layers.items()}
-    try:
-        for idx, pdef in enumerate(panels):
+        if grid == "auto" or not grid:
+            cols = math.ceil(math.sqrt(n_panels))
+            rows = math.ceil(n_panels / cols)
+        else:
+            parts = [int(p.strip()) for p in str(grid).split(",") if p.strip()]
+            rows = parts[0] if parts else math.ceil(math.sqrt(n_panels))
+            cols = parts[1] if len(parts) > 1 else rows
+        gap = 8.0
+        usable_w = page_w - 2 * margin
+        cell_w = (usable_w - gap * (cols - 1)) / cols
+        cell_h = (body_h - gap * (rows - 1)) / rows
+        for idx, pdef in enumerate(eff_panels):
             row, col = idx // cols, idx % cols
-            x = margin_mm + col * (cell_w + gap)
-            y = margin_mm + row * (cell_h + gap)
-
-            lset = pdef.get("layer_set", [])
-            for lyr in all_layers.values():
-                lyr.setVisible(False)
-            for nm in lset:
-                if nm in all_layers:
-                    all_layers[nm].setVisible(True)
-
+            x = margin + col * (cell_w + gap)
+            y = body_top + row * (cell_h + gap)
+            lbl_h = 6.0 if pdef.get("title") else 0.0
+            if lbl_h:
+                plbl = QgsLayoutItemLabel(layout)
+                plbl.setText(str(pdef.get("title")))
+                plbl.setFont(QFont("Sans Serif", 10, QFont.Weight.Bold))
+                plbl.attemptMove(QgsLayoutPoint(x, y, MM))
+                plbl.attemptResize(QgsLayoutSize(cell_w, lbl_h, MM))
+                layout.addLayoutItem(plbl)
+            panel_layers = _resolve_panel_layers(pdef.get("layer_set"))
             map_itm = QgsLayoutItemMap(layout)
-            map_itm.setRect(QRectF())
-            map_itm.attemptMove(QgsLayoutPoint(x, y))
-            map_itm.attemptResize(QgsLayoutSize(cell_w, cell_h))
-            ext_str = pdef.get("extent")
-            if ext_str:
-                xy = [float(v) for v in ext_str.split(",")]
-                map_itm.setExtent(QgsRectangle(xy[0], xy[2], xy[1], xy[3]))
-            elif iface:
-                map_itm.setExtent(iface.mapCanvas().extent())
+            map_itm.attemptMove(QgsLayoutPoint(x, y + lbl_h, MM))
+            map_itm.attemptResize(QgsLayoutSize(cell_w, cell_h - lbl_h, MM))
+            map_itm.setCrs(proj_crs)
+            map_itm.setLayers(panel_layers)
+            map_itm.setKeepLayerSet(True)
+            map_itm.setFrameEnabled(True)
+            rect = _compute_panel_extent(pdef, panel_layers)
+            map_itm.zoomToExtent(rect)
             layout.addLayoutItem(map_itm)
+            if idx == 0:
+                sb = QgsLayoutItemScaleBar(layout)
+                sb.setLinkedMap(map_itm)
+                sb.setStyle("Single Box")
+                sb.setNumberOfSegments(2)
+                sb.applyDefaultSize()
+                sb.attemptMove(QgsLayoutPoint(x + 2.0, y + cell_h - 10.0, MM))
+                layout.addLayoutItem(sb)
 
-            tt = pdef.get("title", "")
-            if tt:
-                lbl = QgsLayoutItemLabel(layout)
-                lbl.setText(tt)
-                lbl.setFont(QFont("Arial", 10, QFont.Weight.Bold))
-                lbl.attemptMove(QgsLayoutPoint(x, y - 12))
-                lbl.adjustSizeToText()
-                layout.addLayoutItem(lbl)
-
-        exporter = QgsLayoutExporter(layout)
-        exported = exporter.exportToPdf(output_path, QgsLayoutExporter.PdfExportSettings())
-        ok = exported == QgsLayoutExporter.ExportResult.Success
-        print(f"Multi-map PDF: {ok} -> {output_path}")
-        return {"success": ok, "output_path": output_path}
-    finally:
-        # Restore original layer visibility regardless of success/failure
-        for name, visible in original_visibility.items():
-            if name in all_layers:
-                all_layers[name].setVisible(visible)
+    mgr.addLayout(layout)
+    exporter = QgsLayoutExporter(layout)
+    exported = exporter.exportToPdf(out_file, QgsLayoutExporter.PdfExportSettings())
+    ok = exported == QgsLayoutExporter.ExportResult.Success
+    n_bytes = os.path.getsize(out_file) if ok and os.path.isfile(out_file) else 0
+    return {
+        "success": ok,
+        "output_path": out_file,
+        "layout_name": layout_name,
+        "bytes": n_bytes,
+        "crs": proj_crs.authid(),
+        "panel_count": n_panels,
+    }
 
 
 def save_map_theme(theme_name: str) -> dict:
@@ -1738,10 +1955,13 @@ def load_map_theme(theme_name: str, refresh: bool = True, iface=None) -> dict:
     if not records:
         raise ValueError(f"Theme not found: {sorted(mgr.mapThemes())}")
 
+    root = proj.layerTreeRoot()
     for rec in records:
         lyr = rec.layer()
         if lyr:
-            lyr.setVisible(rec.isVisible())
+            node = root.findLayer(lyr.id())
+            if node is not None:
+                node.setItemVisibilityChecked(bool(rec.isVisible()))
 
     proj.write()
 
@@ -1944,15 +2164,15 @@ GEOSPATIAL_TOOLS = [
     {
         "name": "multi_map_layout",
         "description": (
-            "Create a single print-layout PDF with multiple map panels arranged in a grid. "
-            "Each panel shows its own layer set and optional extent. "
-            "Best for before/after comparisons, multi-temporal overviews."
+            "Create a QGIS 4 print-layout PDF: single publication map (with title, legend, scale bar, "
+            "and north arrow) or multi-panel grid. Auto-fits visible/specified layers in the project CRS "
+            "and auto-transforms EPSG:4326 extents to projected CRS."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "layout_name": {"type": "string", "description": "Name for the new QgsPrintLayout"},
-                "output_path": {"type": "string", "description": "Full path to export (PDF)"},
+                "output_path": {"type": "string", "description": "Output PDF path (relative to project dir if saved)"},
                 "paper_format": {"type": "string", "enum": ["A2", "A3", "A4", "Letter"],
                                  "description": "Default: A3"},
                 "orientation": {"type": "string", "enum": ["portrait", "landscape"],
@@ -1963,15 +2183,15 @@ GEOSPATIAL_TOOLS = [
                     "items": {
                         "type": "object",
                         "properties": {
-                            "title": {"type": "string", "description": "Panel label"},
+                            "title": {"type": "string", "description": "Panel/map title"},
                             "layer_set": {"type": "array", "items": {"type": "string"},
-                                          "description": "Layer names to show"},
-                            "extent": {"type": "string", "description": "'xmin,xmax,ymin,ymax' in project CRS"},
+                                          "description": "Layer names to show (omit for currently visible layers)"},
+                            "extent": {"type": "string", "description": "Optional 'xmin,ymin,xmax,ymax' (auto-fits layers if omitted)"},
                         },
                     },
-                    "description": "Panels to arrange in the layout",
+                    "description": "Optional list of panels (1 panel = full map w/ legend, scale bar & north arrow).",
                 },
-                "margin_mm": {"type": "number", "description": "Page margin in mm (default: 20)"},
+                "margin_mm": {"type": "number", "description": "Page margin in mm (default: 15)"},
             },
             "required": ["layout_name", "output_path"],
         },
