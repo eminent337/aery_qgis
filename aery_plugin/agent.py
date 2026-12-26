@@ -326,10 +326,9 @@ class Agent(QObject):
         "set_layer_style",
         "reorder_layers",
         "toggle_layer_visibility",
-        "multi_map_layout",
+        "zoom_to_layer",
     })
     _QUIET_NON_MILESTONE_TOOLS = frozenset({
-        "set_layer_style",
         "zoom_to_layer",
         "export_layer",
         "export_webmap",
@@ -1622,6 +1621,7 @@ class Agent(QObject):
                                 if qa_uri:
                                     _layout_qa_count += 1
                                     _visual_checked = True
+                                    _dirty_since_last_canvas_qa = False
                                     _struct_warnings = self._capture_structural_audit()
                                     if _struct_warnings:
                                         qa_diag = {**qa_diag, "structural_warnings": _struct_warnings}
@@ -1669,7 +1669,7 @@ class Agent(QObject):
                                 r_idx == len(exec_results) - 1
                                 and _turn_had_milestone_visual
                                 and name != "multi_map_layout"
-                                and _canvas_qa_count < 10
+                                and _canvas_qa_count < 12
                             ):
                                 qa_uri, qa_diag = _unpack_qa_capture(self._capture_visual_qa_canvas())
                                 if qa_uri:

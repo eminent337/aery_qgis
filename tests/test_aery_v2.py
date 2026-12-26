@@ -7820,7 +7820,7 @@ def test_visual_qa_gate_layout_extent_guard_and_webmap_artifacts(qgis_app, tmp_p
                                 "tool_calls": [{
                                     "index": 0,
                                     "id": "tc-mut",
-                                    "function": {"name": "set_layer_style", "arguments": "{}"},
+                                    "function": {"name": "zoom_to_layer", "arguments": "{}"},
                                 }]
                             }
                         }]
@@ -7840,7 +7840,7 @@ def test_visual_qa_gate_layout_extent_guard_and_webmap_artifacts(qgis_app, tmp_p
                 ]
 
         async def _exec_mut(tool_calls, on_event=None):
-            return [(tool_calls[0], "set_layer_style", '{"success": true}', False)], False
+            return [(tool_calls[0], "zoom_to_layer", '{"success": true}', False)], False
 
         agent_gate._client = _GateClient()
         agent_gate.dispatcher.execute_all = _exec_mut
@@ -8138,7 +8138,7 @@ def test_terralab_parity_visual_inspection_and_multimodal_unpack(qgis_app, tmp_p
                                 "tool_calls": [{
                                     "index": 0,
                                     "id": "tc-aud",
-                                    "function": {"name": "set_layer_style", "arguments": "{}"},
+                                    "function": {"name": "zoom_to_layer", "arguments": "{}"},
                                 }]
                             }
                         }]
@@ -8155,7 +8155,7 @@ def test_terralab_parity_visual_inspection_and_multimodal_unpack(qgis_app, tmp_p
                 return oa.format_message_pair(tc_in, res_in)
 
         async def _exec_aud(tool_calls, on_event=None):
-            return [(tool_calls[0], "set_layer_style", '{"success": true}', False)], False
+            return [(tool_calls[0], "zoom_to_layer", '{"success": true}', False)], False
 
         agent_audit._client = _AuditStub()
         agent_audit.dispatcher.execute_all = _exec_aud
@@ -9735,12 +9735,13 @@ def test_webmap_no_osm_access_blocked_bullet_audit_and_blend_remediation(tmp_pat
         flood.updateExtents()
         proj.addMapLayer(flood)
 
-        # 1) export_webmap uses CARTO Voyager instead of tile.openstreetmap.org
+        # 1) export_webmap uses keyless Esri World Street Map instead of CARTO/OSM
         wm_dir = tmp_path / "wm_test"
         res = export_webmap(output_dir=str(wm_dir), basemap="osm", title="Test Webmap")
         assert res.get("format") == "leaflet"
         html_txt = Path(wm_dir / "index.html").read_text(encoding="utf-8")
-        assert "basemaps.cartocdn.com" in html_txt
+        assert "server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map" in html_txt
+        assert "basemaps.cartocdn.com" not in html_txt
         assert "tile.openstreetmap.org" not in html_txt
 
         # 2) Literal \\n and bullet • splits do NOT produce false positives on accurate notes
@@ -10292,6 +10293,70 @@ result = "ok"
 
     # 3) create_hillshade_layer defaults to opacity=0.35
     assert inspect.signature(create_hillshade_layer).parameters["opacity"].default == 0.35
+
+
+def test_set_layer_style_captures_canvas_and_no_redundant_final_capture_after_layout():
+    """set_layer_style triggers immediate canvas Visual QA, and verified multi_map_layout leaves no trailing canvas capture."""
+    import asyncio
+    from aery_plugin.agent import Agent
+
+    ag = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=True)
+    canvas_uri = "data:image/jpeg;base64," + ("S" * 100)
+    layout_uri = "data:image/jpeg;base64," + ("L" * 100)
+    ag._capture_visual_qa_canvas = lambda: (canvas_uri, {"unchanged": False, "occluded_layers": []})
+    ag._capture_visual_qa_layout = lambda _ln: (layout_uri, {"target": "layout", "layout_qa": {"status": "ok"}})
+    ag._capture_visual_qa_pdf = lambda _fp, layout_qa=None: None
+    ag._capture_structural_audit = lambda: []
+    ag._capture_pre_layout_crosscheck = lambda req, plan, notes="": {
+        "status": "ready",
+        "issues": [],
+        "visible_layers": [],
+        "hidden_layers": [],
+        "deliverables": [],
+    }
+
+    turn = {"n": 0}
+
+    class _Client:
+        async def chat_stream(self, messages, **kwargs):
+            turn["n"] += 1
+            if turn["n"] == 1:
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "s1", "function": {"name": "set_layer_style", "arguments": "{}"}}]}}]}
+            elif turn["n"] == 2:
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "l1", "function": {"name": "multi_map_layout", "arguments": "{}"}}]}}]}
+            else:
+                yield {"choices": [{"delta": {"content": "Verified and exported."}}]}
+
+        def filter_tool_calls(self, tcs):
+            return tcs
+
+        def format_message_pair(self, tc, result):
+            return [
+                {"role": "assistant", "content": "", "tool_calls": [tc]},
+                {"role": "tool", "tool_call_id": tc["id"], "content": result},
+            ]
+
+    async def _fake_exec_all(tcs, on_event=None):
+        return [
+            (
+                tc,
+                tc["function"]["name"],
+                '{"success": true, "layout_name": "Main"}' if tc["function"]["name"] == "multi_map_layout" else '{"success": true}',
+                False,
+            )
+            for tc in tcs
+        ], False
+
+    ag._client = _Client()
+    ag.dispatcher.execute_all = _fake_exec_all
+
+    events: list[dict] = []
+    reply = asyncio.run(ag.run("Style layer and export layout", on_event=events.append))
+    assert reply == "Verified and exported."
+    qa_events = [e for e in events if e.get("type") == "visual_qa"]
+    assert any(e.get("target") == "canvas" and e.get("trigger") == "set_layer_style" for e in qa_events)
+    assert any(e.get("target") == "layout" for e in qa_events)
+    assert not any(e.get("target") == "canvas" and e.get("trigger") is None for e in qa_events)
 
 
 

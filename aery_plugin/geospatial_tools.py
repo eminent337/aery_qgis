@@ -3119,9 +3119,9 @@ def _build_leaflet_html(layer_files: list, basemap: str = "osm",
 
     basemap_specs = {
         "osm": (
-            "OpenStreetMap (CARTO Voyager)",
-            "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",
-            '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
+            "Esri World Street Map",
+            "https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}",
+            'Tiles &copy; Esri, HERE, Garmin, &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
         ),
         "satellite": (
             "Esri Satellite",
