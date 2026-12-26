@@ -3806,16 +3806,24 @@ def test_multi_map_layout_qgis4_pdf_reorder_basemap_guard_and_classifier(tmp_pat
     proj.addMapLayer(bm)
 
     try:
-        # 1) multi_map_layout single A4 landscape PDF auto-fits layer in EPSG:3857 (Ghana, NOT Nigeria!)
+        # 1) Default multi_map_layout (full_map) auto-fits layer in EPSG:3857 (Ghana, NOT Nigeria!)
+        from qgis.core import QgsLayoutItemLabel, QgsLayoutItemPicture, QgsUnitTypes
         pdf_path = str(tmp_path / "solar_layout_a4.pdf")
         res = multi_map_layout(
             "Solar A4 Test",
             pdf_path,
             paper_format="A4",
             orientation="landscape",
-            panels=[{"title": "Shai Osudoku Solar Suitability", "layer_set": ["Solar Candidates Layout Test"]}],
+            data_source="OpenStreetMap / Copernicus",
+            author="AeryQGIS",
+            notes="10 parcels > 25 ha\n38,913 ha total",
+            panels=[{
+                "title": "Shai Osudoku Solar Suitability",
+                "layer_set": ["Solar Candidates Layout Test", "Test OSM Basemap"],
+            }],
         )
         assert res["success"] is True
+        assert res["layout_style"] == "full_map"
         assert os.path.isfile(pdf_path) and res["bytes"] > 1000
         assert res["crs"] == "EPSG:3857"
 
@@ -3825,10 +3833,63 @@ def test_multi_map_layout_qgis4_pdf_reorder_basemap_guard_and_classifier(tmp_pat
         maps = [it for it in items if isinstance(it, QgsLayoutItemMap)]
         legends = [it for it in items if isinstance(it, QgsLayoutItemLegend)]
         scalebars = [it for it in items if isinstance(it, QgsLayoutItemScaleBar)]
+        pictures = [it for it in items if isinstance(it, QgsLayoutItemPicture)]
+        labels = [it for it in items if isinstance(it, QgsLayoutItemLabel)]
         assert len(maps) == 1 and len(legends) == 1 and len(scalebars) == 1
+        assert maps[0].rect().width() > 220.0
+        assert maps[0].grids().size() >= 1
+        assert len(pictures) >= 1  # SVG North Arrow
+        assert scalebars[0].units() == QgsUnitTypes.DistanceUnit.DistanceKilometers
+        assert legends[0].hasBackground() is True
+        assert any("10 parcels > 25 ha" in lbl.text() for lbl in labels)
+        # XYZ basemap excluded from legend; long layer name wrapped without renaming project layer
+        leg_nodes = list(legends[0].model().rootGroup().children())
+        leg_names = [n.name() for n in leg_nodes]
+        assert "Test OSM Basemap" not in leg_names
+        assert legends[0].autoWrapLinesAfter() >= 22
+        assert vl.name() == "Solar Candidates Layout Test"
         ext = maps[0].extent()
         # Ghana longitude (-0.1..0.3) in EPSG:3857 is roughly -11k..+33k (NOT Nigeria ~800k!)
         assert -50000 < ext.xMinimum() < 50000 and ext.xMaximum() < 100000
+
+        # 1b) Custom element toggles & accent_color in full_map
+        pdf_custom = str(tmp_path / "solar_custom.pdf")
+        res_custom = multi_map_layout(
+            "Solar Custom Test",
+            pdf_custom,
+            paper_format="A4",
+            orientation="landscape",
+            show_north_arrow=False,
+            show_legend=False,
+            accent_color="#2563eb",
+            panels=[{"title": "Minimal Map", "layer_set": ["Solar Candidates Layout Test"]}],
+        )
+        assert res_custom["success"] is True and res_custom["layout_style"] == "full_map"
+        c_items = proj.layoutManager().layoutByName("Solar Custom Test").items()
+        assert len([it for it in c_items if isinstance(it, QgsLayoutItemPicture)]) == 0
+        assert len([it for it in c_items if isinstance(it, QgsLayoutItemLegend)]) == 0
+
+        # 1c) compact_sidebar with slimmer 54 mm sidebar, custom legend title, notes, and corner north arrow
+        pdf_sb = str(tmp_path / "solar_compact_sb.pdf")
+        res_sb = multi_map_layout(
+            "Solar Compact SB Test",
+            pdf_sb,
+            paper_format="A4",
+            orientation="landscape",
+            layout_style="compact_sidebar",
+            sidebar_width_mm=54,
+            legend_title="MAP KEY",
+            north_arrow_position="top_left",
+            notes="10 parcels > 25 ha\n38,913 ha total",
+            panels=[{"title": "Compact Sidebar Map", "layer_set": ["Solar Candidates Layout Test", "Test OSM Basemap"]}],
+        )
+        assert res_sb["success"] is True and res_sb["layout_style"] == "compact_sidebar"
+        sb_items = proj.layoutManager().layoutByName("Solar Compact SB Test").items()
+        sb_maps = [it for it in sb_items if isinstance(it, QgsLayoutItemMap)]
+        sb_legs = [it for it in sb_items if isinstance(it, QgsLayoutItemLegend)]
+        assert len(sb_maps) == 1 and sb_maps[0].rect().width() > 195.0
+        assert len(sb_legs) == 1 and sb_legs[0].title() == "MAP KEY"
+        assert any("10 parcels > 25 ha" in it.text() for it in sb_items if isinstance(it, QgsLayoutItemLabel))
 
         # 2) Explicit WGS84 degree extent auto-transforms to EPSG:3857 meters
         pdf_deg = str(tmp_path / "solar_deg.pdf")
@@ -3860,7 +3921,7 @@ def test_multi_map_layout_qgis4_pdf_reorder_basemap_guard_and_classifier(tmp_pat
             f"Unlisted vector layer was buried under basemap: {final_names}"
         )
     finally:
-        for nm in ("Solar A4 Test", "Solar Deg Test"):
+        for nm in ("Solar A4 Test", "Solar Custom Test", "Solar Compact SB Test", "Solar Deg Test"):
             ly = proj.layoutManager().layoutByName(nm)
             if ly is not None:
                 proj.layoutManager().removeLayout(ly)
@@ -3935,3 +3996,538 @@ def test_run5_export_layer_duplicate_fid_max_turns_and_classifier(tmp_path):
     # 4) Classifier hints for duplicate fid & qgs typo
     assert classify(RuntimeError("UNIQUE constraint failed: solar_candidates_gt25ha.fid"))["category"] == "gpkg_unique_fid_constraint"
     assert classify(ModuleNotFoundError("No module named 'qgs'"))["category"] == "qgs_module_typo"
+
+
+def test_project2_keta_webmap_swath_footprint_and_reorder_inversion_fixes(qgis_app, tmp_path):
+    """Regression test for Project 2 (Keta Lagoon): QGIS 4 export_webmap w/ JS safety & WGS84 reprojection, hollow footprints/swaths, reorder inversion guard, prompt budget."""
+    import asyncio
+    import json
+    import os
+    import re
+    import shutil
+    import subprocess
+    from PyQt6.QtCore import QMetaType, Qt
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsFeature,
+        QgsField,
+        QgsFillSymbol,
+        QgsGeometry,
+        QgsLineSymbol,
+        QgsProject,
+        QgsRasterLayer,
+        QgsRectangle,
+        QgsSingleSymbolRenderer,
+        QgsVectorLayer,
+    )
+    from qgis.gui import QgsMapCanvas
+    from aery_plugin.eo_sensors import mount_swath_footprint_in_qgis
+    from aery_plugin.eo_stac import _add_footprint_layer
+    from aery_plugin.geospatial_tools import _layer_cartographic_rank, export_webmap
+    from aery_plugin.prompts import build_system_prompt
+    from aery_plugin.tools import ToolRegistry
+
+    # 1) Prompt stays strictly under 6000 chars
+    assert len(build_system_prompt("test", "2 layers loaded")) < 6000
+
+    # 1b) Classifier hint for QgsProject.setPath typo
+    from aery_plugin.error_classifier import classify
+    assert classify(AttributeError("'QgsProject' object has no attribute 'setPath'"))["category"] == "qgsproject_setpath"
+
+    # 1c) qgis_executor async processing.run accepts uppercase CONTEXT / FEEDBACK / IS_CHILD_ALGORITHM kwargs
+    import queue as _queue
+    import types as _types
+    from unittest.mock import patch
+    from aery_plugin import qgis_executor as _qex
+    from aery_plugin.qgis_executor import QGISCodeExecutor
+    fake_proc = _types.SimpleNamespace(run=lambda *a, **kw: None)
+    captured_async = {}
+    exec_obj = QGISCodeExecutor(iface=None, audit_dir=str(tmp_path / ".aery"))
+    exec_obj._run_processing_async = lambda alg, params, feedback=None, context=None, req_id=None, result_queue=None, is_child_algorithm=False: (
+        captured_async.update({"alg": alg, "params": params, "feedback": feedback, "context": context, "is_child": is_child_algorithm}) or {"OUTPUT": "ok"}
+    )
+    rq = _queue.Queue()
+    exec_obj._normal_queue.put((
+        "req-ctx",
+        "result = processing.run('native:buffer', {'DISTANCE': 10}, CONTEXT='ctx_obj', FEEDBACK='fb_obj', IS_CHILD_ALGORITHM=True, onFinish=None)",
+        rq,
+        {},
+    ))
+    with patch.object(_qex, "_build_globals", return_value={"processing": fake_proc}):
+        exec_obj._process_queue()
+    resp = rq.get(timeout=2.0)
+    assert resp["success"] is True, resp
+    assert captured_async == {"alg": "native:buffer", "params": {"DISTANCE": 10}, "feedback": "fb_obj", "context": "ctx_obj", "is_child": True}
+
+    # 1d) search_sentinel1_live_scenes reports date_range_returned and season_warning for broad days_back without start_date/end_date
+    from aery_plugin import eo_stac
+    from aery_plugin.tool_eo import register_eo_tools
+    mock_reg = ToolRegistry(executor=None, iface=None, agent=None)
+    register_eo_tools(mock_reg)
+    s1_fn = mock_reg._tools["search_sentinel1_live_scenes"]["execute"]
+    fake_scenes = [
+        {"id": "S1C_DEC19", "datetime": "2026-12-19T18:09:08Z", "platform": "sentinel-1c", "orbitState": "ascending", "relativeOrbit": 74, "polarizations": ["VV", "VH"], "bbox": [0.7, 5.8, 1.0, 6.1], "tileUrl": "https://example.com/t", "assets": {}},
+        {"id": "S1C_DEC07", "datetime": "2026-12-07T18:09:08Z", "platform": "sentinel-1c", "orbitState": "ascending", "relativeOrbit": 74, "polarizations": ["VV", "VH"], "bbox": [0.7, 5.8, 1.0, 6.1], "tileUrl": "https://example.com/t", "assets": {}},
+    ]
+    with patch.object(eo_stac, "search_sentinel1_rtc_scenes", return_value=fake_scenes), \
+         patch.object(eo_stac, "fetch_sentinel1_sas_token", side_effect=RuntimeError("no net")):
+        s1_out = json.loads(asyncio.run(s1_fn({
+            "bbox": [0.76, 5.8, 1.03, 6.07],
+            "days_back": 365,
+            "limit": 5,
+            "add_radar_layer": False,
+            "add_footprints_to_map": False,
+        })))
+    assert s1_out["date_range_returned"] == ["2026-12-07", "2026-12-19"]
+    assert "season_warning" in s1_out and "start_date/end_date" in s1_out["season_warning"]
+
+    proj = QgsProject.instance()
+    old_crs = proj.crs()
+    proj.clear()
+    proj.setCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+
+    # Keta Lagoon in EPSG:32631 (~0.85..0.99E, 5.85..5.95N -> ~262k..278k E, 647k..658k N)
+    high_risk = QgsVectorLayer("Polygon?crs=EPSG:32631", "High Flood Risk (200m)", "memory")
+    high_risk.dataProvider().addAttributes([QgsField("zone", QMetaType.Type.QString)])
+    high_risk.updateFields()
+    f_hr = QgsFeature(high_risk.fields())
+    f_hr.setGeometry(QgsGeometry.fromWkt("POLYGON((262000 647000, 278000 647000, 278000 658000, 262000 658000, 262000 647000))"))
+    f_hr.setAttributes(["High"])
+    high_risk.dataProvider().addFeatures([f_hr])
+    high_risk.setRenderer(QgsSingleSymbolRenderer(QgsFillSymbol.createSimple({
+        "color": "231,76,60,160", "outline_color": "#c0392b", "outline_width": "0.5",
+    })))
+    proj.addMapLayer(high_risk)
+
+    dist = QgsVectorLayer("Polygon?crs=EPSG:32631", "Keta Municipal District", "memory")
+    f_d = QgsFeature()
+    f_d.setGeometry(QgsGeometry.fromWkt("POLYGON((258000 644000, 282000 644000, 282000 662000, 258000 662000, 258000 644000))"))
+    dist.dataProvider().addFeatures([f_d])
+    dist.setRenderer(QgsSingleSymbolRenderer(QgsFillSymbol.createSimple({
+        "color": "0,0,0,0", "outline_color": "#0f172a", "outline_width": "0.7",
+    })))
+    proj.addMapLayer(dist)
+
+    roads = QgsVectorLayer("LineString?crs=EPSG:32631", "Keta Roads", "memory")
+    f_r = QgsFeature()
+    f_r.setGeometry(QgsGeometry.fromWkt("LINESTRING(260000 649000, 279000 656000)"))
+    roads.dataProvider().addFeatures([f_r])
+    roads.setRenderer(QgsSingleSymbolRenderer(QgsLineSymbol.createSimple({
+        "color": "#f59e0b", "line_width": "0.8",
+    })))
+    proj.addMapLayer(roads)
+
+    hidden_lyr = QgsVectorLayer("Polygon?crs=EPSG:32631", "Hidden Draft Layer", "memory")
+    f_h = QgsFeature()
+    f_h.setGeometry(QgsGeometry.fromWkt("POLYGON((262000 647000, 265000 647000, 265000 650000, 262000 650000, 262000 647000))"))
+    hidden_lyr.dataProvider().addFeatures([f_h])
+    proj.addMapLayer(hidden_lyr)
+    proj.layerTreeRoot().findLayer(hidden_lyr.id()).setItemVisibilityChecked(False)
+
+    s1_tile = (
+        "https://planetarycomputer.microsoft.com/api/data/v1/item/tiles/WebMercatorQuad/{z}/{x}/{y}@1x.png"
+        "?collection=sentinel-1-rtc&item=S1C_TEST&assets=vv"
+    )
+    s1_lyr = QgsRasterLayer(f"type=xyz&url={s1_tile}&zmax=18&zmin=0", "Sentinel-1 RTC VV (2026-12-19 · Asc)", "wms")
+    proj.addMapLayer(s1_lyr)
+
+    osm = QgsRasterLayer("type=xyz&url=https://tile.openstreetmap.org/{z}/{x}/{y}.png&zmax=19&zmin=0", "OpenStreetMap", "wms")
+    proj.addMapLayer(osm)
+
+    canvas = QgsMapCanvas()
+    canvas.setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+    keta_rect = QgsRectangle(0.75, 5.80, 1.05, 6.08)
+    canvas.setExtent(keta_rect)
+    try:
+        # 2) Hollow footprint & non-hijacking swath far west in Côte d'Ivoire (-5..-3E)
+        class _MockIface:
+            def mapCanvas(self):
+                return canvas
+
+        fp_id = _add_footprint_layer({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {"id": "S1C_TEST"},
+                "geometry": {"type": "Polygon", "coordinates": [[[0.2, 5.0], [2.2, 5.0], [2.2, 6.5], [0.2, 6.5], [0.2, 5.0]]]},
+            }],
+        }, "Sentinel-1 Live Footprints (1)", "#06b6d4")
+        assert fp_id is not None
+        fp_lyr = proj.mapLayer(fp_id)
+        fp_sl = fp_lyr.renderer().symbol().symbolLayer(0)
+        assert fp_sl.fillColor().alpha() == 0
+        assert fp_sl.strokeStyle() == Qt.PenStyle.DashLine
+
+        swath_info = mount_swath_footprint_in_qgis({
+            "type": "FeatureCollection",
+            "features": [{
+                "type": "Feature",
+                "properties": {"label": "Sentinel-1"},
+                "geometry": {"type": "Polygon", "coordinates": [[[-5.0, 5.2], [-3.0, 5.2], [-3.0, 6.8], [-5.0, 6.8], [-5.0, 5.2]]]},
+            }],
+        }, "Sentinel-1 Swath Footprint", is_sar=True, zoom_to_layer=False, iface=_MockIface())
+        swath_lyr = proj.mapLayer(swath_info["layer_id"])
+        sw_sl = swath_lyr.renderer().symbol().symbolLayer(0)
+        assert sw_sl.fillColor().alpha() == 0
+        assert sw_sl.strokeStyle() == Qt.PenStyle.DashLine
+        # Canvas extent must NOT have been hijacked west to -5.0
+        assert canvas.extent().xMinimum() > 0.5 and canvas.extent().xMaximum() < 1.5
+
+        # 3) Cartographic rank places footprints/swaths below analysis polygons and above rasters
+        assert _layer_cartographic_rank(high_risk) == 2
+        assert _layer_cartographic_rank(fp_lyr) == 2.5
+        assert _layer_cartographic_rank(swath_lyr) == 2.5
+        assert _layer_cartographic_rank(s1_lyr) == 4
+        assert _layer_cartographic_rank(osm) == 5
+
+        # 4) reorder_layers auto-reverses an upside-down bottom-to-top list (SAR raster first, vectors last)
+        class _SyncReg(ToolRegistry):
+            async def _execute_qgis_code(self, params: dict, on_progress=None) -> str:
+                ns = {"iface": None, "result": None}
+                exec(params["code"], ns, ns)
+                return str(ns.get("result", ""))
+
+        reg = _SyncReg(executor=None, iface=None, agent=None)
+        msg = asyncio.run(reg._execute_reorder_layers({
+            "order": [
+                "Sentinel-1 RTC VV (2026-12-19 · Asc)",
+                "Sentinel-1 Swath Footprint",
+                "High Flood Risk (200m)",
+                "Keta Roads",
+            ],
+        }))
+        assert "auto-reversed" in msg
+        tree_names = [c.name() for c in proj.layerTreeRoot().children()]
+        assert tree_names.index("Keta Roads") < tree_names.index("High Flood Risk (200m)") < tree_names.index("Sentinel-1 RTC VV (2026-12-19 · Asc)")
+
+        # 5) export_webmap exports EPSG:4326 GeoJSON + .js companions, preserves styles, skips hidden/basemap, includes XYZ, and builds valid JS
+        wm_dir = str(tmp_path / "keta_webmap")
+        res = export_webmap(wm_dir, basemap="osm", title="Keta Flood Exposure", iface=_MockIface())
+        assert res["format"] == "leaflet" and res["layer_count"] >= 5
+        html_path = os.path.join(wm_dir, "index.html")
+        assert os.path.isfile(html_path)
+        html_text = open(html_path, "r", encoding="utf-8").read()
+        assert "L.control.layers" in html_text
+        assert "preferCanvas: true" in html_text
+        assert "planetarycomputer.microsoft.com" in html_text
+        assert "Hidden Draft Layer" not in html_text
+        assert r'href=\"https://www.openstreetmap.org/copyright\"' in html_text  # JSON-escaped inside attribution!
+        # Check JSON bounds focus on Keta (~0.75..1.1), NOT west swath (-5.0)
+        m_bounds = re.search(r"var bounds = (\[\[.*?\]\]);", html_text)
+        assert m_bounds is not None
+        b = json.loads(m_bounds.group(1))
+        assert 0.5 < b[0][1] < 1.0 and 0.9 < b[1][1] < 1.3 and 5.7 < b[0][0] < 6.0
+
+        # Check exported High Flood Risk GeoJSON is transformed to EPSG:4326 & companion .js exists
+        hr_entry = next(f for f in res["files"] if f.get("name") == "High Flood Risk (200m)")
+        assert os.path.isfile(os.path.join(wm_dir, hr_entry["file"]))
+        assert os.path.isfile(os.path.join(wm_dir, hr_entry["js_file"]))
+        hr_gj = json.load(open(os.path.join(wm_dir, hr_entry["file"]), "r", encoding="utf-8"))
+        x0, y0 = hr_gj["features"][0]["geometry"]["coordinates"][0][0]
+        assert 0.7 < x0 < 1.2 and 5.7 < y0 < 6.1
+
+        # Validate inline JS syntax via node --check when available
+        if shutil.which("node"):
+            scripts = re.findall(r"<script(?:\s+[^>]*)?>(.*?)</script>", html_text, flags=re.DOTALL)
+            inline_js = [s for s in scripts if s.strip()]
+            assert inline_js
+            js_check_file = tmp_path / "check_inline.js"
+            js_check_file.write_text("\n;\n".join(inline_js), encoding="utf-8")
+            proc = subprocess.run(["node", "--check", str(js_check_file)], capture_output=True, text=True)
+            assert proc.returncode == 0, f"Leaflet JS syntax error: {proc.stderr}"
+
+        # 6) Re-exporting webmap cleans stale .geojson/.js files in data/
+        stale_gj = os.path.join(wm_dir, "data", "stale_old_layer.geojson")
+        stale_js = os.path.join(wm_dir, "data", "stale_old_layer.js")
+        open(stale_gj, "w", encoding="utf-8").write("{}")
+        open(stale_js, "w", encoding="utf-8").write("")
+        export_webmap(wm_dir, basemap="osm", title="Keta Flood Exposure v2", iface=_MockIface())
+        assert not os.path.exists(stale_gj) and not os.path.exists(stale_js)
+
+        # 7) QGIS 4 Map Themes (save_map_theme / list_map_themes / load_map_theme) toggle layer visibility accurately
+        from aery_plugin.geospatial_tools import list_map_themes, load_map_theme, save_map_theme
+        root = proj.layerTreeRoot()
+        root.findLayer(high_risk.id()).setItemVisibilityChecked(True)
+        root.findLayer(roads.id()).setItemVisibilityChecked(False)
+        saved1 = save_map_theme("Optical_Scene")
+        assert "Optical_Scene" in saved1["themes"] and saved1["visible_count"] >= 1
+
+        root.findLayer(high_risk.id()).setItemVisibilityChecked(False)
+        root.findLayer(roads.id()).setItemVisibilityChecked(True)
+        saved2 = save_map_theme("GEE_Crop_Health")
+        assert sorted(list_map_themes()["themes"]) == ["GEE_Crop_Health", "Optical_Scene"]
+        assert saved2["visible_count"] >= 1
+
+        load_map_theme("Optical_Scene", refresh=False)
+        assert root.findLayer(high_risk.id()).isVisible() is True
+        assert root.findLayer(roads.id()).isVisible() is False
+
+        load_map_theme("GEE_Crop_Health", refresh=False)
+        assert root.findLayer(high_risk.id()).isVisible() is False
+        assert root.findLayer(roads.id()).isVisible() is True
+    finally:
+        canvas.stopRendering()
+        proj.clear()
+        if old_crs.isValid():
+            proj.setCrs(old_crs)
+
+
+def test_project3_tono_s2_coverage_gee_hints_map_theme_and_bounded_capture(qgis_app):
+    """Regression test for Project 3 (Tono/Navrongo): S2 seam coverage selection, targeted GEE self-heal hints, MapTheme classifier hint, bounded CanvasCapture."""
+    from PyQt6.QtGui import QPainter
+    from aery_plugin.eo_stac import _bbox_overlap_pct, _select_best_covering_s2_scenes
+    from aery_plugin.error_classifier import classify
+    from aery_plugin.executor_canvas import CanvasCapture
+    from aery_plugin.tool_gee import _gee_self_heal_hint
+
+    # 1) Sentinel-2 AOI coverage scoring & 2-tile seam pairing
+    aoi = [-1.2, 10.7, -0.9, 11.0]
+    s_30pxt = {
+        "id": "S2B_30PXT_WEST",
+        "datetime": "2026-12-21T10:38:03Z",
+        "cloudCover": 12.5,
+        "bbox": [-1.73, 10.76, -1.07, 11.75],
+        "assets": {"visual": "https://example.com/30pxt.tif"},
+    }
+    s_30pyt = {
+        "id": "S2B_30PYT_EAST",
+        "datetime": "2026-12-21T10:38:03Z",
+        "cloudCover": 2.0,
+        "bbox": [-1.08, 10.76, -0.10, 11.75],
+        "assets": {"visual": "https://example.com/30pyt.tif"},
+    }
+    s_30pxs = {
+        "id": "S2A_30PXS_SOUTH",
+        "datetime": "2026-12-18T10:38:15Z",
+        "cloudCover": 0.0,
+        "bbox": [-1.93, 9.85, -1.08, 10.85],
+        "assets": {"visual": "https://example.com/30pxs.tif"},
+    }
+    assert 30.0 < _bbox_overlap_pct(aoi, s_30pxt["bbox"]) < 40.0
+    assert 45.0 < _bbox_overlap_pct(aoi, s_30pyt["bbox"]) < 52.0
+    chosen, combined_cov = _select_best_covering_s2_scenes([s_30pxt, s_30pxs, s_30pyt], aoi, max_tiles=2)
+    assert [s["id"] for s in chosen] == ["S2B_30PYT_EAST", "S2B_30PXT_WEST"]
+    assert combined_cov >= 75.0
+
+    # Single full-coverage scene returns only 1 tile
+    s_full = {
+        "id": "S2B_FULL",
+        "datetime": "2026-12-20T10:38:03Z",
+        "cloudCover": 3.0,
+        "bbox": [-1.5, 10.5, -0.5, 11.5],
+        "assets": {"visual": "https://example.com/full.tif"},
+    }
+    chosen_full, cov_full = _select_best_covering_s2_scenes([s_30pxt, s_full], aoi, max_tiles=2)
+    assert len(chosen_full) == 1 and chosen_full[0]["id"] == "S2B_FULL" and cov_full == 100.0
+
+    # 2) Targeted GEE self-heal hints
+    h_wc = _gee_self_heal_hint("EEException: Image.load: Asset 'ESA/WorldCover/v200' is not an Image.")
+    assert "ImageCollection" in h_wc and "GOOGLE/DYNAMICWORLD/V1" in h_wc
+    h_js = _gee_self_heal_hint("Python syntax error on line 6: invalid syntax")
+    assert ".And()" in h_js
+
+    # 3) MapTheme classifier hint
+    assert classify(AttributeError("'QgsMapThemeCollection' object has no attribute 'createMapThemeRecord'"))["category"] == "map_theme_api"
+    assert classify(AttributeError("'QgsMapThemeCollection' object has no attribute 'addMapTheme'"))["category"] == "map_theme_api"
+
+    # 4) Bounded wait in CanvasCapture uses isDrawing() instead of blocking waitWhileRendering()
+    class _FakeCanvas:
+        def __init__(self):
+            self.draws = 2
+            self.wait_called = False
+
+        def refresh(self):
+            pass
+
+        def width(self):
+            return 200
+
+        def height(self):
+            return 150
+
+        def isDrawing(self):
+            if self.draws > 0:
+                self.draws -= 1
+                return True
+            return False
+
+        def waitWhileRendering(self):
+            self.wait_called = True
+            raise AssertionError("waitWhileRendering() should not be called when isDrawing() exists")
+
+        def isVisible(self):
+            return True
+
+        def render(self, painter: QPainter):
+            pass
+
+    class _FakeIface:
+        def __init__(self, c):
+            self._c = c
+
+        def mapCanvas(self):
+            return self._c
+
+    fc = _FakeCanvas()
+    b64 = CanvasCapture(_FakeIface(fc)).capture()
+    assert fc.wait_called is False and fc.draws == 0
+    assert b64.startswith("iVBORw0KGgo")
+
+
+def test_null_island_canvas_extent_guard_bbox_sanitize_and_theme_hints(qgis_app, tmp_path):
+    """Regression test: auto-transform WGS84 degree setExtent() on EPSG:3857 canvas, sanitize inverted bboxes, broaden MapTheme/GEE hints."""
+    import queue as _queue
+    from qgis.core import QgsCoordinateReferenceSystem, QgsProject, QgsRectangle
+    from qgis.gui import QgsMapCanvas
+    from aery_plugin.eo_stac import sanitize_wgs84_bbox
+    from aery_plugin.error_classifier import classify
+    from aery_plugin.qgis_executor import QGISCodeExecutor, _SafeCanvasProxy, _SafeIfaceProxy
+    from aery_plugin.tool_gee import _gee_self_heal_hint
+
+    # 1) _SafeIfaceProxy / _SafeCanvasProxy auto-transform WGS84 degrees -> EPSG:3857 meters
+    proj = QgsProject.instance()
+    old_crs = proj.crs()
+    canvas = QgsMapCanvas()
+    canvas.resize(640, 480)
+    canvas.setDestinationCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+    proj.setCrs(QgsCoordinateReferenceSystem("EPSG:3857"))
+
+    class _RawIface:
+        def mapCanvas(self):
+            return canvas
+
+    try:
+        exec_obj = QGISCodeExecutor(iface=_RawIface(), audit_dir=str(tmp_path / ".aery"))
+        rq = _queue.Queue()
+        exec_obj._normal_queue.put((
+            "req-deg",
+            "c = iface.mapCanvas()\nc.setExtent(QgsRectangle(-1.18, 10.80, -0.99, 10.98))\nresult = 'ok'",
+            rq,
+            {},
+        ))
+        exec_obj._process_queue()
+        resp = rq.get(timeout=2.0)
+        assert resp["success"] is True, resp
+        ext = canvas.extent()
+        # Navrongo (-1.18..-0.99 E, 10.80..10.98 N) in EPSG:3857 meters, NOT Null Island (-1.18, 10.80)!
+        assert -140000.0 < ext.xMinimum() < -120000.0
+        assert 1200000.0 < ext.yMinimum() < 1220000.0
+        # Proxy objects must never pollute persistent _user_vars
+        assert not any(isinstance(v, (_SafeIfaceProxy, _SafeCanvasProxy)) for v in exec_obj._user_vars.values())
+
+        # Already-projected EPSG:3857 extent passes through untouched
+        rq2 = _queue.Queue()
+        exec_obj._normal_queue.put((
+            "req-m",
+            "iface.mapCanvas().setExtent(QgsRectangle(-135000, 1205000, -105000, 1235000))\nresult = 'ok'",
+            rq2,
+            {},
+        ))
+        exec_obj._process_queue()
+        assert rq2.get(timeout=2.0)["success"] is True
+        ext2 = canvas.extent()
+        assert -150000.0 < ext2.xMinimum() < -125000.0 and 1200000.0 < ext2.yMinimum() < 1215000.0
+    finally:
+        canvas.stopRendering()
+        if old_crs.isValid():
+            proj.setCrs(old_crs)
+
+    # 2) sanitize_wgs84_bbox swaps inverted west/east & south/north while preserving Pacific antimeridian
+    b_swap, was_swapped = sanitize_wgs84_bbox([2.111627, 10.852812, 0.048373, 10.932812])
+    assert was_swapped is True and b_swap == [0.048373, 10.852812, 2.111627, 10.932812]
+    b_pac, pac_swapped = sanitize_wgs84_bbox([175.0, -20.0, -175.0, -10.0])
+    assert pac_swapped is False and b_pac == [175.0, -20.0, -175.0, -10.0]
+    b_ns, ns_swapped = sanitize_wgs84_bbox([-1.2, 11.0, -0.9, 10.7])
+    assert ns_swapped is True and b_ns == [-1.2, 10.7, -0.9, 11.0]
+
+    # 3) Broadened MapTheme classifier & GEE ImageCollection.fromImages hint
+    for msg in (
+        "'QgsMapThemeCollection' object has no attribute 'createMapThemeState'",
+        "'MapThemeLayerRecord' object has no attribute 'setVisible'",
+        "QgsMapThemeCollection.applyTheme(): argument 3 has unexpected type 'dict'",
+        "QgsMapThemeCollection.applyTheme(): not enough arguments",
+    ):
+        assert classify(AttributeError(msg))["category"] == "map_theme_api", msg
+
+    h_ic = _gee_self_heal_hint("EEException: ImageCollection.fromImages, argument 'images': Invalid type. Actual type: List<ImageCollection>")
+    assert "ee.Image" in h_ic and ".median()" in h_ic
+
+
+def test_aoi_layer_stac_resolution_and_zero_overlap_mount_guard(qgis_app):
+    """Regression test: aoi_layer resolves exact WGS84 bbox on all 3 STAC tools (0 new tools) and refuses 0%-overlap off-target tiles."""
+    import asyncio
+    import json
+    from unittest.mock import patch
+    from qgis.core import QgsFeature, QgsGeometry, QgsProject, QgsVectorLayer
+    from aery_plugin import eo_stac
+    from aery_plugin.prompts import build_system_prompt
+    from aery_plugin.tool_eo import register_eo_tools
+    from aery_plugin.tools import ToolRegistry
+
+    # 1) Prompt stays strictly under 6000 chars
+    assert len(build_system_prompt("test", "2 layers loaded")) < 6000
+
+    proj = QgsProject.instance()
+    proj.clear()
+
+    # Tono Irrigation study polygon in EPSG:32630 (UTM 30N ~ 700k..719k E, 1195k..1215k N -> -1.17..-0.99 E, 10.80..10.98 N)
+    study = QgsVectorLayer("Polygon?crs=EPSG:32630", "Tono_Study_Area_10km", "memory")
+    assert study.isValid()
+    f = QgsFeature()
+    f.setGeometry(QgsGeometry.fromWkt("POLYGON((700000 1195000, 719000 1195000, 719000 1215000, 700000 1215000, 700000 1195000))"))
+    study.dataProvider().addFeatures([f])
+    proj.addMapLayer(study)
+
+    # Footprint layer placed ABOVE study layer must be skipped by get_study_vector_wgs84_bbox()
+    fp = QgsVectorLayer("Polygon?crs=EPSG:4326", "Sentinel-2 STAC Footprints (5)", "memory")
+    ff = QgsFeature()
+    ff.setGeometry(QgsGeometry.fromWkt("POLYGON((1.1 9.8, 2.2 9.8, 2.2 11.7, 1.1 11.7, 1.1 9.8))"))
+    fp.dataProvider().addFeatures([ff])
+    proj.addMapLayer(fp)
+
+    try:
+        # 2) Exact WGS84 bbox helpers
+        bb = eo_stac.get_layer_wgs84_bbox("Tono_Study_Area_10km")
+        assert bb is not None
+        assert -1.25 < bb[0] < -1.05 and 10.75 < bb[1] < 10.90
+        assert -1.05 < bb[2] < -0.90 and 10.90 < bb[3] < 11.05
+
+        study_info = eo_stac.get_study_vector_wgs84_bbox()
+        assert study_info is not None and study_info["layer_name"] == "Tono_Study_Area_10km"
+
+        # 3) 0%-overlap guard refuses Benin tiles on a Navrongo AOI
+        benin_tile = {
+            "id": "S2B_31PCM_BENIN",
+            "datetime": "2026-12-18T10:28:10Z",
+            "cloudCover": 0.0,
+            "bbox": [1.17, 9.85, 2.18, 10.85],
+            "assets": {"visual": "https://example.com/benin.tif"},
+        }
+        chosen, cov = eo_stac._select_best_covering_s2_scenes([benin_tile], bb, max_tiles=2)
+        assert chosen == [] and cov == 0.0
+
+        # 4) All 3 existing STAC tools expose aoi_layer (0 new tools added) and resolve it cleanly
+        reg = ToolRegistry(executor=None, iface=None, agent=None)
+        register_eo_tools(reg)
+        for tname in ("search_sentinel1_live_scenes", "search_sentinel2_recent_scenes", "search_stac"):
+            props = reg._tools[tname]["parameters"]["properties"]
+            assert "aoi_layer" in props, f"{tname} missing aoi_layer"
+
+        captured_bbox = {}
+
+        def _fake_s2_search(bbox, **kwargs):
+            captured_bbox["bbox"] = bbox
+            return [{**benin_tile, "aoiCoveragePct": 0.0}]
+
+        with patch.object(eo_stac, "search_sentinel2_l2a_scenes", side_effect=_fake_s2_search):
+            out = json.loads(asyncio.run(reg._tools["search_sentinel2_recent_scenes"]["execute"]({
+                "aoi_layer": "Tono_Study_Area_10km",
+                "days_back": 180,
+                "max_cloud_pct": 15,
+                "add_footprints_to_map": False,
+                "load_newest_visual": False,
+            })))
+        assert captured_bbox["bbox"] == bb
+        assert "bbox_warning" in out and "aoi_layer" in out["bbox_warning"]
+    finally:
+        proj.clear()

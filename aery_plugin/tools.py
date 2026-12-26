@@ -602,7 +602,7 @@ class ToolRegistry:
                     "order": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Optional explicit top-to-bottom list of layer names to arrange the stack in one call.",
+                        "description": "Top-to-bottom list (index 0 = topmost drawn layer: points/lines/polygons first, rasters/basemaps LAST).",
                     },
                 },
                 "required": [],
@@ -1220,9 +1220,10 @@ except Exception:
 _order = {repr(list(order) if isinstance(order, (list, tuple)) else [])}
 _layer_name = {repr(layer_name)}
 _direction = {repr(direction)}
+_inverted_note = ""
 if _order:
     layers = list(project.mapLayers().values())
-    pos = 0
+    resolved_hits = []
     seen_ids = set()
     for target in _order:
         t = str(target or '').strip()
@@ -1238,6 +1239,16 @@ if _order:
         if hit is None or hit.id() in seen_ids:
             continue
         seen_ids.add(hit.id())
+        resolved_hits.append(hit)
+    if (
+        len(resolved_hits) >= 2
+        and _layer_cartographic_rank(resolved_hits[0]) >= 4
+        and _layer_cartographic_rank(resolved_hits[-1]) <= 2
+    ):
+        resolved_hits.reverse()
+        _inverted_note = " (auto-reversed bottom-to-top order so vectors stay above rasters)"
+    pos = 0
+    for hit in resolved_hits:
         node = root.findLayer(hit.id())
         if node is None:
             continue
@@ -1287,7 +1298,7 @@ else:
 if iface is not None and hasattr(iface, 'mapCanvas') and iface.mapCanvas() is not None:
     iface.mapCanvas().refresh()
 final_names = [c.name() for c in root.children()]
-result = f"Layer order (top -> bottom): {{final_names}}"
+result = f"Layer order (top -> bottom): {{final_names}}{{_inverted_note}}"
 """
         return await self._execute_qgis_code({"code": code})
 

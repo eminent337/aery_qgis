@@ -681,6 +681,12 @@ def search_stac(
         "limit": fetch_limit,
     }
     if bbox:
+        if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            try:
+                from aery_plugin.eo_stac import sanitize_wgs84_bbox
+                bbox, _ = sanitize_wgs84_bbox(bbox)
+            except Exception:
+                pass
         payload["bbox"] = bbox
     if time_range:
         payload["datetime"] = time_range
@@ -803,13 +809,14 @@ def _probe_cog_url(url: str, timeout: int = 15) -> str | None:
         return f"network error: {e}"
 
 
-def _layer_cartographic_rank(layer) -> int:
+def _layer_cartographic_rank(layer) -> float:
     """Return top-to-bottom cartographic stacking tier (0 = top, 5 = bottom).
 
     Tiers:
       0: Vector points
       1: Vector lines (contours, roads, rivers)
-      2: Vector polygons (boundaries, AOIs, footprints)
+      2: Vector polygons (boundaries, AOIs, analysis results)
+      2.5: Satellite footprint / swath polygon overlays
       3: Clipped / derived / thematic rasters & GEE analytical layers
       4: Raw / unclipped rasters & satellite imagery
       5: XYZ basemaps (OSM, Google, ESRI, Carto, etc.)
@@ -833,6 +840,8 @@ def _layer_cartographic_rank(layer) -> int:
         if gtype == Qgis.GeometryType.Line:
             return 1
         if gtype == Qgis.GeometryType.Polygon:
+            if any(k in name_low for k in ("footprint", "swath")):
+                return 2.5
             return 2
         return 2
 
@@ -1318,81 +1327,292 @@ def load_gee_tile_layer(
         "tile_url": tile_url,
     }
 
+def _extract_webmap_style(lyr) -> dict:
+    """Extract a simple Leaflet path style dict from a QGIS vector layer renderer."""
+    from PyQt6.QtCore import Qt
+    from qgis.core import Qgis
+
+    gtype = lyr.geometryType()
+    layer_op = max(0.0, min(1.0, float(lyr.opacity())))
+    style: dict = {
+        "geom": (
+            "point" if gtype == Qgis.GeometryType.Point
+            else "line" if gtype == Qgis.GeometryType.Line
+            else "polygon"
+        ),
+        "color": "#19868f",
+        "fillColor": "#19868f",
+        "opacity": round(max(0.25, layer_op), 3),
+        "fillOpacity": round(0.35 * layer_op, 3) if gtype == Qgis.GeometryType.Polygon else 0.0,
+        "weight": 2.0,
+        "dashArray": "",
+    }
+    try:
+        renderer = lyr.renderer()
+        sym = renderer.symbol() if renderer is not None and hasattr(renderer, "symbol") else None
+        if sym is None:
+            return style
+        sl = sym.symbolLayer(0) if sym.symbolLayerCount() > 0 else None
+        base_col = sym.color()
+        sym_op = max(0.0, min(1.0, float(sym.opacity())))
+        eff_op = layer_op * sym_op
+
+        if gtype == Qgis.GeometryType.Polygon:
+            stroke_col = sl.strokeColor() if sl is not None and hasattr(sl, "strokeColor") else base_col
+            style["color"] = stroke_col.name()
+            style["opacity"] = round(max(0.0, min(1.0, stroke_col.alphaF() * eff_op)), 3)
+            try:
+                sw = float(sl.strokeWidth()) if sl is not None and hasattr(sl, "strokeWidth") else 0.4
+                style["weight"] = round(max(1.0, min(4.5, sw * 2.5 if sw < 2.0 else sw)), 2)
+            except Exception:
+                pass
+            if sl is not None and hasattr(sl, "strokeStyle"):
+                st = sl.strokeStyle()
+                if st in (Qt.PenStyle.DashLine, Qt.PenStyle.DashDotLine, Qt.PenStyle.DotLine):
+                    style["dashArray"] = "6 4"
+            is_no_brush = False
+            if sl is not None and hasattr(sl, "brushStyle"):
+                try:
+                    is_no_brush = sl.brushStyle() == Qt.BrushStyle.NoBrush
+                except Exception:
+                    is_no_brush = False
+            fill_col = sl.fillColor() if sl is not None and hasattr(sl, "fillColor") else base_col
+            style["fillColor"] = fill_col.name()
+            if is_no_brush or fill_col.alpha() == 0:
+                style["fillOpacity"] = 0.0
+                if style["opacity"] <= 0.0:
+                    style["opacity"] = round(max(0.6, eff_op), 3)
+            else:
+                style["fillOpacity"] = round(max(0.0, min(1.0, fill_col.alphaF() * eff_op)), 3)
+        elif gtype == Qgis.GeometryType.Line:
+            style["color"] = base_col.name()
+            style["fillColor"] = base_col.name()
+            style["opacity"] = round(max(0.0, min(1.0, base_col.alphaF() * eff_op)), 3)
+            style["fillOpacity"] = 0.0
+            try:
+                lw = float(sl.width()) if sl is not None and hasattr(sl, "width") else 0.6
+                style["weight"] = round(max(1.2, min(4.5, lw * 2.5 if lw < 2.0 else lw)), 2)
+            except Exception:
+                pass
+        else:
+            stroke_col = sl.strokeColor() if sl is not None and hasattr(sl, "strokeColor") else base_col
+            style["fillColor"] = base_col.name()
+            style["color"] = stroke_col.name()
+            style["opacity"] = round(max(0.0, min(1.0, stroke_col.alphaF() * eff_op)), 3)
+            style["fillOpacity"] = round(max(0.0, min(1.0, base_col.alphaF() * eff_op)), 3)
+            style["weight"] = 1.2
+    except Exception:
+        pass
+    return style
+
+
 def export_webmap(output_dir: str, basemap: str = "osm",
                   extent: str = "", include_search: bool = False,
                   title: str = "", iface=None) -> dict:
     """Export the current QGIS project as an interactive Leaflet.js web map.
 
-    Args:
-        output_dir: Full path to output directory (created if missing).
-        basemap: 'osm', 'satellite', 'topo', 'stamen_toner', or 'none'.
-        extent: Bbox override 'xmin,xmax,ymin,ymax' in project CRS (default: canvas).
-        include_search: Add a nominatim geocoding search box.
-        title: HTML page title (default: project name).
-        iface: QGIS iface object (auto-injected by executor).
-
-    Returns:
-        Dict with format, files list, and output_dir.
+    Exports visible vector layers to EPSG:4326 GeoJSON (plus file://-safe JS
+    companion scripts) preserving QGIS colors/opacity, includes live analytical
+    XYZ overlays (e.g. Sentinel-1 RTC / GEE tiles), excludes standard basemaps
+    from duplicate overlays, and fits bounds to non-footprint study layers.
     """
-    from qgis.core import QgsProject, QgsVectorLayer, QgsVectorFileWriter, Qgis
-
-    out_dir = output_dir
-    os.makedirs(out_dir, exist_ok=True)
-    data_dir = os.path.join(out_dir, "data")
-    os.makedirs(data_dir, exist_ok=True)
+    import re
+    import urllib.parse
+    from qgis.core import (
+        Qgis,
+        QgsCoordinateReferenceSystem,
+        QgsCoordinateTransform,
+        QgsProject,
+        QgsRectangle,
+        QgsVectorFileWriter,
+    )
 
     project = QgsProject.instance()
-    all_layers = list(project.mapLayers().values())
-    layer_files = []
+    root = project.layerTreeRoot()
+    raw_out = str(output_dir or "").strip()
+    if not raw_out:
+        raise ValueError("output_dir is required for export_webmap.")
+    if not os.path.isabs(raw_out):
+        pf = project.fileName()
+        base_dir = os.path.dirname(pf) if pf else os.getcwd()
+        raw_out = os.path.abspath(os.path.join(base_dir, raw_out))
 
-    for i, lyr in enumerate(all_layers):
-        name = lyr.name().replace(" ", "_").replace("/", "_")
+    if raw_out.lower().endswith((".html", ".htm")):
+        out_html = raw_out
+        out_dir = os.path.dirname(out_html) or os.getcwd()
+        stem = os.path.splitext(os.path.basename(out_html))[0]
+        data_subdir = f"{stem}_data"
+    else:
+        out_dir = raw_out
+        out_html = os.path.join(out_dir, "index.html")
+        data_subdir = "data"
+
+    os.makedirs(out_dir, exist_ok=True)
+    data_dir = os.path.join(out_dir, data_subdir)
+    os.makedirs(data_dir, exist_ok=True)
+    # Remove stale layer files from previous exports into the same directory
+    for stale in os.listdir(data_dir):
+        if stale.lower().endswith((".geojson", ".js")):
+            try:
+                os.remove(os.path.join(data_dir, stale))
+            except OSError:
+                pass
+
+    wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+    proj_crs = project.crs() if project.crs().isValid() else wgs84
+    ordered_layers = [l for l in root.layerOrder() if l is not None and l.isValid()]
+    if not ordered_layers:
+        ordered_layers = [l for l in project.mapLayers().values() if l is not None and l.isValid()]
+
+    # Reverse to bottom-to-top so Leaflet draws layers in matching cartographic order
+    layer_files: list[dict] = []
+    study_bbox = QgsRectangle()
+    all_vec_bbox = QgsRectangle()
+
+    for i, lyr in enumerate(reversed(ordered_layers)):
+        node = root.findLayer(lyr.id())
+        if node is not None and not node.isVisible():
+            continue
+
+        safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", lyr.name()).strip("_") or f"layer_{i}"
         try:
             if lyr.type() == Qgis.LayerType.Vector:
-                export_path = os.path.join(data_dir, f"{name}_{i}.geojson")
-                options = QgsVectorLayer.LayerOptions()
-                exp = QgsVectorFileWriter(export_path, "UTF-8", lyr.fields(),
-                                          lyr.wkbType(), lyr.crs(), options)
-                exp.addFeatures(lyr.getFeatures())
-                exp = None
-                layer_files.append({"name": lyr.name(), "file": f"data/{name}_{i}.geojson",
-                                    "count": lyr.featureCount()})
+                if lyr.featureCount() == 0:
+                    continue
+                export_name = f"{safe_name}_{i}.geojson"
+                export_path = os.path.join(data_dir, export_name)
+                rel_geojson = f"{data_subdir}/{export_name}"
+                js_name = f"{safe_name}_{i}.js"
+                js_path = os.path.join(data_dir, js_name)
+                rel_js = f"{data_subdir}/{js_name}"
+
+                opts = QgsVectorFileWriter.SaveVectorOptions()
+                opts.driverName = "GeoJSON"
+                opts.fileEncoding = "UTF-8"
+                opts.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteFile
+                if lyr.crs().isValid() and lyr.crs() != wgs84:
+                    opts.ct = QgsCoordinateTransform(lyr.crs(), wgs84, project.transformContext())
+
+                res = QgsVectorFileWriter.writeAsVectorFormatV3(
+                    lyr, export_path, project.transformContext(), opts
+                )
+                err = res[0] if isinstance(res, tuple) else res
+                if err != QgsVectorFileWriter.WriterError.NoError or not os.path.isfile(export_path):
+                    err_msg = res[1] if isinstance(res, tuple) and len(res) > 1 else err
+                    print(f"  skip {lyr.name()}: GeoJSON write failed ({err_msg})")
+                    continue
+
+                # Companion JS file allows file:// browser viewing with zero CORS issues
+                with open(export_path, "r", encoding="utf-8") as gf:
+                    gj_text = gf.read().strip()
+                with open(js_path, "w", encoding="utf-8") as jf:
+                    jf.write(
+                        f"window.__AERY_GEOJSON=window.__AERY_GEOJSON||{{}};\n"
+                        f"window.__AERY_GEOJSON[{json.dumps(rel_geojson)}]={gj_text};\n"
+                    )
+
+                is_fp = any(k in lyr.name().lower() for k in ("footprint", "swath"))
+                ext = lyr.extent()
+                if ext is not None and not ext.isEmpty() and not ext.isNull():
+                    try:
+                        if lyr.crs().isValid() and lyr.crs() != wgs84:
+                            ext = QgsCoordinateTransform(lyr.crs(), wgs84, project.transformContext()).transformBoundingBox(ext)
+                        if all_vec_bbox.isEmpty():
+                            all_vec_bbox = QgsRectangle(ext)
+                        else:
+                            all_vec_bbox.combineExtentWith(ext)
+                        if not is_fp:
+                            if study_bbox.isEmpty():
+                                study_bbox = QgsRectangle(ext)
+                            else:
+                                study_bbox.combineExtentWith(ext)
+                    except Exception:
+                        pass
+
+                layer_files.append({
+                    "name": lyr.name(),
+                    "kind": "geojson",
+                    "file": rel_geojson,
+                    "js_file": rel_js,
+                    "count": int(lyr.featureCount()),
+                    "style": _extract_webmap_style(lyr),
+                    "is_footprint": is_fp,
+                })
             elif lyr.type() == Qgis.LayerType.Raster:
-                src = lyr.source()
-                if src and os.path.isfile(src):
+                # Skip standard basemaps (Leaflet adds the requested basemap itself)
+                if _layer_cartographic_rank(lyr) >= 5:
+                    continue
+                src = str(lyr.source() or "")
+                prov = str(lyr.providerType() or "").lower()
+                if prov == "wms" and "type=xyz" in src.lower():
+                    parsed_qs = urllib.parse.parse_qs(src, keep_blank_values=False)
+                    raw_url = (parsed_qs.get("url") or [""])[0]
+                    tile_url = urllib.parse.unquote(raw_url).strip()
+                    if tile_url:
+                        layer_files.append({
+                            "name": lyr.name(),
+                            "kind": "xyz",
+                            "tile_url": tile_url,
+                            "opacity": round(max(0.05, min(1.0, float(lyr.opacity()))), 3),
+                        })
+                elif src and os.path.isfile(src):
                     try:
                         from osgeo import gdal
                         ds = gdal.Open(src)
                         if ds:
-                            gdal.Translate(os.path.join(data_dir, f"{name}_{i}.tif"), ds)
-                            layer_files.append({"name": lyr.name(), "file": f"data/{name}_{i}.tif",
-                                                "bandcount": ds.RasterCount})
+                            tif_name = f"{safe_name}_{i}.tif"
+                            gdal.Translate(os.path.join(data_dir, tif_name), ds)
+                            layer_files.append({
+                                "name": lyr.name(),
+                                "kind": "tif",
+                                "file": f"{data_subdir}/{tif_name}",
+                                "bandcount": ds.RasterCount,
+                            })
                     except ImportError:
                         pass
         except Exception as e:
             print(f"  skip {lyr.name()}: {e}")
 
-    # Parse extent
+    # Resolve WGS84 bounding box (explicit > study vectors > all vectors > canvas)
     bbox = None
     if extent:
         try:
             parts = [float(v) for v in extent.split(",")]
             if len(parts) == 4:
-                from qgis.core import QgsRectangle
-                bbox = QgsRectangle(parts[0], parts[2], parts[1], parts[3])
+                xmin, ymin, xmax, ymax = min(parts[0], parts[1]), min(parts[2], parts[3]), max(parts[0], parts[1]), max(parts[2], parts[3])
+                rect = QgsRectangle(xmin, ymin, xmax, ymax)
+                if proj_crs != wgs84 and not (abs(xmin) <= 180 and abs(xmax) <= 180 and abs(ymin) <= 90 and abs(ymax) <= 90):
+                    rect = QgsCoordinateTransform(proj_crs, wgs84, project.transformContext()).transformBoundingBox(rect)
+                bbox = rect
         except Exception:
             pass
 
-    if not bbox and iface:
-        bbox = iface.mapCanvas().extent()
+    if bbox is None and not study_bbox.isEmpty():
+        bbox = study_bbox
+    elif bbox is None and not all_vec_bbox.isEmpty():
+        bbox = all_vec_bbox
+    elif bbox is None and iface is not None and iface.mapCanvas() is not None:
+        c_ext = iface.mapCanvas().extent()
+        c_crs = iface.mapCanvas().mapSettings().destinationCrs()
+        if c_ext is not None and not c_ext.isEmpty():
+            if c_crs.isValid() and c_crs != wgs84:
+                c_ext = QgsCoordinateTransform(c_crs, wgs84, project.transformContext()).transformBoundingBox(c_ext)
+            bbox = c_ext
 
     html = _build_leaflet_html(layer_files, basemap, include_search, title or None, bbox)
-    with open(os.path.join(out_dir, "index.html"), "w") as f:
+    with open(out_html, "w", encoding="utf-8") as f:
         f.write(html)
 
-    layer_files.append({"name": "index.html", "file": "index.html", "size": len(html)})
-    print(f"Webmap: {len(layer_files)} files to {out_dir}")
-    return {"format": "leaflet", "files": layer_files, "output_dir": out_dir}
+    exported_count = len(layer_files)
+    layer_files.append({"name": os.path.basename(out_html), "file": os.path.basename(out_html), "size": len(html)})
+    print(f"Webmap: {exported_count} layers -> {out_html}")
+    return {
+        "format": "leaflet",
+        "files": layer_files,
+        "output_dir": out_dir,
+        "html_path": out_html,
+        "layer_count": exported_count,
+    }
 
 
 def publish_geoserver(layer: str, geoserver_url: str, username: str, password: str,
@@ -1584,41 +1804,66 @@ def set_layer_style(layer: str, style: str, band: int = 1,
 def multi_map_layout(layout_name: str, output_path: str,
                      paper_format: str = "A3", orientation: str = "landscape",
                      grid: str = "", panels: list = None,
-                     margin_mm: float = 15, iface=None) -> dict:
-    """Create a QGIS 4 print-layout PDF (single map w/ legend+scalebar+north arrow, or multi-panel grid).
+                     margin_mm: float = 15,
+                     subtitle: str = "", data_source: str = "",
+                     author: str = "", show_grid: bool = True,
+                     layout_style: str = "full_map",
+                     sidebar_width_mm: float = 54.0,
+                     show_legend: bool = True,
+                     show_scalebar: bool = True,
+                     show_north_arrow: bool = True,
+                     legend_title: str = "LEGEND",
+                     legend_position: str = "auto",
+                     north_arrow_position: str = "auto",
+                     scalebar_position: str = "auto",
+                     notes: str = "",
+                     accent_color: str = "#19868f",
+                     iface=None) -> dict:
+    """Create a publication-grade QGIS 4 print-layout PDF.
 
-    Args:
-        layout_name: Name for the new QgsPrintLayout.
-        output_path: Output PDF path (relative to project dir if saved).
-        paper_format: Paper size (A2, A3, A4, Letter).
-        orientation: 'portrait' or 'landscape'.
-        grid: 'rows,cols' e.g. '2,2' (default: auto from panel count).
-        panels: List of dicts with 'title', 'layer_set', 'extent' ('xmin,ymin,xmax,ymax' or list).
-        margin_mm: Page margin in mm (default: 15).
-        iface: QGIS iface object (auto-injected by executor).
+    Single-panel maps support two styles:
+    - ``full_map`` (default): map fills nearly the entire neatline width with
+      compact translucent floating cards in the map corners (North Arrow,
+      Legend, Scale Bar, and optional Notes) plus a slim bottom metadata footer.
+    - ``compact_sidebar``: slimmer framed right sidebar (default 54 mm) packing
+      North Arrow, wrapped Legend (excluding XYZ basemaps), optional Notes box,
+      km/m Double Box scale bar, and metadata block.
 
-    Returns:
-        Dict with success status, output path, layout metadata, and byte size.
+    Multi-panel layouts arrange titled framed panels in a grid with coordinate
+    grids and a scale bar on panel 0.
     """
+    import datetime as _dt
+    import glob as _glob
     import math
     import os
+    import textwrap as _textwrap
     from PyQt6.QtCore import Qt
     from PyQt6.QtGui import QColor, QFont
     from qgis.core import (
+        Qgis,
+        QgsApplication,
         QgsCoordinateReferenceSystem,
         QgsCoordinateTransform,
+        QgsFillSymbol,
         QgsLayoutExporter,
+        QgsLayoutItem,
         QgsLayoutItemLabel,
         QgsLayoutItemLegend,
         QgsLayoutItemMap,
+        QgsLayoutItemMapGrid,
         QgsLayoutItemPage,
+        QgsLayoutItemPicture,
         QgsLayoutItemScaleBar,
+        QgsLayoutItemShape,
         QgsLayoutMeasurement,
         QgsLayoutPoint,
         QgsLayoutSize,
+        QgsLegendStyle,
+        QgsLineSymbol,
         QgsPrintLayout,
         QgsProject,
         QgsRectangle,
+        QgsTextFormat,
         QgsUnitTypes,
     )
 
@@ -1697,7 +1942,11 @@ def multi_map_layout(layout_name: str, output_path: str,
                         picked.append(lyr)
                         seen.add(lyr.id())
                         break
-        return picked if picked else list(visible_layers)
+        # Ensure panel_layers follow cartographic order (points -> lines -> polygons -> rasters -> basemaps)
+        return sorted(
+            picked if picked else list(visible_layers),
+            key=lambda l: _layer_cartographic_rank(l),
+        )
 
     proj_crs = proj.crs()
     if not proj_crs.isValid():
@@ -1770,81 +2019,558 @@ def multi_map_layout(layout_name: str, output_path: str,
 
     eff_panels = list(panels) if panels else [{"title": layout_name, "layer_set": []}]
     n_panels = len(eff_panels)
+    today_str = _dt.date.today().isoformat()
 
-    # Top title banner
-    title_h = 12.0
+    valid_corners = ("top_left", "top_right", "bottom_left", "bottom_right")
+    eff_style = str(layout_style or "full_map").strip().lower()
+    if eff_style not in ("full_map", "compact_sidebar"):
+        eff_style = "full_map"
+    leg_pos = str(legend_position or "auto").strip().lower()
+    na_pos = str(north_arrow_position or "auto").strip().lower()
+    sb_pos = str(scalebar_position or "auto").strip().lower()
+    if leg_pos == "sidebar":
+        eff_style = "compact_sidebar"
+    accent_raw = str(accent_color or "").strip()
+    accent_hex = accent_raw if accent_raw and QColor(accent_raw).isValid() else "#19868f"
+    clean_notes = str(notes or "").strip()
+
+    def _style_overlay_card(item) -> None:
+        item.setBackgroundEnabled(True)
+        item.setBackgroundColor(QColor(255, 255, 255, 235))
+        item.setFrameEnabled(True)
+        item.setFrameStrokeColor(QColor("#cbd5e1"))
+        item.setFrameStrokeWidth(QgsLayoutMeasurement(0.25, MM))
+
+    def _place_in_corner(item, corner: str, map_x: float, map_y: float,
+                         map_w: float, map_h: float, inset: float = 3.5) -> None:
+        if corner == "top_left":
+            ref, x, y = QgsLayoutItem.ReferencePoint.UpperLeft, map_x + inset, map_y + inset
+        elif corner == "top_right":
+            ref, x, y = QgsLayoutItem.ReferencePoint.UpperRight, map_x + map_w - inset, map_y + inset
+        elif corner == "bottom_left":
+            ref, x, y = QgsLayoutItem.ReferencePoint.LowerLeft, map_x + inset, map_y + map_h - inset
+        else:
+            ref, x, y = QgsLayoutItem.ReferencePoint.LowerRight, map_x + map_w - inset, map_y + map_h - inset
+        item.setReferencePoint(ref)
+        item.attemptMove(QgsLayoutPoint(x, y, MM))
+
+    def _wrap_notes_lines(notes_text: str, max_chars: int) -> list[str]:
+        wrapped: list[str] = []
+        for raw_ln in notes_text.splitlines():
+            stripped = raw_ln.rstrip()
+            if not stripped:
+                wrapped.append("")
+                continue
+            wrapped.extend(_textwrap.wrap(stripped, width=max_chars) or [stripped])
+        return wrapped
+
+    def _add_north_arrow_overlay(corner: str, map_x: float, map_y: float,
+                                 map_w: float, map_h: float) -> None:
+        badge = QgsLayoutItemShape(layout)
+        badge.setShapeType(QgsLayoutItemShape.Shape.Rectangle)
+        badge.setSymbol(QgsFillSymbol.createSimple({
+            "color": "255,255,255,235",
+            "outline_color": "#cbd5e1",
+            "outline_width": "0.25",
+        }))
+        badge.attemptResize(QgsLayoutSize(13.5, 15.5, MM))
+        _place_in_corner(badge, corner, map_x, map_y, map_w, map_h, inset=3.5)
+        layout.addLayoutItem(badge)
+
+        na_svg = _find_north_arrow_svg()
+        if na_svg:
+            pic = QgsLayoutItemPicture(layout)
+            pic.setPicturePath(na_svg)
+            pic.attemptResize(QgsLayoutSize(10.5, 12.5, MM))
+            _place_in_corner(pic, corner, map_x, map_y, map_w, map_h, inset=5.0)
+            layout.addLayoutItem(pic)
+        else:
+            north_lbl = QgsLayoutItemLabel(layout)
+            north_lbl.setText("N\n▲")
+            north_lbl.setTextFormat(_make_text_format(12.0, bold=True, color_hex="#0f172a"))
+            north_lbl.setHAlign(Qt.AlignmentFlag.AlignHCenter)
+            north_lbl.setVAlign(Qt.AlignmentFlag.AlignVCenter)
+            north_lbl.attemptResize(QgsLayoutSize(10.5, 12.5, MM))
+            _place_in_corner(north_lbl, corner, map_x, map_y, map_w, map_h, inset=5.0)
+            layout.addLayoutItem(north_lbl)
+
+    def _build_legend(map_itm, panel_layers: list, wrap_chars: int, overlay: bool):
+        leg = QgsLayoutItemLegend(layout)
+        leg.setTitle(str(legend_title or "LEGEND").strip())
+        leg.setLinkedMap(map_itm)
+        leg.setSyncMode(Qgis.LegendSyncMode.Manual)
+        leg.setLegendFilterByMapEnabled(False)
+        leg.setAutoWrapLinesAfter(wrap_chars)
+        leg.setSymbolWidth(5.2 if overlay else 5.0)
+        leg.setSymbolHeight(3.0)
+        leg.setBoxSpace(2.5 if overlay else 1.5)
+        leg.rstyle(QgsLegendStyle.Style.Title).setTextFormat(_make_text_format(8.8, bold=True, color_hex="#0f172a"))
+        leg.rstyle(QgsLegendStyle.Style.SymbolLabel).setTextFormat(_make_text_format(7.4, bold=False, color_hex="#1e293b"))
+        leg.rstyle(QgsLegendStyle.Style.Title).setMargin(QgsLegendStyle.Side.Bottom, 1.8)
+        leg.rstyle(QgsLegendStyle.Style.Symbol).setMargin(QgsLegendStyle.Side.Top, 1.2)
+
+        rg = leg.model().rootGroup()
+        rg.removeAllChildren()
+        legend_layers = [l for l in panel_layers if not _is_basemap_lyr(l)]
+        if not legend_layers:
+            legend_layers = list(panel_layers)
+        seen_leg_names: set[str] = set()
+        for lyr in legend_layers:
+            nm = str(lyr.name() or "").strip()
+            if not nm or nm in seen_leg_names:
+                continue
+            seen_leg_names.add(nm)
+            rg.addLayer(lyr)
+
+        if overlay:
+            _style_overlay_card(leg)
+            leg.setResizeToContents(True)
+        else:
+            leg.setBackgroundEnabled(False)
+            leg.setFrameEnabled(False)
+            try:
+                leg.setResizeToContents(False)
+            except Exception:
+                pass
+        return leg
+
+    def _add_notes_card(notes_text: str, corner: str, map_x: float, map_y: float,
+                        map_w: float, map_h: float) -> None:
+        wrapped_lines = _wrap_notes_lines(notes_text, 38)
+        max_ch = max((len(ln) for ln in wrapped_lines), default=12)
+        card_w = min(72.0, max(38.0, max_ch * 1.42 + 6.5))
+        card_h = min(55.0, max(10.0, len(wrapped_lines) * 3.3 + 4.8))
+        nlbl = QgsLayoutItemLabel(layout)
+        nlbl.setText("\n".join(wrapped_lines))
+        nlbl.setTextFormat(_make_text_format(7.2, bold=False, color_hex="#1e293b"))
+        _style_overlay_card(nlbl)
+        nlbl.setMarginX(2.5)
+        nlbl.setMarginY(2.0)
+        nlbl.attemptResize(QgsLayoutSize(card_w, card_h, MM))
+        _place_in_corner(nlbl, corner, map_x, map_y, map_w, map_h, inset=3.5)
+        layout.addLayoutItem(nlbl)
+
+    def _make_text_format(size_pt: float, bold: bool = False, color_hex: str = "#0f172a") -> QgsTextFormat:
+        tf = QgsTextFormat()
+        fnt = QFont("Sans Serif", int(max(6, round(size_pt))))
+        fnt.setBold(bool(bold))
+        tf.setFont(fnt)
+        tf.setSize(float(size_pt))
+        tf.setColor(QColor(color_hex))
+        return tf
+
+    def _find_north_arrow_svg() -> str:
+        candidates: list[str] = []
+        try:
+            for sp in QgsApplication.svgPaths():
+                if not sp or not os.path.isdir(sp):
+                    continue
+                for preferred in ("NorthArrow_02.svg", "NorthArrow_01.svg", "NorthArrow_06.svg"):
+                    hits = _glob.glob(os.path.join(sp, "**", preferred), recursive=True)
+                    if hits:
+                        return hits[0]
+                candidates.extend(_glob.glob(os.path.join(sp, "**", "*NorthArrow*.svg"), recursive=True))
+        except Exception:
+            pass
+        return sorted(candidates)[0] if candidates else ""
+
+    def _pick_wgs84_grid_interval(span_deg: float) -> float:
+        nice = (0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0)
+        target = max(span_deg, 1e-4) / 4.2
+        for val in nice:
+            if val >= target:
+                return val
+        return nice[-1]
+
+    def _attach_coord_grid(map_item) -> None:
+        if not show_grid:
+            return
+        try:
+            ext = map_item.extent()
+            if ext.isEmpty() or ext.width() <= 0 or ext.height() <= 0:
+                return
+            ext_ll = ext
+            if proj_crs != wgs84:
+                ext_ll = QgsCoordinateTransform(proj_crs, wgs84, proj.transformContext()).transformBoundingBox(ext)
+            interval = _pick_wgs84_grid_interval(max(ext_ll.width(), ext_ll.height()))
+            g = QgsLayoutItemMapGrid("WGS84 Grid", map_item)
+            g.setCrs(wgs84)
+            g.setIntervalX(interval)
+            g.setIntervalY(interval)
+            g.setLineSymbol(QgsLineSymbol.createSimple({
+                "line_color": "100,116,139,70",
+                "line_width": "0.15",
+            }))
+            g.setFrameStyle(QgsLayoutItemMapGrid.FrameStyle.ExteriorTicks)
+            g.setFrameWidth(1.5)
+            g.setFramePenSize(0.25)
+            g.setFramePenColor(QColor("#334155"))
+            g.setAnnotationEnabled(True)
+            g.setAnnotationFormat(QgsLayoutItemMapGrid.AnnotationFormat.DecimalWithSuffix)
+            g.setAnnotationPrecision(2 if interval < 0.1 else 1)
+            g.setAnnotationTextFormat(_make_text_format(6.8, bold=False, color_hex="#334155"))
+            g.setAnnotationFrameDistance(1.2)
+            for side in (
+                QgsLayoutItemMapGrid.BorderSide.Left,
+                QgsLayoutItemMapGrid.BorderSide.Right,
+                QgsLayoutItemMapGrid.BorderSide.Top,
+                QgsLayoutItemMapGrid.BorderSide.Bottom,
+            ):
+                g.setAnnotationPosition(QgsLayoutItemMapGrid.AnnotationPosition.OutsideMapFrame, side)
+            g.setAnnotationDirection(QgsLayoutItemMapGrid.AnnotationDirection.Vertical, QgsLayoutItemMapGrid.BorderSide.Left)
+            g.setAnnotationDirection(QgsLayoutItemMapGrid.AnnotationDirection.Vertical, QgsLayoutItemMapGrid.BorderSide.Right)
+            g.setAnnotationDirection(QgsLayoutItemMapGrid.AnnotationDirection.Horizontal, QgsLayoutItemMapGrid.BorderSide.Top)
+            g.setAnnotationDirection(QgsLayoutItemMapGrid.AnnotationDirection.Horizontal, QgsLayoutItemMapGrid.BorderSide.Bottom)
+            map_item.grids().addGrid(g)
+        except Exception:
+            pass
+
+    def _configure_scale_bar(sb_item, map_item, max_width_mm: float) -> None:
+        sb_item.setLinkedMap(map_item)
+        sb_item.setStyle("Double Box")
+        ext = map_item.extent()
+        width_m = ext.width()
+        if proj_crs.isGeographic():
+            width_m = ext.width() * 111120.0
+        sb_item.setNumberOfSegments(2)
+        sb_item.setNumberOfSegmentsLeft(0)
+        sb_item.setHeight(2.2)
+        sb_item.setLineSymbol(QgsLineSymbol.createSimple({
+            "line_color": "#1e293b",
+            "line_width": "0.25",
+        }))
+        sb_item.setTextFormat(_make_text_format(7.2, bold=False, color_hex="#1e293b"))
+        try:
+            sb_item.setMaximumBarWidth(max(20.0, max_width_mm))
+        except Exception:
+            pass
+        sb_item.applyDefaultSize()
+        # Re-apply desired units AFTER applyDefaultSize(), which resets units to meters
+        map_w_mm = max(10.0, float(map_item.rect().width()))
+        target_ground_m = (width_m * (max_width_mm * 0.72)) / map_w_mm
+        if width_m >= 3000.0:
+            sb_item.setUnits(QgsUnitTypes.DistanceUnit.DistanceKilometers)
+            sb_item.setUnitLabel("km")
+            raw_seg = (target_ground_m / 1000.0) / 2.0
+            nice_steps = (0.5, 1.0, 2.0, 2.5, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 500.0)
+            seg_val = max((s for s in nice_steps if s <= raw_seg), default=0.5)
+            sb_item.setUnitsPerSegment(seg_val)
+        else:
+            sb_item.setUnits(QgsUnitTypes.DistanceUnit.DistanceMeters)
+            sb_item.setUnitLabel("m")
+            raw_seg = target_ground_m / 2.0
+            nice_steps_m = (10.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0)
+            seg_val = max((s for s in nice_steps_m if s <= raw_seg), default=10.0)
+            sb_item.setUnitsPerSegment(seg_val)
+
+    # Outer neatline frame (8 mm inset)
+    nl_inset = 8.0
+    neatline = QgsLayoutItemShape(layout)
+    neatline.setShapeType(QgsLayoutItemShape.Shape.Rectangle)
+    neatline.setSymbol(QgsFillSymbol.createSimple({
+        "color": "0,0,0,0",
+        "outline_color": "#1e293b",
+        "outline_width": "0.35",
+    }))
+    neatline.attemptMove(QgsLayoutPoint(nl_inset, nl_inset, MM))
+    neatline.attemptResize(QgsLayoutSize(page_w - 2 * nl_inset, page_h - 2 * nl_inset, MM))
+    layout.addLayoutItem(neatline)
+
+    # Header banner (title + subtitle + teal accent rule)
+    inner_x = nl_inset + 4.0
+    inner_w = page_w - 2 * inner_x
+    header_y = nl_inset + 3.0
+
+    title_text = str(eff_panels[0].get("title") or layout_name) if n_panels == 1 else str(layout_name)
     title_lbl = QgsLayoutItemLabel(layout)
-    title_lbl.setText(eff_panels[0].get("title") or layout_name if n_panels == 1 else layout_name)
-    title_lbl.setFont(QFont("Sans Serif", 14, QFont.Weight.Bold))
-    title_lbl.attemptMove(QgsLayoutPoint(margin, margin - 4.0, MM))
-    title_lbl.attemptResize(QgsLayoutSize(page_w - 2 * margin, title_h, MM))
+    title_lbl.setText(title_text)
+    title_lbl.setTextFormat(_make_text_format(14.5, bold=True, color_hex="#0f172a"))
+    title_lbl.attemptMove(QgsLayoutPoint(inner_x, header_y, MM))
+    title_lbl.attemptResize(QgsLayoutSize(inner_w, 7.5, MM))
     layout.addLayoutItem(title_lbl)
 
-    body_top = margin + title_h - 1.0
-    body_h = page_h - body_top - margin
+    sub_text = str(subtitle or "").strip() or f"Cartographic Overview  •  {proj_crs.authid()}  •  {today_str}"
+    sub_lbl = QgsLayoutItemLabel(layout)
+    sub_lbl.setText(sub_text)
+    sub_lbl.setTextFormat(_make_text_format(8.2, bold=False, color_hex="#475569"))
+    sub_lbl.attemptMove(QgsLayoutPoint(inner_x, header_y + 7.2, MM))
+    sub_lbl.attemptResize(QgsLayoutSize(inner_w, 5.0, MM))
+    layout.addLayoutItem(sub_lbl)
+
+    accent_bar = QgsLayoutItemShape(layout)
+    accent_bar.setShapeType(QgsLayoutItemShape.Shape.Rectangle)
+    accent_bar.setSymbol(QgsFillSymbol.createSimple({
+        "color": accent_hex,
+        "outline_style": "no",
+    }))
+    accent_bar.attemptMove(QgsLayoutPoint(inner_x, header_y + 12.6, MM))
+    accent_bar.attemptResize(QgsLayoutSize(inner_w, 0.8, MM))
+    layout.addLayoutItem(accent_bar)
+
+    body_top = header_y + 16.0
+    body_bottom = page_h - nl_inset - 4.0
+    body_h = body_bottom - body_top
 
     if n_panels == 1:
         pdef = eff_panels[0]
-        sidebar_w = min(64.0, max(50.0, page_w * 0.22))
-        gap = 6.0
-        map_w = page_w - 2 * margin - sidebar_w - gap
-        map_h = body_h
+        # Reserve margins for WGS84 exterior grid coordinate labels around the map frame
+        gpad_l = 9.0 if show_grid else 0.0
+        gpad_r = 7.0 if show_grid else 0.0
+        gpad_t = 5.5 if show_grid else 0.0
+        gpad_b = 7.0 if show_grid else 0.0
 
         panel_layers = _resolve_panel_layers(pdef.get("layer_set"))
-        map_itm = QgsLayoutItemMap(layout)
-        map_itm.attemptMove(QgsLayoutPoint(margin, body_top, MM))
-        map_itm.attemptResize(QgsLayoutSize(map_w, map_h, MM))
-        map_itm.setCrs(proj_crs)
-        map_itm.setLayers(panel_layers)
-        map_itm.setKeepLayerSet(True)
-        map_itm.setFrameEnabled(True)
-        map_itm.setFrameStrokeWidth(QgsLayoutMeasurement(0.3, MM))
-        rect = _compute_panel_extent(pdef, panel_layers)
-        map_itm.zoomToExtent(rect)
-        layout.addLayoutItem(map_itm)
 
-        sb_x = margin + map_w + gap
-        # North Arrow
-        north_lbl = QgsLayoutItemLabel(layout)
-        north_lbl.setText("N\n▲")
-        north_lbl.setFont(QFont("Sans Serif", 16, QFont.Weight.Bold))
-        north_lbl.setHAlign(Qt.AlignmentFlag.AlignHCenter)
-        north_lbl.setVAlign(Qt.AlignmentFlag.AlignVCenter)
-        north_lbl.attemptMove(QgsLayoutPoint(sb_x, body_top, MM))
-        north_lbl.attemptResize(QgsLayoutSize(sidebar_w, 16.0, MM))
-        layout.addLayoutItem(north_lbl)
+        if eff_style == "full_map":
+            footer_h = 6.2
+            footer_y = body_bottom - footer_h
 
-        # Legend linked to map item
-        leg = QgsLayoutItemLegend(layout)
-        leg.setTitle("Legend")
-        leg.setLinkedMap(map_itm)
-        leg.setLegendFilterByMapEnabled(False)
-        leg.setAutoUpdateModel(True)
-        try:
-            leg.setResizeToContents(True)
-        except Exception:
-            pass
-        leg.attemptMove(QgsLayoutPoint(sb_x, body_top + 18.0, MM))
-        leg.attemptResize(QgsLayoutSize(sidebar_w, max(40.0, map_h - 46.0), MM))
-        layout.addLayoutItem(leg)
+            map_x = inner_x + gpad_l
+            map_y = body_top + gpad_t
+            map_w = inner_w - gpad_l - gpad_r
+            map_h = (footer_y - 1.8) - body_top - gpad_t - gpad_b
 
-        # Scale Bar
-        sb = QgsLayoutItemScaleBar(layout)
-        sb.setLinkedMap(map_itm)
-        sb.setStyle("Single Box")
-        sb.setNumberOfSegments(2)
-        sb.setNumberOfSegmentsLeft(0)
-        sb.applyDefaultSize()
-        sb.attemptMove(QgsLayoutPoint(sb_x, body_top + map_h - 22.0, MM))
-        layout.addLayoutItem(sb)
+            map_itm = QgsLayoutItemMap(layout)
+            map_itm.attemptMove(QgsLayoutPoint(map_x, map_y, MM))
+            map_itm.attemptResize(QgsLayoutSize(map_w, map_h, MM))
+            map_itm.setCrs(proj_crs)
+            map_itm.setLayers(panel_layers)
+            map_itm.setKeepLayerSet(True)
+            map_itm.setFrameEnabled(True)
+            map_itm.setFrameStrokeWidth(QgsLayoutMeasurement(0.35, MM))
+            rect = _compute_panel_extent(pdef, panel_layers)
+            map_itm.zoomToExtent(rect)
+            _attach_coord_grid(map_itm)
+            layout.addLayoutItem(map_itm)
 
-        # CRS caption
-        crs_lbl = QgsLayoutItemLabel(layout)
-        crs_lbl.setText(f"CRS: {proj_crs.authid()}")
-        crs_lbl.setFont(QFont("Sans Serif", 8))
-        crs_lbl.attemptMove(QgsLayoutPoint(sb_x, body_top + map_h - 6.0, MM))
-        crs_lbl.attemptResize(QgsLayoutSize(sidebar_w, 6.0, MM))
-        layout.addLayoutItem(crs_lbl)
+            na_corner = na_pos if na_pos in valid_corners else "top_right"
+            leg_corner = leg_pos if leg_pos in valid_corners else "bottom_right"
+            sb_corner = sb_pos if sb_pos in valid_corners else "bottom_left"
+            used_corners: set[str] = set()
+
+            if show_north_arrow:
+                _add_north_arrow_overlay(na_corner, map_x, map_y, map_w, map_h)
+                used_corners.add(na_corner)
+
+            if show_legend:
+                leg = _build_legend(map_itm, panel_layers, wrap_chars=26, overlay=True)
+                _place_in_corner(leg, leg_corner, map_x, map_y, map_w, map_h, inset=3.5)
+                layout.addLayoutItem(leg)
+                used_corners.add(leg_corner)
+
+            if show_scalebar:
+                sb = QgsLayoutItemScaleBar(layout)
+                _configure_scale_bar(sb, map_itm, min(58.0, map_w * 0.28))
+                sb.setBoxContentSpace(2.0)
+                _style_overlay_card(sb)
+                sb.update()
+                _place_in_corner(sb, sb_corner, map_x, map_y, map_w, map_h, inset=3.5)
+                layout.addLayoutItem(sb)
+                used_corners.add(sb_corner)
+
+            if clean_notes:
+                notes_corner = next(
+                    (c for c in ("top_left", "bottom_left", "top_right", "bottom_right") if c not in used_corners),
+                    "top_left",
+                )
+                _add_notes_card(clean_notes, notes_corner, map_x, map_y, map_w, map_h)
+
+            # Horizontal divider & single-line metadata footer
+            footer_rule = QgsLayoutItemShape(layout)
+            footer_rule.setShapeType(QgsLayoutItemShape.Shape.Rectangle)
+            footer_rule.setSymbol(QgsFillSymbol.createSimple({"color": "#cbd5e1", "outline_style": "no"}))
+            footer_rule.attemptMove(QgsLayoutPoint(inner_x, footer_y - 1.0, MM))
+            footer_rule.attemptResize(QgsLayoutSize(inner_w, 0.25, MM))
+            layout.addLayoutItem(footer_rule)
+
+            try:
+                scale_str = f"1 : {int(round(map_itm.scale())):,}"
+            except Exception:
+                scale_str = "N/A"
+            meta_parts = [
+                f"Scale: {scale_str}",
+                f"CRS: {proj_crs.authid()}",
+                f"Source: {str(data_source or '').strip() or 'OpenStreetMap / QGIS'}",
+                f"Date: {today_str}",
+            ]
+            if str(author or "").strip():
+                meta_parts.append(f"Prepared by: {str(author).strip()}")
+            footer_lbl = QgsLayoutItemLabel(layout)
+            footer_lbl.setText("   |   ".join(meta_parts))
+            footer_lbl.setTextFormat(_make_text_format(7.0, bold=False, color_hex="#334155"))
+            footer_lbl.setVAlign(Qt.AlignmentFlag.AlignVCenter)
+            footer_lbl.attemptMove(QgsLayoutPoint(inner_x, footer_y, MM))
+            footer_lbl.attemptResize(QgsLayoutSize(inner_w, footer_h, MM))
+            layout.addLayoutItem(footer_lbl)
+        else:
+            # compact_sidebar
+            sidebar_w = min(72.0, max(46.0, float(sidebar_width_mm or 54.0)))
+            gap = 4.5
+
+            map_x = inner_x + gpad_l
+            map_y = body_top + gpad_t
+            map_w = inner_w - sidebar_w - gap - gpad_l - gpad_r
+            map_h = body_h - gpad_t - gpad_b
+
+            map_itm = QgsLayoutItemMap(layout)
+            map_itm.attemptMove(QgsLayoutPoint(map_x, map_y, MM))
+            map_itm.attemptResize(QgsLayoutSize(map_w, map_h, MM))
+            map_itm.setCrs(proj_crs)
+            map_itm.setLayers(panel_layers)
+            map_itm.setKeepLayerSet(True)
+            map_itm.setFrameEnabled(True)
+            map_itm.setFrameStrokeWidth(QgsLayoutMeasurement(0.35, MM))
+            rect = _compute_panel_extent(pdef, panel_layers)
+            map_itm.zoomToExtent(rect)
+            _attach_coord_grid(map_itm)
+            layout.addLayoutItem(map_itm)
+
+            # Slim framed right cartographic sidebar
+            sb_x = inner_x + inner_w - sidebar_w
+            sb_bg = QgsLayoutItemShape(layout)
+            sb_bg.setShapeType(QgsLayoutItemShape.Shape.Rectangle)
+            sb_bg.setSymbol(QgsFillSymbol.createSimple({
+                "color": "#f8fafc",
+                "outline_color": "#cbd5e1",
+                "outline_width": "0.25",
+            }))
+            sb_bg.attemptMove(QgsLayoutPoint(sb_x, body_top, MM))
+            sb_bg.attemptResize(QgsLayoutSize(sidebar_w, body_h, MM))
+            layout.addLayoutItem(sb_bg)
+
+            pad = 3.0
+            content_x = sb_x + pad
+            content_w = sidebar_w - 2 * pad
+            cur_y = body_top + 2.5
+
+            # 1) North Arrow (corner overlay on map if specified, else compact sidebar top)
+            if show_north_arrow:
+                if na_pos in valid_corners:
+                    _add_north_arrow_overlay(na_pos, map_x, map_y, map_w, map_h)
+                else:
+                    na_svg = _find_north_arrow_svg()
+                    if na_svg:
+                        pic = QgsLayoutItemPicture(layout)
+                        pic.setPicturePath(na_svg)
+                        na_w, na_h = 11.0, 13.0
+                        pic.attemptMove(QgsLayoutPoint(sb_x + (sidebar_w - na_w) / 2.0, cur_y, MM))
+                        pic.attemptResize(QgsLayoutSize(na_w, na_h, MM))
+                        layout.addLayoutItem(pic)
+                    else:
+                        north_lbl = QgsLayoutItemLabel(layout)
+                        north_lbl.setText("N\n▲")
+                        north_lbl.setTextFormat(_make_text_format(12.5, bold=True, color_hex="#0f172a"))
+                        north_lbl.setHAlign(Qt.AlignmentFlag.AlignHCenter)
+                        north_lbl.setVAlign(Qt.AlignmentFlag.AlignVCenter)
+                        north_lbl.attemptMove(QgsLayoutPoint(content_x, cur_y, MM))
+                        north_lbl.attemptResize(QgsLayoutSize(content_w, 13.0, MM))
+                        layout.addLayoutItem(north_lbl)
+
+                    div1 = QgsLayoutItemShape(layout)
+                    div1.setShapeType(QgsLayoutItemShape.Shape.Rectangle)
+                    div1.setSymbol(QgsFillSymbol.createSimple({"color": "#cbd5e1", "outline_style": "no"}))
+                    div1.attemptMove(QgsLayoutPoint(content_x, cur_y + 14.5, MM))
+                    div1.attemptResize(QgsLayoutSize(content_w, 0.25, MM))
+                    layout.addLayoutItem(div1)
+                    cur_y += 16.5
+
+            # Compute bottom-anchored slot heights
+            meta_h = 18.0
+            sb_in_sidebar = show_scalebar and sb_pos not in valid_corners
+            sb_block_h = 16.0 if sb_in_sidebar else 0.0
+            notes_wrap_chars = max(20, int(content_w * 0.48))
+            notes_lines = _wrap_notes_lines(clean_notes, notes_wrap_chars) if clean_notes else []
+            notes_h = min(46.0, max(14.0, len(notes_lines) * 3.2 + 7.2)) if notes_lines else 0.0
+            bottom_div_y = body_bottom - meta_h - sb_block_h - 3.0
+            notes_top_y = bottom_div_y - (notes_h + 3.0 if notes_h else 0.0)
+
+            # 2) Legend (corner overlay on map if specified, else sidebar middle slot)
+            if show_legend:
+                if leg_pos in valid_corners:
+                    leg = _build_legend(map_itm, panel_layers, wrap_chars=26, overlay=True)
+                    _place_in_corner(leg, leg_pos, map_x, map_y, map_w, map_h, inset=3.5)
+                    layout.addLayoutItem(leg)
+                else:
+                    leg = _build_legend(
+                        map_itm,
+                        panel_layers,
+                        wrap_chars=max(20, int(content_w * 0.49)),
+                        overlay=False,
+                    )
+                    leg_h = max(30.0, notes_top_y - cur_y - 2.0)
+                    leg.attemptMove(QgsLayoutPoint(content_x, cur_y, MM))
+                    leg.attemptResize(QgsLayoutSize(content_w, leg_h, MM))
+                    layout.addLayoutItem(leg)
+
+            # 3) Optional Notes card right above the bottom divider
+            if notes_lines:
+                ncard = QgsLayoutItemShape(layout)
+                ncard.setShapeType(QgsLayoutItemShape.Shape.Rectangle)
+                ncard.setSymbol(QgsFillSymbol.createSimple({
+                    "color": "#ffffff",
+                    "outline_color": "#cbd5e1",
+                    "outline_width": "0.25",
+                }))
+                ncard.attemptMove(QgsLayoutPoint(content_x, notes_top_y, MM))
+                ncard.attemptResize(QgsLayoutSize(content_w, notes_h, MM))
+                layout.addLayoutItem(ncard)
+
+                ntitle = QgsLayoutItemLabel(layout)
+                ntitle.setText("NOTES")
+                ntitle.setTextFormat(_make_text_format(6.8, bold=True, color_hex=accent_hex))
+                ntitle.attemptMove(QgsLayoutPoint(content_x + 2.0, notes_top_y + 1.5, MM))
+                ntitle.attemptResize(QgsLayoutSize(content_w - 4.0, 4.0, MM))
+                layout.addLayoutItem(ntitle)
+
+                nbody = QgsLayoutItemLabel(layout)
+                nbody.setText("\n".join(notes_lines))
+                nbody.setTextFormat(_make_text_format(7.0, bold=False, color_hex="#1e293b"))
+                nbody.attemptMove(QgsLayoutPoint(content_x + 2.0, notes_top_y + 5.2, MM))
+                nbody.attemptResize(QgsLayoutSize(content_w - 4.0, notes_h - 6.5, MM))
+                layout.addLayoutItem(nbody)
+
+            # Bottom divider above Scale Bar & Metadata
+            div2 = QgsLayoutItemShape(layout)
+            div2.setShapeType(QgsLayoutItemShape.Shape.Rectangle)
+            div2.setSymbol(QgsFillSymbol.createSimple({"color": "#cbd5e1", "outline_style": "no"}))
+            div2.attemptMove(QgsLayoutPoint(content_x, bottom_div_y, MM))
+            div2.attemptResize(QgsLayoutSize(content_w, 0.25, MM))
+            layout.addLayoutItem(div2)
+
+            # 4) Smart Double-Box Scale Bar (in sidebar or corner overlay)
+            if show_scalebar:
+                sb = QgsLayoutItemScaleBar(layout)
+                if sb_in_sidebar:
+                    _configure_scale_bar(sb, map_itm, content_w - 2.0)
+                    sb.attemptMove(QgsLayoutPoint(content_x, bottom_div_y + 2.0, MM))
+                    layout.addLayoutItem(sb)
+                else:
+                    _configure_scale_bar(sb, map_itm, min(58.0, map_w * 0.28))
+                    sb.setBoxContentSpace(2.0)
+                    _style_overlay_card(sb)
+                    sb.update()
+                    _place_in_corner(sb, sb_pos, map_x, map_y, map_w, map_h, inset=3.5)
+                    layout.addLayoutItem(sb)
+
+            # 5) Metadata Block (Scale, CRS, Data Source, Date, optional Author)
+            try:
+                scale_str = f"1 : {int(round(map_itm.scale())):,}"
+            except Exception:
+                scale_str = "N/A"
+            meta_lines = [
+                f"Scale: {scale_str}",
+                f"CRS: {proj_crs.authid()}",
+                f"Source: {str(data_source or '').strip() or 'OpenStreetMap / QGIS'}",
+                f"Date: {today_str}",
+            ]
+            if str(author or "").strip():
+                meta_lines.append(f"Prepared by: {str(author).strip()}")
+            meta_lbl = QgsLayoutItemLabel(layout)
+            meta_lbl.setText("\n".join(meta_lines))
+            meta_lbl.setTextFormat(_make_text_format(6.8, bold=False, color_hex="#334155"))
+            meta_lbl.attemptMove(QgsLayoutPoint(content_x, body_bottom - meta_h, MM))
+            meta_lbl.attemptResize(QgsLayoutSize(content_w, meta_h - 0.5, MM))
+            layout.addLayoutItem(meta_lbl)
     else:
         if grid == "auto" or not grid:
             cols = math.ceil(math.sqrt(n_panels))
@@ -1854,39 +2580,39 @@ def multi_map_layout(layout_name: str, output_path: str,
             rows = parts[0] if parts else math.ceil(math.sqrt(n_panels))
             cols = parts[1] if len(parts) > 1 else rows
         gap = 8.0
-        usable_w = page_w - 2 * margin
-        cell_w = (usable_w - gap * (cols - 1)) / cols
+        gpad_l = 8.0 if show_grid else 0.0
+        gpad_b = 6.0 if show_grid else 0.0
+        cell_w = (inner_w - gap * (cols - 1)) / cols
         cell_h = (body_h - gap * (rows - 1)) / rows
         for idx, pdef in enumerate(eff_panels):
             row, col = idx // cols, idx % cols
-            x = margin + col * (cell_w + gap)
+            x = inner_x + col * (cell_w + gap)
             y = body_top + row * (cell_h + gap)
             lbl_h = 6.0 if pdef.get("title") else 0.0
             if lbl_h:
                 plbl = QgsLayoutItemLabel(layout)
                 plbl.setText(str(pdef.get("title")))
-                plbl.setFont(QFont("Sans Serif", 10, QFont.Weight.Bold))
+                plbl.setTextFormat(_make_text_format(9.5, bold=True, color_hex="#0f172a"))
                 plbl.attemptMove(QgsLayoutPoint(x, y, MM))
                 plbl.attemptResize(QgsLayoutSize(cell_w, lbl_h, MM))
                 layout.addLayoutItem(plbl)
             panel_layers = _resolve_panel_layers(pdef.get("layer_set"))
             map_itm = QgsLayoutItemMap(layout)
-            map_itm.attemptMove(QgsLayoutPoint(x, y + lbl_h, MM))
-            map_itm.attemptResize(QgsLayoutSize(cell_w, cell_h - lbl_h, MM))
+            map_itm.attemptMove(QgsLayoutPoint(x + gpad_l, y + lbl_h + 1.0, MM))
+            map_itm.attemptResize(QgsLayoutSize(max(20.0, cell_w - gpad_l - 2.0), max(20.0, cell_h - lbl_h - gpad_b - 1.0), MM))
             map_itm.setCrs(proj_crs)
             map_itm.setLayers(panel_layers)
             map_itm.setKeepLayerSet(True)
             map_itm.setFrameEnabled(True)
+            map_itm.setFrameStrokeWidth(QgsLayoutMeasurement(0.3, MM))
             rect = _compute_panel_extent(pdef, panel_layers)
             map_itm.zoomToExtent(rect)
+            _attach_coord_grid(map_itm)
             layout.addLayoutItem(map_itm)
             if idx == 0:
                 sb = QgsLayoutItemScaleBar(layout)
-                sb.setLinkedMap(map_itm)
-                sb.setStyle("Single Box")
-                sb.setNumberOfSegments(2)
-                sb.applyDefaultSize()
-                sb.attemptMove(QgsLayoutPoint(x + 2.0, y + cell_h - 10.0, MM))
+                _configure_scale_bar(sb, map_itm, min(60.0, cell_w * 0.45))
+                sb.attemptMove(QgsLayoutPoint(x + gpad_l + 3.0, y + cell_h - gpad_b - 11.0, MM))
                 layout.addLayoutItem(sb)
 
     mgr.addLayout(layout)
@@ -1901,75 +2627,67 @@ def multi_map_layout(layout_name: str, output_path: str,
         "bytes": n_bytes,
         "crs": proj_crs.authid(),
         "panel_count": n_panels,
+        "layout_style": eff_style,
     }
 
 
 def save_map_theme(theme_name: str) -> dict:
-    """Save the current QGIS map theme (layer visibility + renderer state).
-
-    Args:
-        theme_name: Name for the saved theme.
-
-    Returns:
-        Dict with saved theme name and all available themes.
-    """
-    from qgis.core import QgsProject, QgsMapThemeCollection
+    """Save the current QGIS 4 map theme (layer visibility + renderer state)."""
+    from qgis.core import QgsLayerTreeModel, QgsMapThemeCollection, QgsProject
 
     proj = QgsProject.instance()
+    root = proj.layerTreeRoot()
     mgr = proj.mapThemeCollection()
-    theme_name = theme_name.strip()
+    theme_name = str(theme_name or "").strip()
+    if not theme_name:
+        raise ValueError("theme_name is required.")
 
-    layer_records = [
-        QgsMapThemeCollection.MapThemeLayerRecord(l)
-        for l in proj.mapLayers().values() if l.isValid()
-    ]
+    model = QgsLayerTreeModel(root)
+    rec = QgsMapThemeCollection.createThemeFromCurrentState(root, model)
+    if mgr.hasMapTheme(theme_name):
+        mgr.update(theme_name, rec)
+    else:
+        mgr.insert(theme_name, rec)
 
-    try:
-        mgr.addMapTheme(theme_name, layer_records)
-    except Exception:
-        pass
-
-    proj.write()
-    result = {"saved": theme_name, "themes": sorted(mgr.mapThemes())}
+    if proj.fileName():
+        proj.write()
+    visible_ids = list(mgr.mapThemeVisibleLayerIds(theme_name))
+    result = {
+        "saved": theme_name,
+        "visible_count": len(visible_ids),
+        "themes": sorted(mgr.mapThemes()),
+    }
     print(json.dumps(result))
     return result
 
 
 def load_map_theme(theme_name: str, refresh: bool = True, iface=None) -> dict:
-    """Load a previously saved QGIS map theme.
-
-    Args:
-        theme_name: Name of the theme to restore.
-        refresh: Redraw canvas after loading (default: True).
-        iface: QGIS iface object (auto-injected by executor).
-
-    Returns:
-        Dict with loaded theme name and record count.
-    """
-    from qgis.core import QgsProject
+    """Load a previously saved QGIS 4 map theme."""
+    from qgis.core import QgsLayerTreeModel, QgsProject
 
     proj = QgsProject.instance()
-    mgr = proj.mapThemeCollection()
-
-    records = mgr.mapThemeRecords(theme_name)
-    if not records:
-        raise ValueError(f"Theme not found: {sorted(mgr.mapThemes())}")
-
     root = proj.layerTreeRoot()
-    for rec in records:
-        lyr = rec.layer()
-        if lyr:
-            node = root.findLayer(lyr.id())
-            if node is not None:
-                node.setItemVisibilityChecked(bool(rec.isVisible()))
+    mgr = proj.mapThemeCollection()
+    theme_name = str(theme_name or "").strip()
+    if not mgr.hasMapTheme(theme_name):
+        raise ValueError(f"Theme not found: '{theme_name}'. Available: {sorted(mgr.mapThemes())}")
 
-    proj.write()
+    model = QgsLayerTreeModel(root)
+    mgr.applyTheme(theme_name, root, model)
 
-    if refresh and iface:
+    if proj.fileName():
+        proj.write()
+
+    if refresh and iface and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
         iface.mapCanvas().refreshAllLayers()
         iface.mapCanvas().refresh()
 
-    result = {"loaded": theme_name, "records": len(records)}
+    visible_ids = list(mgr.mapThemeVisibleLayerIds(theme_name))
+    result = {
+        "loaded": theme_name,
+        "records": len(visible_ids),
+        "visible_count": len(visible_ids),
+    }
     print(json.dumps(result))
     return result
 
@@ -1977,73 +2695,196 @@ def load_map_theme(theme_name: str, refresh: bool = True, iface=None) -> dict:
 def _build_leaflet_html(layer_files: list, basemap: str = "osm",
                         include_search: bool = False, title: str = None,
                         bbox=None) -> str:
-    """Build a self-contained Leaflet.js HTML string from layer file references."""
+    """Build a self-contained, file://-safe Leaflet.js HTML web map."""
+    import html as _html
+
     _is_rect = hasattr(bbox, "center") and hasattr(bbox, "yMinimum")
-    if _is_rect:
-        center = [bbox.center().y(), bbox.center().x()]
-        bounds = [[bbox.yMinimum(), bbox.xMinimum()], [bbox.yMaximum(), bbox.xMaximum()]]
+    if _is_rect and not bbox.isEmpty():
+        center = [float(bbox.center().y()), float(bbox.center().x())]
+        bounds = [
+            [float(bbox.yMinimum()), float(bbox.xMinimum())],
+            [float(bbox.yMaximum()), float(bbox.xMaximum())],
+        ]
     else:
-        center, bounds = [0, 0], None
+        center, bounds = [0.0, 0.0], None
 
-    basemap_urls = {
-        "osm": "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-        "satellite": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
-        "topo": "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
-        "stamen_toner": "https://stamen-tiles-{s}.a.ssl.fastly.net/toner/{z}/{x}/{y}.png",
-        "none": None,
+    basemap_specs = {
+        "osm": (
+            "OpenStreetMap",
+            "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+            '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+        ),
+        "satellite": (
+            "Esri Satellite",
+            "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
+            "Tiles &copy; Esri",
+        ),
+        "topo": (
+            "OpenTopoMap",
+            "https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png",
+            '&copy; <a href="https://opentopomap.org">OpenTopoMap</a>',
+        ),
+        "stamen_toner": (
+            "Toner",
+            "https://tiles.stadiamaps.com/tiles/stamen_toner/{z}/{x}/{y}.png",
+            "&copy; Stadia Maps / Stamen Design",
+        ),
     }
-    bm_url = basemap_urls.get(basemap)
-    bm_attr = (
-        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
-        if basemap == "osm"
-        else '&copy; Esri'
-        if basemap == "satellite"
-        else ""
-    )
 
-    layer_js = []
+    safe_title = _html.escape(title or "QGIS Web Map")
+    js_scripts = []
     for lf in layer_files:
-        f = lf.get("file", "")
-        if f.endswith(".geojson"):
-            layer_js.append(f'fetch("{f}").then(r=>r.json()).then(data=>L.geoJSON(data,{{}}).addTo(map))')
-        elif f.endswith(".tif") or f.endswith(".tiff"):
-            layer_js.append(f'L.imageOverlay("{f}", bounds).addTo(map)')
+        js_f = lf.get("js_file")
+        if js_f:
+            js_scripts.append(f'<script src="{_html.escape(js_f)}"></script>')
+    script_tags = "\n".join(js_scripts)
 
     search_block = ""
     if include_search:
         search_block = (
-            '<div id="search" style="position:absolute;top:10px;left:60px;z-index:1000;">'
-            '<input id="q" placeholder="Search location..." style="padding:4px 8px;width:200px;">'
+            '<div id="search">'
+            '<input id="q" placeholder="Search location...">'
             '<button onclick="doSearch()">Go</button></div>\n'
             '<script>\nfunction doSearch(){'
             'var q=document.getElementById("q").value;'
             'fetch("https://nominatim.openstreetmap.org/search?format=json&q="+encodeURIComponent(q))'
-            '.then(r=>r.json()).then(d=>{if(d[0]){'
-            'map.setView([d[0].lat,d[0].lon],12);'
-            'L.marker([d[0].lat,d[0].lon]).addTo(map);}})}\n</script>'
+            '.then(function(r){return r.json();}).then(function(d){if(d&&d[0]){'
+            'map.setView([parseFloat(d[0].lat),parseFloat(d[0].lon)],12);'
+            'L.marker([parseFloat(d[0].lat),parseFloat(d[0].lon)]).addTo(map);}});}\n</script>'
         )
 
-    bounds_js = f"var bounds={json.dumps(bounds)};" if bounds else ""
-    center_js = f"var center={json.dumps(center)};"
-    tile_js = f'L.tileLayer("{bm_url}", {{attribution: "{bm_attr}"}}).addTo(map);' if bm_url else ""
-    layer_js_str = "\n    ".join(layer_js)
+    bm_payload = None
+    if basemap in basemap_specs:
+        bm_name, bm_url, bm_attr = basemap_specs[basemap]
+        bm_payload = {"name": bm_name, "url": bm_url, "attribution": bm_attr}
+
+    layers_json = json.dumps(layer_files)
+    bm_json = json.dumps(bm_payload)
+    bounds_json = json.dumps(bounds)
+    center_json = json.dumps(center)
 
     return f"""<!DOCTYPE html>
-<html><head><meta charset="utf-8"><title>{title or "QGIS Web Map"}</title>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{safe_title}</title>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-<style>#map{{height:600px;}}</style>
+<style>
+  html, body {{ margin: 0; padding: 0; height: 100%; font-family: system-ui, -apple-system, sans-serif; }}
+  #topbar {{ height: 46px; background: #0f172a; color: #f8fafc; display: flex; align-items: center; padding: 0 16px; box-sizing: border-box; }}
+  #topbar h1 {{ font-size: 15px; font-weight: 600; margin: 0; letter-spacing: 0.2px; }}
+  #map {{ height: calc(100vh - 46px); width: 100%; background: #e2e8f0; }}
+  #search {{ position: absolute; top: 56px; left: 56px; z-index: 1000; display: flex; gap: 4px; }}
+  #search input {{ padding: 5px 8px; width: 200px; border: 1px solid #cbd5e1; border-radius: 4px; }}
+  #search button {{ padding: 5px 10px; border: none; border-radius: 4px; background: #19868f; color: #fff; cursor: pointer; }}
+  .swatch {{ display: inline-block; width: 11px; height: 11px; margin-right: 6px; vertical-align: middle; border-radius: 2px; border: 1.5px solid #334155; }}
+</style>
+{script_tags}
 </head><body>
-<h1>{title or "QGIS Web Map"}</h1>
+<div id="topbar"><h1>{safe_title}</h1></div>
 {search_block}
 <div id="map"></div>
 <script>
-{center_js}
-{bounds_js}
-var map = L.map('map');
-{"map.fitBounds(bounds);" if bounds else "map.setView(center, 8);"}
-{tile_js}
-{layer_js_str}
+window.__AERY_GEOJSON = window.__AERY_GEOJSON || {{}};
+var center = {center_json};
+var bounds = {bounds_json};
+var basemapSpec = {bm_json};
+var layerSpecs = {layers_json};
+
+var map = L.map("map", {{ preferCanvas: true }});
+if (bounds) {{
+  map.fitBounds(bounds, {{ padding: [20, 20] }});
+}} else {{
+  map.setView(center, 8);
+}}
+
+var baseMaps = {{}};
+if (basemapSpec) {{
+  var bmLayer = L.tileLayer(basemapSpec.url, {{ attribution: basemapSpec.attribution, maxZoom: 20 }});
+  bmLayer.addTo(map);
+  baseMaps[basemapSpec.name] = bmLayer;
+}}
+
+function escapeHtml(val) {{
+  return String(val).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}}
+
+function bindAttrs(feature, layer) {{
+  if (!feature || !feature.properties) return;
+  var rows = [];
+  var keys = Object.keys(feature.properties);
+  for (var i = 0; i < keys.length && rows.length < 8; i++) {{
+    var k = keys[i];
+    var v = feature.properties[k];
+    if (v === null || v === undefined || v === "") continue;
+    rows.push("<tr><th style='text-align:left;padding-right:8px;color:#475569'>" + escapeHtml(k) + "</th><td>" + escapeHtml(v) + "</td></tr>");
+  }}
+  if (rows.length > 0) {{
+    layer.bindPopup("<table style='font-size:12px;border-collapse:collapse'>" + rows.join("") + "</table>");
+  }}
+}}
+
+function makeLabel(spec) {{
+  var st = spec.style || {{}};
+  var border = st.color || "#334155";
+  var fill = (st.fillOpacity && st.fillOpacity > 0) ? (st.fillColor || border) : "transparent";
+  return "<span class='swatch' style='background:" + escapeHtml(fill) + ";border-color:" + escapeHtml(border) + "'></span>" + escapeHtml(spec.name);
+}}
+
+var overlays = {{}};
+var ctrl = L.control.layers(baseMaps, overlays, {{ collapsed: false }}).addTo(map);
+
+function addGeoJsonLayer(spec, data) {{
+  var st = spec.style || {{}};
+  var lyr = L.geoJSON(data, {{
+    style: function() {{
+      var s = {{
+        color: st.color || "#19868f",
+        fillColor: st.fillColor || "#19868f",
+        opacity: (typeof st.opacity === "number") ? st.opacity : 0.9,
+        fillOpacity: (typeof st.fillOpacity === "number") ? st.fillOpacity : 0.3,
+        weight: (typeof st.weight === "number") ? st.weight : 2
+      }};
+      if (st.dashArray) s.dashArray = st.dashArray;
+      return s;
+    }},
+    pointToLayer: function(feat, latlng) {{
+      return L.circleMarker(latlng, {{
+        radius: 5,
+        color: st.color || "#19868f",
+        fillColor: st.fillColor || "#19868f",
+        opacity: (typeof st.opacity === "number") ? st.opacity : 0.9,
+        fillOpacity: (typeof st.fillOpacity === "number") ? st.fillOpacity : 0.8,
+        weight: 1.2
+      }});
+    }},
+    onEachFeature: bindAttrs
+  }});
+  lyr.addTo(map);
+  ctrl.addOverlay(lyr, makeLabel(spec));
+}}
+
+for (var i = 0; i < layerSpecs.length; i++) {{
+  (function(spec) {{
+    var kind = spec.kind || (spec.file && spec.file.endsWith(".geojson") ? "geojson" : "");
+    if (kind === "geojson") {{
+      if (window.__AERY_GEOJSON[spec.file]) {{
+        addGeoJsonLayer(spec, window.__AERY_GEOJSON[spec.file]);
+      }} else {{
+        fetch(spec.file).then(function(r) {{ return r.json(); }}).then(function(d) {{
+          addGeoJsonLayer(spec, d);
+        }}).catch(function(err) {{ console.warn("Failed to load", spec.file, err); }});
+      }}
+    }} else if (kind === "xyz" && spec.tile_url) {{
+      var xyz = L.tileLayer(spec.tile_url, {{ opacity: (typeof spec.opacity === "number") ? spec.opacity : 0.85, maxZoom: 20 }});
+      xyz.addTo(map);
+      ctrl.addOverlay(xyz, escapeHtml(spec.name));
+    }} else if (kind === "tif" && bounds && spec.file) {{
+      var ov = L.imageOverlay(spec.file, bounds, {{ opacity: 0.85 }});
+      ov.addTo(map);
+      ctrl.addOverlay(ov, escapeHtml(spec.name));
+    }}
+  }})(layerSpecs[i]);
+}}
 </script></body></html>"""
 
 
@@ -2164,9 +3005,10 @@ GEOSPATIAL_TOOLS = [
     {
         "name": "multi_map_layout",
         "description": (
-            "Create a QGIS 4 print-layout PDF: single publication map (with title, legend, scale bar, "
-            "and north arrow) or multi-panel grid. Auto-fits visible/specified layers in the project CRS "
-            "and auto-transforms EPSG:4326 extents to projected CRS."
+            "Create a QGIS 4 print-layout PDF: single publication map (defaults to 'full_map' with "
+            "floating corner cards and slim bottom footer, or 'compact_sidebar' with slimmer framed "
+            "sidebar) or multi-panel grid. Directly toggle/position legend, north arrow, scale bar, "
+            "notes, grid, sidebar width, legend title, and accent color."
         ),
         "parameters": {
             "type": "object",
@@ -2189,9 +3031,31 @@ GEOSPATIAL_TOOLS = [
                             "extent": {"type": "string", "description": "Optional 'xmin,ymin,xmax,ymax' (auto-fits layers if omitted)"},
                         },
                     },
-                    "description": "Optional list of panels (1 panel = full map w/ legend, scale bar & north arrow).",
+                    "description": "Optional list of panels (1 panel = single publication map).",
                 },
                 "margin_mm": {"type": "number", "description": "Page margin in mm (default: 15)"},
+                "subtitle": {"type": "string", "description": "Optional subtitle under the header banner"},
+                "data_source": {"type": "string", "description": "Optional data source attribution (e.g. 'OSM, ESA WorldCover')"},
+                "author": {"type": "string", "description": "Optional 'Prepared by' credit in metadata block"},
+                "show_grid": {"type": "boolean", "description": "Draw WGS84 coordinate grid ticks & labels (default: true)"},
+                "layout_style": {"type": "string", "enum": ["full_map", "compact_sidebar"],
+                                 "description": "Single-panel layout style: 'full_map' (default, zero wasted space) or 'compact_sidebar'"},
+                "sidebar_width_mm": {"type": "number", "description": "Sidebar width in mm for 'compact_sidebar' (clamped 46..72, default: 54)"},
+                "show_legend": {"type": "boolean", "description": "Show legend element (default: true)"},
+                "show_scalebar": {"type": "boolean", "description": "Show Double Box scale bar (default: true)"},
+                "show_north_arrow": {"type": "boolean", "description": "Show SVG north arrow (default: true)"},
+                "legend_title": {"type": "string", "description": "Legend title text (default: 'LEGEND')"},
+                "legend_position": {"type": "string",
+                                    "enum": ["auto", "sidebar", "top_left", "top_right", "bottom_left", "bottom_right"],
+                                    "description": "Legend placement ('sidebar' switches to compact_sidebar; default: auto)"},
+                "north_arrow_position": {"type": "string",
+                                         "enum": ["auto", "sidebar", "top_left", "top_right", "bottom_left", "bottom_right"],
+                                         "description": "North arrow placement (default: auto)"},
+                "scalebar_position": {"type": "string",
+                                      "enum": ["auto", "sidebar", "top_left", "top_right", "bottom_left", "bottom_right"],
+                                      "description": "Scale bar placement (default: auto)"},
+                "notes": {"type": "string", "description": "Optional multi-line key findings or methodology notes card"},
+                "accent_color": {"type": "string", "description": "Hex accent color for header rule and notes title (default: '#19868f')"},
             },
             "required": ["layout_name", "output_path"],
         },

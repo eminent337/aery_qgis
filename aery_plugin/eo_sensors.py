@@ -407,9 +407,10 @@ def mount_swath_footprint_in_qgis(
     fc: dict[str, Any],
     layer_name: str,
     is_sar: bool = True,
+    zoom_to_layer: bool = False,
     iface: Any = None,
 ) -> dict[str, Any]:
-    """Save a swath GeoJSON FeatureCollection, style it, load into QGIS, and zoom."""
+    """Save a swath GeoJSON FeatureCollection, style it hollow/dashed, and load into QGIS."""
     from qgis.core import (
         QgsCoordinateTransform,
         QgsFillSymbol,
@@ -437,25 +438,31 @@ def mount_swath_footprint_in_qgis(
         raise RuntimeError(f"Failed to load swath GeoJSON into QGIS: {path}")
 
     color_hex = "#06b6d4" if is_sar else "#10b981"
-    r, g, b = int(color_hex[1:3], 16), int(color_hex[3:5], 16), int(color_hex[5:7], 16)
     symbol = QgsFillSymbol.createSimple({
-        "color": f"{r},{g},{b},85",
+        "color": "0,0,0,0",
         "outline_color": color_hex,
         "outline_width": "0.8",
+        "outline_style": "dash",
     })
     layer.setRenderer(QgsSingleSymbolRenderer(symbol))
     proj.addMapLayer(layer)
+    try:
+        from aery_plugin.geospatial_tools import auto_order_layers
+        auto_order_layers(iface=None)
+    except Exception:
+        pass
 
     if iface is not None and iface.mapCanvas() is not None:
         canvas = iface.mapCanvas()
-        ext = layer.extent()
-        if ext is not None and not ext.isEmpty():
-            src_crs = layer.crs()
-            dst_crs = canvas.mapSettings().destinationCrs()
-            if src_crs.isValid() and dst_crs.isValid() and src_crs != dst_crs:
-                ext = QgsCoordinateTransform(src_crs, dst_crs, proj).transformBoundingBox(ext)
-            ext.scale(1.15)
-            canvas.setExtent(ext)
+        if zoom_to_layer:
+            ext = layer.extent()
+            if ext is not None and not ext.isEmpty():
+                src_crs = layer.crs()
+                dst_crs = canvas.mapSettings().destinationCrs()
+                if src_crs.isValid() and dst_crs.isValid() and src_crs != dst_crs:
+                    ext = QgsCoordinateTransform(src_crs, dst_crs, proj).transformBoundingBox(ext)
+                ext.scale(1.15)
+                canvas.setExtent(ext)
         canvas.refresh()
 
     return {"layer_id": layer.id(), "layer_name": layer.name(), "path": path, "crs": layer.crs().authid()}

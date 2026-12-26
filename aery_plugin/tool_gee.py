@@ -12,6 +12,32 @@ import json
 from typing import Any, Optional
 
 
+def _gee_self_heal_hint(error_text: str) -> str:
+    err_low = str(error_text or "").lower()
+    if "is not an image" in err_low or "esa/worldcover" in err_low:
+        return (
+            "Asset is an ImageCollection, not a single Image — use "
+            "ee.ImageCollection('ESA/WorldCover/v200').first() or "
+            "ee.ImageCollection('GOOGLE/DYNAMICWORLD/V1') (band 'label' == 4 is crops). "
+            "Never drop a requested layer; call search_gee_catalog to confirm exact asset IDs."
+        )
+    if "invalid syntax" in err_low or "javascript" in err_low or ".and(" in err_low:
+        return (
+            "Python 3 Earth Engine requires .And() / .Or() / .Not() (capitalized) "
+            "and def fn(img): (never JS .and() or function())."
+        )
+    if "imagecollection.fromimages" in err_low or "list<imagecollection>" in err_low:
+        return (
+            "Each item returned by years.map(...) must be an ee.Image (call .median() / .mosaic() / .sum() "
+            "on the inner collection before returning), not an ee.ImageCollection."
+        )
+    return (
+        "Fix the Python 3 ee error (check band names, .And()/.Or()/.Not(), "
+        "maxError on geometry ops like roi.centroid(1), date range, or verified dataset IDs "
+        "via search_gee_catalog) and retry."
+    )
+
+
 def register_gee_tools(registry: Any) -> None:
     """Register the 6 direct Google Earth Engine tools on ``registry``."""
 
@@ -154,16 +180,13 @@ result = {{'name': match.name(), 'bbox': bbox, 'geojson': json.loads(union_g.asJ
         ][-12:]
 
         if not res.get("ok"):
+            err_msg = str(res.get("error") or "Earth Engine execution failed.")
             return json.dumps({
                 "ok": False,
-                "error": str(res.get("error") or "Earth Engine execution failed."),
+                "error": err_msg,
                 "console": console_lines,
                 "elapsed_s": res.get("elapsed_s", 0),
-                "self_heal_hint": (
-                    "Fix the Python 3 ee error (check band names, .And()/.Or()/.Not(), "
-                    "maxError on geometry ops like roi.centroid(1), date range, or verified dataset IDs "
-                    "via search_gee_catalog) and retry run_gee_script."
-                ),
+                "self_heal_hint": _gee_self_heal_hint(err_msg),
             }, indent=2)
 
         mount_info: dict[str, Any] = {"mounted_layers": [], "replaced_count": 0, "errors": []}
@@ -219,14 +242,12 @@ result = {{'name': match.name(), 'bbox': bbox, 'geojson': json.loads(union_g.asJ
             e.get("text", "") for e in (res.get("console") or []) if e.get("text")
         ][-12:]
         if not res.get("ok"):
+            err_msg = str(res.get("error") or "Earth Engine evaluation failed.")
             return json.dumps({
                 "ok": False,
-                "error": str(res.get("error") or "Earth Engine evaluation failed."),
+                "error": err_msg,
                 "console": console_lines,
-                "self_heal_hint": (
-                    "Fix the Python 3 ee error (check band names, .And()/.Or()/.Not(), "
-                    "maxError on geometry ops) and retry evaluate_gee_expression."
-                ),
+                "self_heal_hint": _gee_self_heal_hint(err_msg),
             }, indent=2)
         return json.dumps({
             "ok": True,
@@ -297,8 +318,10 @@ result = {{'name': match.name(), 'bbox': bbox, 'geojson': json.loads(union_g.asJ
             "NO ee.Initialize(), NO qgis imports, NO JavaScript), mount all Map.addLayer outputs "
             "live onto the QGIS canvas, and sync the script into the GEE IDE editor. "
             "For post-2022 Sentinel-2 composites, use matching seasonal date windows and mask clouds "
-            "with SCL (classes 3/8/9/10) or GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED (not QA60), and "
-            "keep auxiliary comparison layers shown=False so only the primary result renders by default."
+            "with SCL (classes 3/8/9/10) or GOOGLE/CLOUD_SCORE_PLUS/V1/S2_HARMONIZED (not QA60), use "
+            "ee.ImageCollection('GOOGLE/DYNAMICWORLD/V1') (band 'label' == 4) for Dynamic World cropland, "
+            "print(img.reduceRegion(ee.Reducer.mean(), roi, scale).getInfo()) whenever numeric stats are "
+            "requested (e.g. mean annual rainfall mm/yr), and keep auxiliary comparison layers shown=False."
         ),
         "parameters": {
             "type": "object",

@@ -76,6 +76,19 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
         "GDAL OPTIONS is strictly for KEY=VALUE creation options (e.g. COMPRESS=LZW|TILED=YES), not CLI flags like '-z 5.0'. Use dedicated parameters (Z_FACTOR, ALTITUDE, AZIMUTH, SCALE) or create_hillshade_layer.",
     ),
     (
+        "qgsproject_setpath",
+        re.compile(r".*QgsProject.*has no attribute 'setPath'.*", re.I),
+        "QgsProject has no setPath() method. Use QgsProject.instance().setFileName(path) or QgsProject.instance().write(path).",
+    ),
+    (
+        "map_theme_api",
+        re.compile(
+            r".*(?:QgsMapThemeCollection.*(?:createMapThemeRecords?|createMapThemeState|addMapTheme|mapThemeRecords|applyTheme\(\):|insert\(\):)|MapThemeLayerRecord.*has no attribute 'setVisible').*",
+            re.I,
+        ),
+        "Use the dedicated save_map_theme(theme_name=...), load_map_theme(theme_name=...), and list_map_themes() tools instead of calling QgsMapThemeCollection methods directly.",
+    ),
+    (
         "attribute_error",
         re.compile(r"^AttributeError:\s+'([^']+)'\s+object\s+has\s+no\s+attribute\s+'([^']+)'"),
         "Object {0} has no attribute '{1}'. If this is a string holding a layer "

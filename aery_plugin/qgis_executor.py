@@ -822,6 +822,67 @@ def _is_deleted_sip(obj: Any) -> bool:
         return False
 
 
+class _SafeCanvasProxy:
+    """Proxy around QgsMapCanvas that auto-transforms WGS84 degree rects when canvas CRS is projected."""
+
+    def __init__(self, canvas: Any):
+        object.__setattr__(self, "_canvas", canvas)
+
+    def setExtent(self, rect, *args, **kwargs):
+        canvas = object.__getattribute__(self, "_canvas")
+        try:
+            from qgis.core import (
+                QgsCoordinateReferenceSystem,
+                QgsCoordinateTransform,
+                QgsProject,
+                QgsRectangle,
+            )
+            if isinstance(rect, QgsRectangle) and not rect.isEmpty() and not rect.isNull():
+                dst_crs = canvas.mapSettings().destinationCrs()
+                if not dst_crs.isValid():
+                    dst_crs = QgsProject.instance().crs()
+                if (
+                    dst_crs.isValid()
+                    and not dst_crs.isGeographic()
+                    and -180.0 <= rect.xMinimum() <= rect.xMaximum() <= 180.0
+                    and -90.0 <= rect.yMinimum() <= rect.yMaximum() <= 90.0
+                    and rect.width() <= 360.0
+                    and rect.height() <= 180.0
+                ):
+                    src_rect = rect
+                    if dst_crs.authid() == "EPSG:3857":
+                        src_rect = QgsRectangle(
+                            rect.xMinimum(),
+                            max(-85.05, rect.yMinimum()),
+                            rect.xMaximum(),
+                            min(85.05, rect.yMaximum()),
+                        )
+                    wgs84 = QgsCoordinateReferenceSystem("EPSG:4326")
+                    rect = QgsCoordinateTransform(
+                        wgs84, dst_crs, QgsProject.instance()
+                    ).transformBoundingBox(src_rect)
+        except Exception:
+            pass
+        return canvas.setExtent(rect, *args, **kwargs)
+
+    def __getattr__(self, name: str):
+        return getattr(object.__getattribute__(self, "_canvas"), name)
+
+
+class _SafeIfaceProxy:
+    """Proxy around QgisInterface whose mapCanvas() returns _SafeCanvasProxy."""
+
+    def __init__(self, iface: Any):
+        object.__setattr__(self, "_iface", iface)
+
+    def mapCanvas(self):
+        real_canvas = object.__getattribute__(self, "_iface").mapCanvas()
+        return _SafeCanvasProxy(real_canvas) if real_canvas is not None else None
+
+    def __getattr__(self, name: str):
+        return getattr(object.__getattribute__(self, "_iface"), name)
+
+
 class QGISCodeExecutor(QObject):
     """Executes Python code in QGIS's main thread safely.
 
@@ -985,9 +1046,22 @@ class QGISCodeExecutor(QObject):
                         _orig_processing_run = None
                         if g.get("processing") is not None:
                             _orig_processing_run = g["processing"].run
-                            g["processing"].run = (
-                                lambda alg, params, feedback=None, context=None, is_child_algorithm=False:
-                                self._run_processing_async(
+
+                            def _aery_async_processing_run(
+                                alg,
+                                params=None,
+                                feedback=None,
+                                context=None,
+                                is_child_algorithm=False,
+                                **extra_kwargs,
+                            ):
+                                if feedback is None and "FEEDBACK" in extra_kwargs:
+                                    feedback = extra_kwargs.pop("FEEDBACK")
+                                if context is None and "CONTEXT" in extra_kwargs:
+                                    context = extra_kwargs.pop("CONTEXT")
+                                if not is_child_algorithm and "IS_CHILD_ALGORITHM" in extra_kwargs:
+                                    is_child_algorithm = bool(extra_kwargs.pop("IS_CHILD_ALGORITHM"))
+                                return self._run_processing_async(
                                     alg,
                                     params,
                                     feedback,
@@ -996,7 +1070,8 @@ class QGISCodeExecutor(QObject):
                                     result_queue=result_queue,
                                     is_child_algorithm=is_child_algorithm,
                                 )
-                            )
+
+                            g["processing"].run = _aery_async_processing_run
                         try:
                             # DEFENSIVE: Clear any stale canvas background on GUI thread before executing tool code
                             # This prevents "magic static image" from previous runs persisting
@@ -1023,7 +1098,7 @@ class QGISCodeExecutor(QObject):
                                 else:
                                     exec_ns[_uv_k] = _uv_v
                             exec_ns.update({
-                                "iface": self.iface,
+                                "iface": _SafeIfaceProxy(self.iface) if self.iface is not None else None,
                                 "project_dir": project_dir,
                                 "result": None,
                             })
@@ -1056,7 +1131,7 @@ class QGISCodeExecutor(QObject):
                                         _uk in g
                                         or _uk in ("iface", "project_dir", "result")
                                         or _uk.startswith("_")
-                                        or isinstance(_uv, _types_mod.ModuleType)
+                                        or isinstance(_uv, (_types_mod.ModuleType, _SafeIfaceProxy, _SafeCanvasProxy))
                                         or _is_deleted_sip(_uv)
                                     ):
                                         continue
@@ -1639,6 +1714,9 @@ class QGISCodeExecutor(QObject):
                 collect_layer_data_for_spatial,
                 prune_graph,
             )
+        except ImportError:
+            return
+        try:
             import re
 
             output_files = re.findall(

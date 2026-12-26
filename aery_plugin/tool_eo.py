@@ -12,9 +12,27 @@ from aery_plugin.logger import logger
 def register_eo_tools(registry: Any) -> None:
     """Register all 9 EO/STAC/boundary/geocoding/polygon tools on ``registry``."""
 
-    async def _resolve_eo_bbox(bbox_param: Any) -> list[float]:
+    async def _resolve_eo_bbox(bbox_param: Any, aoi_layer: Any = None) -> list[float]:
+        aoi_name = str(aoi_layer or "").strip()
+        if aoi_name:
+            if registry.executor is not None:
+                code = (
+                    "from aery_plugin.eo_stac import get_layer_wgs84_bbox\n"
+                    f"result = {{'bbox': get_layer_wgs84_bbox({aoi_name!r})}}\n"
+                )
+                raw = await registry._execute_qgis_code({"code": code})
+                parsed = json.loads(raw) if isinstance(raw, str) and raw.strip().startswith("{") else {}
+                bb = parsed.get("bbox")
+            else:
+                from aery_plugin import eo_stac
+                bb = eo_stac.get_layer_wgs84_bbox(aoi_name)
+            if isinstance(bb, list) and len(bb) == 4:
+                return [float(v) for v in bb]
+            raise ValueError(f"AOI layer '{aoi_name}' not found or has empty extent.")
         if isinstance(bbox_param, (list, tuple)) and len(bbox_param) == 4:
-            return [float(v) for v in bbox_param]
+            from aery_plugin import eo_stac
+            clean, _ = eo_stac.sanitize_wgs84_bbox(bbox_param)
+            return clean
         code = (
             "from aery_plugin.eo_stac import get_canvas_wgs84_bbox\n"
             "result = {'bbox': get_canvas_wgs84_bbox(iface)}\n"
@@ -48,7 +66,7 @@ def register_eo_tools(registry: Any) -> None:
     async def _search_sentinel1_live_scenes(params: dict) -> str:
         from aery_plugin import eo_stac
 
-        bbox = await _resolve_eo_bbox(params.get("bbox"))
+        bbox = await _resolve_eo_bbox(params.get("bbox"), params.get("aoi_layer"))
         pol = str(params.get("polarization") or "vv").lower()
         scenes = await asyncio.to_thread(
             eo_stac.search_sentinel1_rtc_scenes,
@@ -104,18 +122,34 @@ def register_eo_tools(registry: Any) -> None:
                 },
             })
 
+        dates = sorted(str(s.get("datetime") or "")[:10] for s in out_scenes if s.get("datetime"))
+        extra_meta: dict[str, Any] = {}
+        if dates:
+            extra_meta["date_range_returned"] = [dates[0], dates[-1]]
+            if (
+                int(params.get("days_back", 45)) >= 90
+                and not params.get("start_date")
+                and not params.get("end_date")
+                and not params.get("year")
+            ):
+                extra_meta["season_warning"] = (
+                    f"Results are newest-first ({dates[0]} to {dates[-1]}). "
+                    "Pass explicit start_date/end_date to query a different season (e.g. wet season)."
+                )
+
         return json.dumps({
             "bbox": bbox,
             "area_km": eo_stac.box_side_km(bbox),
             "count": len(out_scenes),
             "scenes": out_scenes,
+            **extra_meta,
             **mount_info,
         }, indent=2)
 
     async def _search_sentinel2_recent_scenes(params: dict) -> str:
         from aery_plugin import eo_stac
 
-        bbox = await _resolve_eo_bbox(params.get("bbox"))
+        bbox = await _resolve_eo_bbox(params.get("bbox"), params.get("aoi_layer"))
         scenes = await asyncio.to_thread(
             eo_stac.search_sentinel2_l2a_scenes,
             bbox,
@@ -148,17 +182,54 @@ def register_eo_tools(registry: Any) -> None:
                 "id": s.get("id"),
                 "datetime": s.get("datetime"),
                 "cloudCover": s.get("cloudCover"),
+                "aoiCoveragePct": s.get("aoiCoveragePct"),
                 "epsg": s.get("epsg"),
                 "bbox": s.get("bbox"),
                 "assets": s.get("assets"),
             }
             for s in scenes
         ]
+        dates = sorted(str(s.get("datetime") or "")[:10] for s in out_scenes if s.get("datetime"))
+        extra_meta: dict[str, Any] = {}
+        if dates:
+            extra_meta["date_range_returned"] = [dates[0], dates[-1]]
+            if (
+                int(params.get("days_back", 45)) >= 90
+                and not params.get("start_date")
+                and not params.get("end_date")
+                and not params.get("year")
+            ):
+                extra_meta["season_warning"] = (
+                    f"Results are newest-first ({dates[0]} to {dates[-1]}). "
+                    "Pass explicit start_date/end_date to query a different season (e.g. wet season)."
+                )
+
+        if out_scenes and all((s.get("aoiCoveragePct") or 0) == 0 for s in out_scenes):
+            extra_meta["bbox_warning"] = (
+                "None of the returned scenes overlap the requested bbox (aoiCoveragePct=0). "
+                "Pass aoi_layer='<study layer>' instead of manual coordinates."
+            )
+            if registry.executor is not None:
+                try:
+                    raw_sug = await registry._execute_qgis_code({
+                        "code": (
+                            "from aery_plugin.eo_stac import get_study_vector_wgs84_bbox\n"
+                            "result = get_study_vector_wgs84_bbox() or {}\n"
+                        )
+                    })
+                    sug = json.loads(raw_sug) if isinstance(raw_sug, str) and raw_sug.strip().startswith("{") else {}
+                    if sug.get("layer_name") and sug.get("bbox"):
+                        extra_meta["suggested_aoi_layer"] = sug["layer_name"]
+                        extra_meta["suggested_bbox"] = sug["bbox"]
+                except Exception:
+                    pass
+
         return json.dumps({
             "bbox": bbox,
             "area_km": eo_stac.box_side_km(bbox),
             "count": len(out_scenes),
             "scenes": out_scenes,
+            **extra_meta,
             **mount_info,
         }, indent=2)
 
@@ -331,9 +402,10 @@ def register_eo_tools(registry: Any) -> None:
             fc = {"type": "FeatureCollection", "features": [feature]}
             name = (str(params.get("layer_name") or "").strip()) or f"{sensor['label']} Swath ({alt_km:g} km)"
             is_sar = sensor.get("imagingMode") == "side_looking_sar"
+            zoom_to_layer = bool(params.get("zoom_to_layer", False))
             code = (
                 "from aery_plugin.eo_sensors import mount_swath_footprint_in_qgis\n"
-                f"result = mount_swath_footprint_in_qgis({fc!r}, layer_name={name!r}, is_sar={is_sar!r}, iface=iface)\n"
+                f"result = mount_swath_footprint_in_qgis({fc!r}, layer_name={name!r}, is_sar={is_sar!r}, zoom_to_layer={zoom_to_layer!r}, iface=iface)\n"
             )
             raw = await registry._execute_qgis_code({"code": code})
             try:
@@ -402,9 +474,15 @@ def register_eo_tools(registry: Any) -> None:
         raise ValueError(f"Unsupported mode: {mode}")
 
     async def _search_stac(params: dict) -> str:
+        from aery_plugin import eo_stac
         from aery_plugin.geospatial_tools import search_stac
         collection = params.get("collection", "sentinel-2-l2a")
+        aoi_layer = params.get("aoi_layer")
         bbox = params.get("bbox")
+        if aoi_layer:
+            bbox = await _resolve_eo_bbox(bbox, aoi_layer)
+        elif isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+            bbox, _ = eo_stac.sanitize_wgs84_bbox(bbox)
         time_range = params.get("time_range")
         max_items = int(params.get("max_items", 5))
         endpoint = params.get("endpoint", "https://planetarycomputer.microsoft.com/api/stac/v1")
@@ -447,6 +525,7 @@ if res.get("detail"):
             "type": "object",
             "properties": {
                 "collection": {"type": "string", "description": "STAC collection ID (e.g. 'cop-dem-glo-30', 'sentinel-2-l2a', 'landsat-c2-l2', 'sentinel-1-rtc', 'naip')", "default": "sentinel-2-l2a"},
+                "aoi_layer": {"type": "string", "description": "Preferred over manual bbox: name of a loaded QGIS layer whose exact WGS84 extent is used for the search (avoids coordinate typos)."},
                 "bbox": {"type": "array", "items": {"type": "number"}, "description": "Bounding box [minx, miny, maxx, maxy] in EPSG:4326"},
                 "time_range": {"type": "string", "description": "ISO 8601 datetime or range (e.g. '2023-01-01/2023-12-31')"},
                 "max_items": {"type": "integer", "description": "Max scenes to return (default: 5)", "default": 5},
@@ -484,7 +563,9 @@ if res.get("detail"):
         "description": (
             "Live & historical zero-key search of Microsoft Planetary Computer STAC "
             "(sentinel-1-rtc, 2014-present) for Sentinel-1 SAR acquisitions over a WGS84 "
-            "bbox (defaults to the current QGIS map viewport). Mounts ALL returned scenes "
+            "bbox (defaults to the current QGIS map viewport). Results are sorted newest-first: "
+            "for seasonal queries (e.g. wet season May-Oct), ALWAYS pass explicit start_date and "
+            "end_date rather than days_back=365 with a small limit. Mounts ALL returned scenes "
             "as toggleable TiTiler XYZ radar backscatter layers (newest ON, earlier dates "
             "preloaded OFF), adds acquisition footprints, and returns free SAS-signed "
             "VV/VH GeoTIFF download URLs."
@@ -493,10 +574,11 @@ if res.get("detail"):
             "type": "object",
             "properties": {
                 "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "Optional WGS84 bbox [west, south, east, north]."},
-                "days_back": {"type": "integer", "description": "Days back from today when year/start_date are omitted (default 45).", "default": 45},
+                "aoi_layer": {"type": "string", "description": "Preferred over manual bbox: name of a loaded QGIS layer whose exact WGS84 extent is used for the search (avoids coordinate typos)."},
+                "days_back": {"type": "integer", "description": "Days back from today when year/start_date are omitted (newest-first only; default 45).", "default": 45},
                 "year": {"type": "integer", "description": "Optional calendar year (2014-2030) for historical passes."},
-                "start_date": {"type": "string", "description": "Optional ISO start date (YYYY-MM-DD)."},
-                "end_date": {"type": "string", "description": "Optional ISO end date (YYYY-MM-DD)."},
+                "start_date": {"type": "string", "description": "Optional ISO start date (YYYY-MM-DD); required for specific seasonal windows."},
+                "end_date": {"type": "string", "description": "Optional ISO end date (YYYY-MM-DD); required for specific seasonal windows."},
                 "orbit_state": {"type": "string", "enum": ["ascending", "descending"], "description": "Optional pass direction filter."},
                 "polarization": {"type": "string", "enum": ["vv", "vh"], "description": "Radar polarization to render as live tiles (default 'vv').", "default": "vv"},
                 "limit": {"type": "integer", "description": "Maximum number of scenes to return (default 5, max 20).", "default": 5},
@@ -521,6 +603,7 @@ if res.get("detail"):
             "type": "object",
             "properties": {
                 "bbox": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4, "description": "Optional WGS84 bbox [west, south, east, north]."},
+                "aoi_layer": {"type": "string", "description": "Preferred over manual bbox: name of a loaded QGIS layer whose exact WGS84 extent is used for the search (avoids coordinate typos)."},
                 "days_back": {"type": "integer", "description": "Days back from today when year/start_date are omitted (default 30).", "default": 30},
                 "year": {"type": "integer", "description": "Optional calendar year (2015-2030) for historical scenes."},
                 "start_date": {"type": "string", "description": "Optional ISO start date (YYYY-MM-DD)."},
@@ -638,6 +721,7 @@ if res.get("detail"):
                 "heading_deg": {"type": "number", "description": "Ground track heading CW from north (default 192).", "default": 192},
                 "altitude_km": {"type": "number", "description": "Optional orbital altitude override in km."},
                 "add_to_map": {"type": "boolean", "description": "Add swath polygon into QGIS (default true).", "default": True},
+                "zoom_to_layer": {"type": "boolean", "description": "Zoom canvas to the swath footprint (default false to preserve study-area zoom).", "default": False},
                 "layer_name": {"type": "string", "description": "Optional custom name for the added swath layer."},
             },
         },

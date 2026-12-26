@@ -27,16 +27,19 @@ class CanvasCapture:
         if sw < 1 or sh < 1:
             sw, sh = 800, 600
 
-        # Wait for any ongoing async rendering (WMS tiles, etc.).
-        # QGIS 4's QgsMapCanvas.waitWhileRendering() takes 0 arguments.
+        # Wait for ongoing async rendering (WMS / remote COG tiles) with a bounded 8s timeout
+        import time as _time
+        from PyQt6.QtWidgets import QApplication
         try:
-            if hasattr(canvas, "waitWhileRendering"):
-                try:
-                    canvas.waitWhileRendering()
-                except TypeError:
-                    canvas.waitWhileRendering(5000)
+            if hasattr(canvas, "isDrawing"):
+                _deadline = _time.monotonic() + 8.0
+                while canvas.isDrawing() and _time.monotonic() < _deadline:
+                    QApplication.processEvents()
+                    _time.sleep(0.05)
+            elif hasattr(canvas, "waitWhileRendering"):
+                canvas.waitWhileRendering()
         except Exception as e:
-            logger.debug("executor_canvas: waitWhileRendering failed: %s", e)
+            logger.debug("executor_canvas: bounded render wait failed: %s", e)
 
         # Aggressively scale down to prevent massive payload sizes (HTTP 413/400)
         # Max dimension 1024px is plenty for LLM vision models and keeps base64 under ~1MB

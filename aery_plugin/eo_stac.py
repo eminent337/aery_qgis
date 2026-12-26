@@ -129,6 +129,23 @@ def sign_sentinel1_asset_url(href: str, token: str) -> str:
     return f"{href}{sep}{clean}"
 
 
+def sanitize_wgs84_bbox(bbox: list[float] | tuple[float, ...]) -> tuple[list[float], bool]:
+    """Clamp WGS84 ``[w, s, e, n]`` and swap inverted bounds (preserving Pacific antimeridian)."""
+    w, s, e, n = float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])
+    swapped = False
+    if s > n:
+        s, n = n, s
+        swapped = True
+    if w > e and not (w > 120.0 and e < -120.0):
+        w, e = e, w
+        swapped = True
+    w = max(-180.0, min(180.0, w))
+    e = max(-180.0, min(180.0, e))
+    s = max(-90.0, min(90.0, s))
+    n = max(-90.0, min(90.0, n))
+    return [w, s, e, n], swapped
+
+
 def build_sentinel1_stac_query(
     bbox: list[float] | tuple[float, ...],
     days_back: int = 45,
@@ -140,9 +157,10 @@ def build_sentinel1_stac_query(
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """Build a Planetary Computer STAC v1 POST payload for ``sentinel-1-rtc``."""
+    clean_bbox, _ = sanitize_wgs84_bbox(bbox)
     payload: dict[str, Any] = {
         "collections": ["sentinel-1-rtc"],
-        "bbox": [float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])],
+        "bbox": clean_bbox,
         "datetime": _format_datetime_range(
             earliest_iso="2014-01-01T00:00:00Z",
             days_back=days_back,
@@ -170,10 +188,11 @@ def build_sentinel2_stac_query(
     now: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """Build an Earth Search STAC v1 POST payload for ``sentinel-2-l2a``."""
+    clean_bbox, _ = sanitize_wgs84_bbox(bbox)
     cloud = max(0.0, min(100.0, float(max_cloud_pct)))
     return {
         "collections": ["sentinel-2-l2a"],
-        "bbox": [float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3])],
+        "bbox": clean_bbox,
         "datetime": _format_datetime_range(
             earliest_iso="2015-06-23T00:00:00Z",
             days_back=days_back,
@@ -280,6 +299,111 @@ def search_sentinel1_rtc_scenes(
     return scenes
 
 
+def _rect_intersection(a: list[float] | tuple[float, ...], b: list[float] | tuple[float, ...]) -> Optional[list[float]]:
+    w = max(float(a[0]), float(b[0]))
+    s = max(float(a[1]), float(b[1]))
+    e = min(float(a[2]), float(b[2]))
+    n = min(float(a[3]), float(b[3]))
+    return [w, s, e, n] if e > w and n > s else None
+
+
+def _rect_area(r: Optional[list[float]]) -> float:
+    if not r:
+        return 0.0
+    return max(0.0, float(r[2]) - float(r[0])) * max(0.0, float(r[3]) - float(r[1]))
+
+
+def _bbox_overlap_pct(aoi_bbox: Optional[list[float] | tuple[float, ...]], scene_bbox: Optional[list[float] | tuple[float, ...]]) -> float:
+    """Percent of ``aoi_bbox`` covered by ``scene_bbox`` (0.0..100.0)."""
+    if not aoi_bbox or len(aoi_bbox) != 4 or not scene_bbox or len(scene_bbox) != 4:
+        return 0.0
+    aoi_area = _rect_area([float(v) for v in aoi_bbox])
+    if aoi_area <= 0.0:
+        return 0.0
+    inter = _rect_intersection(aoi_bbox, scene_bbox)
+    return max(0.0, min(100.0, 100.0 * _rect_area(inter) / aoi_area))
+
+
+def _scene_ts(scene: dict[str, Any]) -> float:
+    raw = str(scene.get("datetime") or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return dt.datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _select_best_covering_s2_scenes(
+    scenes: list[dict[str, Any]],
+    bbox: Optional[list[float] | tuple[float, ...]],
+    max_tiles: int = 2,
+) -> tuple[list[dict[str, Any]], float]:
+    """Select the cleanest Sentinel-2 scene covering the AOI, plus a neighbor tile if split on a seam."""
+    visual_scenes = [
+        s for s in scenes
+        if isinstance((s.get("assets") or {}).get("visual"), str)
+        and str((s.get("assets") or {}).get("visual")).startswith("http")
+    ]
+    if not visual_scenes:
+        return [], 0.0
+
+    def _cov(s: dict[str, Any]) -> float:
+        if bbox and len(bbox) == 4 and s.get("bbox"):
+            return _bbox_overlap_pct(bbox, s["bbox"])
+        if isinstance(s.get("aoiCoveragePct"), (int, float)):
+            return float(s["aoiCoveragePct"])
+        return 100.0
+
+    def _cloud(s: dict[str, Any]) -> float:
+        c = s.get("cloudCover")
+        return float(c) if isinstance(c, (int, float)) else 99.0
+
+    # Refuse 0%-overlap off-target tiles when an explicit AOI bbox is provided
+    if bbox and len(bbox) == 4:
+        visual_scenes = [s for s in visual_scenes if _cov(s) > 0.0]
+        if not visual_scenes:
+            return [], 0.0
+
+    ranked = sorted(
+        visual_scenes,
+        key=lambda s: (-(1 if _cov(s) >= 85.0 else 0), -round(_cov(s), 1), _cloud(s), -_scene_ts(s)),
+    )
+    primary = ranked[0]
+    selected = [primary]
+    primary_cov = _cov(primary)
+
+    if bbox and len(bbox) == 4 and primary_cov < 85.0 and max_tiles >= 2:
+        aoi_list = [float(v) for v in bbox]
+        aoi_area = _rect_area(aoi_list)
+        r1 = _rect_intersection(aoi_list, primary["bbox"]) if primary.get("bbox") else None
+        area1 = _rect_area(r1)
+        best_comp = None
+        best_key = None
+        best_union_cov = primary_cov
+        for cand in ranked[1:]:
+            if not cand.get("bbox") or aoi_area <= 0.0:
+                continue
+            r2 = _rect_intersection(aoi_list, cand["bbox"])
+            if not r2:
+                continue
+            r12 = _rect_intersection(r1, r2) if r1 else None
+            union_area = area1 + _rect_area(r2) - _rect_area(r12)
+            added_pct = 100.0 * (union_area - area1) / aoi_area
+            if added_pct < 15.0:
+                continue
+            key = (-round(added_pct, 1), _cloud(cand), -_scene_ts(cand))
+            if best_key is None or key < best_key:
+                best_key = key
+                best_comp = cand
+                best_union_cov = max(0.0, min(100.0, 100.0 * union_area / aoi_area))
+        if best_comp is not None:
+            selected.append(best_comp)
+            return selected, round(best_union_cov, 1)
+
+    return selected, round(primary_cov, 1)
+
+
 def search_sentinel2_l2a_scenes(
     bbox: list[float] | tuple[float, ...],
     days_back: int = 30,
@@ -291,7 +415,8 @@ def search_sentinel2_l2a_scenes(
     timeout: float = 15.0,
     endpoint: str = EARTH_SEARCH_STAC_URL,
 ) -> list[dict[str, Any]]:
-    """Query Earth Search STAC v1 for cloud-filtered Sentinel-2 L2A COG scenes."""
+    """Query Earth Search STAC v1 for cloud-filtered Sentinel-2 L2A COG scenes, ranked by AOI coverage & cloud %."""
+    stac_limit = min(20, max(int(limit), 10))
     payload = build_sentinel2_stac_query(
         bbox,
         days_back=days_back,
@@ -299,7 +424,7 @@ def search_sentinel2_l2a_scenes(
         start_date=start_date,
         end_date=end_date,
         max_cloud_pct=max_cloud_pct,
-        limit=limit,
+        limit=stac_limit,
     )
     parsed = _http_json(endpoint, payload=payload, timeout=timeout)
     features = parsed.get("features") if isinstance(parsed.get("features"), list) else []
@@ -316,10 +441,12 @@ def search_sentinel2_l2a_scenes(
 
         f_bbox = f.get("bbox")
         norm_bbox = [float(v) for v in f_bbox[:4]] if isinstance(f_bbox, list) and len(f_bbox) == 4 else None
+        cov_pct = round(_bbox_overlap_pct(bbox, norm_bbox), 1)
         scenes.append({
             "id": str(f.get("id") or ""),
             "datetime": str(props.get("datetime") or ""),
             "cloudCover": props.get("eo:cloud_cover") if isinstance(props.get("eo:cloud_cover"), (int, float)) else None,
+            "aoiCoveragePct": cov_pct,
             "epsg": props.get("proj:epsg") if isinstance(props.get("proj:epsg"), int) else None,
             "bbox": norm_bbox,
             "geometry": _parse_geometry(f.get("geometry")),
@@ -333,7 +460,21 @@ def search_sentinel2_l2a_scenes(
                 "scl": _href("scl"),
             },
         })
-    return scenes
+    # Rank by AOI coverage first, then lowest cloud %, then newest date
+    scenes.sort(key=lambda s: (
+        -(1 if float(s.get("aoiCoveragePct") or 0.0) >= 85.0 else 0),
+        -float(s.get("aoiCoveragePct") or 0.0),
+        float(s["cloudCover"]) if isinstance(s.get("cloudCover"), (int, float)) else 99.0,
+        -_scene_ts(s),
+    ))
+    best_pair, _ = _select_best_covering_s2_scenes(scenes, bbox, max_tiles=2)
+    ordered = list(best_pair)
+    seen_ids = {s.get("id") for s in ordered}
+    for s in scenes:
+        if s.get("id") not in seen_ids:
+            ordered.append(s)
+            seen_ids.add(s.get("id"))
+    return ordered[: max(1, int(limit))]
 
 
 def scenes_to_geojson_fc(scenes: list[dict[str, Any]], kind: str = "sentinel-1") -> dict[str, Any]:
@@ -419,6 +560,67 @@ def get_canvas_wgs84_bbox(iface: Any) -> Optional[list[float]]:
     return [round(west, 6), round(south, 6), round(east, 6), round(north, 6)]
 
 
+def get_layer_wgs84_bbox(layer_name: str) -> Optional[list[float]]:
+    """Return a loaded QGIS layer's extent transformed to WGS84 ``[w, s, e, n]``."""
+    target = str(layer_name or "").strip()
+    if not target:
+        return None
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsCoordinateTransform,
+        QgsProject,
+    )
+    proj = QgsProject.instance()
+    layers = [l for l in proj.mapLayers().values() if l is not None and l.isValid()]
+    lyr = next((l for l in layers if l.name() == target or l.id() == target), None)
+    if lyr is None:
+        tl = target.lower()
+        lyr = next((l for l in layers if l.name().lower() == tl), None)
+    if lyr is None:
+        tl = target.lower()
+        lyr = next((l for l in layers if tl in l.name().lower()), None)
+    if lyr is None:
+        return None
+    ext = lyr.extent()
+    if ext is None or ext.isEmpty() or ext.isNull() or ext.width() <= 0 or ext.height() <= 0:
+        return None
+    src_crs = lyr.crs()
+    dst_crs = QgsCoordinateReferenceSystem("EPSG:4326")
+    if src_crs.isValid() and src_crs != dst_crs:
+        ext = QgsCoordinateTransform(src_crs, dst_crs, proj).transformBoundingBox(ext)
+    west = max(-180.0, min(180.0, float(ext.xMinimum())))
+    south = max(-90.0, min(90.0, float(ext.yMinimum())))
+    east = max(-180.0, min(180.0, float(ext.xMaximum())))
+    north = max(-90.0, min(90.0, float(ext.yMaximum())))
+    if east <= west or north <= south:
+        return None
+    return [round(west, 6), round(south, 6), round(east, 6), round(north, 6)]
+
+
+def get_study_vector_wgs84_bbox() -> Optional[dict[str, Any]]:
+    """Return ``{'layer_name', 'bbox'}`` for the topmost visible non-footprint study vector layer."""
+    from qgis.core import QgsProject, QgsVectorLayer
+
+    proj = QgsProject.instance()
+    root = proj.layerTreeRoot()
+    ordered = [l for l in root.layerOrder() if l is not None and l.isValid()]
+    if not ordered:
+        ordered = [l for l in proj.mapLayers().values() if l is not None and l.isValid()]
+    for lyr in ordered:
+        if not isinstance(lyr, QgsVectorLayer):
+            continue
+        node = root.findLayer(lyr.id())
+        if node is not None and not node.isVisible():
+            continue
+        nm_low = lyr.name().lower()
+        if any(k in nm_low for k in ("footprint", "swath")):
+            continue
+        bb = get_layer_wgs84_bbox(lyr.name())
+        if bb is not None:
+            return {"layer_name": lyr.name(), "bbox": bb}
+    return None
+
+
 def _add_footprint_layer(fc: dict[str, Any], name: str, color_hex: str) -> Optional[str]:
     """Create a styled EPSG:4326 GeoJSON footprint layer in the active QGIS project."""
     import os
@@ -439,12 +641,12 @@ def _add_footprint_layer(fc: dict[str, Any], name: str, color_hex: str) -> Optio
     layer = QgsVectorLayer(path, name, "ogr")
     if not layer.isValid():
         return None
-    # Translucent fill with crisp border matching Aerynel's footprint overlay
-    r, g, b = int(color_hex[1:3], 16), int(color_hex[3:5], 16), int(color_hex[5:7], 16)
+    # Hollow dashed outline so overlapping footprints never obscure study layers
     symbol = QgsFillSymbol.createSimple({
-        "color": f"{r},{g},{b},42",
+        "color": "0,0,0,0",
         "outline_color": color_hex,
-        "outline_width": "0.6",
+        "outline_width": "0.65",
+        "outline_style": "dash",
     })
     layer.setRenderer(QgsSingleSymbolRenderer(symbol))
     QgsProject.instance().addMapLayer(layer)
@@ -500,6 +702,12 @@ def mount_sentinel1_layers_in_qgis(
                 fc, f"Sentinel-1 Live Footprints ({len(fc['features'])})", "#06b6d4"
             )
 
+    try:
+        from aery_plugin.geospatial_tools import auto_order_layers
+        auto_order_layers(iface=None)
+    except Exception:
+        pass
+
     if iface is not None and bbox and len(bbox) == 4:
         canvas = iface.mapCanvas()
         if canvas is not None:
@@ -537,24 +745,42 @@ def mount_sentinel2_layers_in_qgis(
                 fc, f"Sentinel-2 STAC Footprints ({len(fc['features'])})", "#3b82f6"
             )
 
-    visual_layer_id = None
+    visual_layer_ids: list[str] = []
+    visual_cov_pct = 0.0
+    skipped_off_target = False
     if load_newest_visual and scenes:
-        vis = (scenes[0].get("assets") or {}).get("visual")
-        if isinstance(vis, str) and vis.startswith("http"):
-            date_tag = str(scenes[0].get("datetime") or "")[:10]
-            name = f"Sentinel-2 L2A Visual ({date_tag or scenes[0].get('id', 'scene')})"
-            rl = QgsRasterLayer(f"/vsicurl/{vis}", name, "gdal")
-            if rl.isValid():
-                QgsProject.instance().addMapLayer(rl)
-                visual_layer_id = rl.id()
+        chosen, visual_cov_pct = _select_best_covering_s2_scenes(scenes, bbox, max_tiles=2)
+        if not chosen and bbox and len(bbox) == 4:
+            skipped_off_target = True
+        for sc in chosen:
+            vis = (sc.get("assets") or {}).get("visual")
+            if isinstance(vis, str) and vis.startswith("http"):
+                date_tag = str(sc.get("datetime") or "")[:10]
+                name = f"Sentinel-2 L2A Visual ({date_tag or sc.get('id', 'scene')})"
+                rl = QgsRasterLayer(f"/vsicurl/{vis}", name, "gdal")
+                if rl.isValid():
+                    QgsProject.instance().addMapLayer(rl)
+                    visual_layer_ids.append(rl.id())
+    visual_layer_id = visual_layer_ids[0] if visual_layer_ids else None
+
+    try:
+        from aery_plugin.geospatial_tools import auto_order_layers
+        auto_order_layers(iface=None)
+    except Exception:
+        pass
 
     if iface is not None and iface.mapCanvas() is not None:
         iface.mapCanvas().refresh()
 
-    return {
+    out = {
         "footprint_layer_id": footprint_layer_id,
         "visual_layer_id": visual_layer_id,
+        "visual_layer_ids": visual_layer_ids,
+        "visual_aoi_coverage_pct": visual_cov_pct,
     }
+    if skipped_off_target:
+        out["skipped_off_target_visual"] = True
+    return out
 
 
 # ── Place Boundary Lookup (Nominatim polygon + parent admin fallback) ──────
