@@ -26,6 +26,7 @@ from aery_plugin.llm_client import APIError, create_client
 from aery_plugin.logger import logger
 from aery_plugin.prompts import build_system_prompt, classify_task_profile
 from aery_plugin.project_profile import load_profile
+from aery_plugin.tool_policy import READ_ONLY_TOOLS
 from aery_plugin.tools import ToolRegistry
 
 try:
@@ -160,13 +161,22 @@ class Agent(QObject):
     agent_event = pyqtSignal(dict) if _HAS_PYQT6 else None
 
     MAX_TOOL_RESULT_CHARS = 12_000
-    MAX_HISTORY_MESSAGES = 60
+    MAX_HISTORY_MESSAGES = 120
     MAX_TURNS = 40
 
-    def __init__(self, executor=None, iface=None):
+    def __init__(
+        self,
+        executor=None,
+        iface=None,
+        auto_checkpoint: bool = True,
+        auto_persist_memory: bool = True,
+    ):
         super().__init__()
         self.executor = executor
         self.iface = iface
+        self.auto_checkpoint = bool(auto_checkpoint)
+        self.auto_persist_memory = bool(auto_persist_memory)
+        self._last_auto_checkpoint_id: Optional[str] = None
         self.permissions = PermissionManager()
         self.tools = ToolRegistry(executor, iface, agent=self)
         self.tools._permissions = self.permissions
@@ -407,21 +417,41 @@ class Agent(QObject):
                 if msg.get("role") == "tool" and isinstance(msg.get("content"), str):
                     if len(msg["content"]) > self.MAX_TOOL_RESULT_CHARS and not _is_image_data_uri(msg["content"]):
                         msg["content"] = msg["content"][: self.MAX_TOOL_RESULT_CHARS] + " ...[truncated]"
+
+            def _last_user_index() -> int:
+                for i in range(len(self._messages) - 1, -1, -1):
+                    if self._messages[i].get("role") == "user":
+                        return i
+                return -1
+
             while len(self._messages) > self.MAX_HISTORY_MESSAGES:
-                dropped = self._messages.pop(0)
-                if _content_has_images(dropped.get("content")):
-                    continue
-                while self._messages and self._messages[0].get("role") == "tool":
-                    self._messages.pop(0)
-            # After trimming, never leave an orphaned assistant(tool_calls) or tool
-            # message at the front — that breaks the function-call ordering the API
-            # requires (assistant tool_calls must follow user or tool response).
-            while self._messages and self._messages[0].get("role") in ("assistant", "tool"):
-                # Only strip assistant messages that carry tool_calls (orphaned),
-                # or tool messages with no preceding assistant.
-                if self._messages[0].get("role") == "assistant" and not self._messages[0].get("tool_calls"):
+                last_user_idx = _last_user_index()
+                if last_user_idx > 0:
+                    # Drop the oldest completed turn up to (never past) the active user message.
+                    next_user_idx = last_user_idx
+                    for i in range(1, last_user_idx):
+                        if self._messages[i].get("role") == "user":
+                            next_user_idx = i
+                            break
+                    del self._messages[:next_user_idx]
+                elif last_user_idx == 0 and len(self._messages) > 3:
+                    # Preserve the active user prompt at index 0; drop oldest assistant+tool group.
+                    self._messages.pop(1)
+                    while len(self._messages) > 1 and self._messages[1].get("role") == "tool":
+                        self._messages.pop(1)
+                else:
                     break
-                self._messages.pop(0)
+
+            # Only strip orphaned assistant(tool_calls)/tool messages strictly before last_user_idx.
+            last_user_idx = _last_user_index()
+            while self._messages and last_user_idx > 0:
+                head = self._messages[0]
+                role = head.get("role")
+                if role == "tool" or (role == "assistant" and head.get("tool_calls")):
+                    self._messages.pop(0)
+                    last_user_idx -= 1
+                else:
+                    break
 
     # ── Error Diagnosis ────────────────────────────────────────────────────
 
@@ -489,6 +519,46 @@ class Agent(QObject):
             pass
         return ("\n\n".join(sections) + "\n\n") if sections else ""
 
+    def _maybe_auto_checkpoint(self, user_message: str) -> Optional[dict]:
+        """Save an automatic pre-run checkpoint when mutating a saved QGIS project."""
+        if not self.auto_checkpoint:
+            return None
+        try:
+            from qgis.core import QgsProject
+            if not QgsProject.instance().fileName():
+                return None
+            from aery_plugin.tool_project_ops import _checkpoint_save
+            label = f"auto: {str(user_message or '').strip()[:40]}"
+            res = _checkpoint_save(label=label)
+            if isinstance(res, dict) and res.get("id"):
+                self._last_auto_checkpoint_id = str(res["id"])
+            return res
+        except Exception as exc:
+            logger.warning(f"auto-checkpoint skipped: {exc}")
+            return None
+
+    def _maybe_auto_persist_memory(self, on_event: Optional[Callable[[dict], None]] = None) -> Optional[dict]:
+        """Auto-persist in-memory vector layers into the saved project's GeoPackage."""
+        if not self.auto_persist_memory:
+            return None
+        try:
+            from qgis.core import QgsProject
+            if not QgsProject.instance().fileName():
+                return None
+            from aery_plugin.tool_project_ops import _make_layers_permanent
+            res = _make_layers_permanent()
+            if isinstance(res, dict) and int(res.get("count") or 0) > 0 and on_event:
+                on_event({
+                    "type": "auto_persist",
+                    "gpkg": res.get("gpkg"),
+                    "count": res.get("count"),
+                    "persisted": res.get("persisted"),
+                })
+            return res
+        except Exception as exc:
+            logger.warning(f"auto-persist skipped: {exc}")
+            return None
+
     async def run(self, user_message: str, on_event: Optional[Callable[[dict], None]] = None) -> str:
         self._cancelled = False
         profile = classify_task_profile(user_message)
@@ -520,6 +590,8 @@ class Agent(QObject):
         last_hash = ""
         loop_hits = 0
         error_corrections = 0
+        _did_mutate = False
+        _checkpointed_this_run = False
         _prev_layer_snap = self._last_layer_context or format_compact_layers(iface=self.iface)
 
         for _turn in range(self.MAX_TURNS):
@@ -546,6 +618,9 @@ class Agent(QObject):
                         api_messages.append(msg)
                 else:
                     api_messages.append(msg)
+
+            if not any(m.get("role") != "system" for m in api_messages):
+                api_messages.append({"role": "user", "content": user_message})
 
             tools = self.tools.retrieve_tools(query=user_message)
             max_tokens = self._model_max_tokens()
@@ -633,6 +708,15 @@ class Agent(QObject):
                 if loop_hits >= 2:
                     return "Loop detected: stopped after repeated identical tool calls."
 
+                if any(
+                    str((t.get("function") or {}).get("name") or "") not in READ_ONLY_TOOLS
+                    for t in tool_calls
+                ):
+                    _did_mutate = True
+                    if not _checkpointed_this_run:
+                        _checkpointed_this_run = True
+                        self._maybe_auto_checkpoint(user_message)
+
                 exec_results, _ = await self.dispatcher.execute_all(tool_calls, on_event)
                 _cur_layer_snap = format_compact_layers(iface=self.iface)
                 _layers_changed = (
@@ -678,6 +762,20 @@ class Agent(QObject):
                     self._messages.append({"role": "assistant", "content": full_text})
                     self._persist_message({"role": "assistant", "content": full_text})
                 self._trim_messages()
+            if _did_mutate:
+                try:
+                    from aery_plugin.gis_guards import enforce_cartographic_layer_hygiene
+                    enforce_cartographic_layer_hygiene(iface=self.iface)
+                except Exception:
+                    pass
+                self._maybe_auto_persist_memory(on_event)
             return full_text
 
+        if _did_mutate:
+            try:
+                from aery_plugin.gis_guards import enforce_cartographic_layer_hygiene
+                enforce_cartographic_layer_hygiene(iface=self.iface)
+            except Exception:
+                pass
+            self._maybe_auto_persist_memory(on_event)
         return "Agent reached maximum turns."

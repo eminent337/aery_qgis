@@ -180,6 +180,9 @@ def apply_pro_layer_style(
     opacity: Optional[float] = None,
     blend_mode: str = "",
     label_field: str = "",
+    # Optional extra kwargs for Wave 1 cartography features
+    null_class_color: str = "",
+    null_class_label: str = "No data",
     iface=None,
 ) -> dict[str, Any]:
     """Apply professional symbology to both vector and raster layers in QGIS 4."""
@@ -216,6 +219,7 @@ def apply_pro_layer_style(
         cmap_key = "terrain"
 
     notes: list[str] = []
+    style_qa: dict[str, Any] = {}
 
     if isinstance(layer, QgsRasterLayer):
         prov = layer.dataProvider()
@@ -241,48 +245,64 @@ def apply_pro_layer_style(
             if req_mode == "keep":
                 applied_mode = "keep"
             elif req_mode in ("auto", "pseudocolor", "single"):
-                lo = float(min_val) if min_val is not None else None
-                hi = float(max_val) if max_val is not None else None
-                if (lo is None or hi is None) and _is_remote_raster_source(layer):
-                    if lo is None:
-                        lo = 0.0
-                    if hi is None:
-                        hi = 255.0 if cmap_key == "gray" else 3000.0
-                    notes.append(
-                        f"Remote COG detected; skipped blocking bandStatistics() HTTP read and used "
-                        f"estimated range {lo:g}..{hi:g}. Pass min_val/max_val for a custom stretch."
-                    )
-                elif lo is None or hi is None:
+                # Auto-detect discrete integer class rasters in mode="auto"
+                _paletted_applied = False
+                if req_mode == "auto" and not discrete and not _is_remote_raster_source(layer) and layer.bandCount() >= b:
                     try:
-                        stats = prov.bandStatistics(b)
-                        if lo is None:
-                            lo = float(stats.minimumValue)
-                        if hi is None:
-                            hi = float(stats.maximumValue)
+                        from aery_plugin.cartography_engine import (
+                            build_paletted_raster_renderer,
+                            detect_discrete_raster_codes,
+                        )
+                        _codes = detect_discrete_raster_codes(layer, band=b)
+                        if _codes:
+                            layer.setRenderer(build_paletted_raster_renderer(layer, _codes, band=b))
+                            applied_mode = f"paletted:{len(_codes)} classes"
+                            _paletted_applied = True
                     except Exception:
-                        pass
-                if lo is None or hi is None or hi <= lo:
-                    lo, hi = 0.0, 255.0
+                        _paletted_applied = False
+                if not _paletted_applied:
+                    lo = float(min_val) if min_val is not None else None
+                    hi = float(max_val) if max_val is not None else None
+                    if (lo is None or hi is None) and _is_remote_raster_source(layer):
+                        if lo is None:
+                            lo = 0.0
+                        if hi is None:
+                            hi = 255.0 if cmap_key == "gray" else 3000.0
+                        notes.append(
+                            f"Remote COG detected; skipped blocking bandStatistics() HTTP read and used "
+                            f"estimated range {lo:g}..{hi:g}. Pass min_val/max_val for a custom stretch."
+                        )
+                    elif lo is None or hi is None:
+                        try:
+                            stats = prov.bandStatistics(b)
+                            if lo is None:
+                                lo = float(stats.minimumValue)
+                            if hi is None:
+                                hi = float(stats.maximumValue)
+                        except Exception:
+                            pass
+                    if lo is None or hi is None or hi <= lo:
+                        lo, hi = 0.0, 255.0
 
-                ramp = QgsColorRampShader()
-                ramp.setColorRampType(
-                    QgsColorRampShader.Type.Discrete if discrete else QgsColorRampShader.Type.Interpolated
-                )
-                stops = _COLORMAP_STOPS[cmap_key]
-                items = [
-                    QgsColorRampShader.ColorRampItem(
-                        lo + (hi - lo) * frac,
-                        QColor(hex_col),
-                        f"{lo + (hi - lo) * frac:.1f}",
+                    ramp = QgsColorRampShader()
+                    ramp.setColorRampType(
+                        QgsColorRampShader.Type.Discrete if discrete else QgsColorRampShader.Type.Interpolated
                     )
-                    for frac, hex_col in stops
-                ]
-                ramp.setColorRampItemList(items)
-                shader = QgsRasterShader()
-                shader.setRasterShaderFunction(ramp)
-                renderer = QgsSingleBandPseudoColorRenderer(prov, b, shader)
-                layer.setRenderer(renderer)
-                applied_mode = f"pseudocolor:{cmap_key} ({lo:.2f}..{hi:.2f})"
+                    stops = _COLORMAP_STOPS[cmap_key]
+                    items = [
+                        QgsColorRampShader.ColorRampItem(
+                            lo + (hi - lo) * frac,
+                            QColor(hex_col),
+                            f"{lo + (hi - lo) * frac:.1f}",
+                        )
+                        for frac, hex_col in stops
+                    ]
+                    ramp.setColorRampItemList(items)
+                    shader = QgsRasterShader()
+                    shader.setRasterShaderFunction(ramp)
+                    renderer = QgsSingleBandPseudoColorRenderer(prov, b, shader)
+                    layer.setRenderer(renderer)
+                    applied_mode = f"pseudocolor:{cmap_key} ({lo:.2f}..{hi:.2f})"
             elif req_mode == "gray":
                 renderer = QgsSingleBandGrayRenderer(prov, b)
                 layer.setRenderer(renderer)
@@ -322,26 +342,85 @@ def apply_pro_layer_style(
         elif req_mode == "graduated" and field:
             if field not in layer.fields().names():
                 raise ValueError(f"Field '{field}' not found. Available: {layer.fields().names()}")
+            from aery_plugin.cartography_engine import (
+                append_null_rule_if_needed,
+                build_diverging_ramp,
+                densify_ramp_oklab,
+                format_range_label,
+                is_diverging_data,
+                merge_duplicate_graduated_ranges,
+                stratified_jenks_sample,
+            )
+            from aery_plugin.gis_guards import assess_vector_style_qa, choose_graduated_method
+            import math as _math
+
+            vals_num: list[float] = []
+            for _idx, _feat in enumerate(layer.getFeatures()):
+                if _idx >= 20000:
+                    break
+                try:
+                    _fv = float(_feat[field])
+                    if _math.isfinite(_fv):
+                        vals_num.append(_fv)
+                except (TypeError, ValueError):
+                    continue
+            req_m = str(method or "auto").strip().lower()
+            if req_m.startswith("jenks"):
+                chosen_method = "jenks"
+                choice = {"method": "jenks", "skewness": None}
+            else:
+                choice = choose_graduated_method(field, vals_num, method)
+                chosen_method = choice["method"]
+            if choice.get("categorical_hint"):
+                notes.append(choice["categorical_hint"])
             renderer = QgsGraduatedSymbolRenderer(field)
             base_sym = _build_vector_symbol(gt, color, False, eff_outline, max(0.3, eff_width * 0.6))
             renderer.setSourceSymbol(base_sym)
-            style_obj = QgsStyle.defaultStyle()
-            ramp_name = _STYLE_RAMP_NAMES.get(cmap_key, "Viridis")
-            cramp = style_obj.colorRamp(ramp_name)
+
+            # Perceptual OKLab ramp (auto-diverging zero-centered when data spans zero)
+            _stops_hex = [hc for _, hc in _COLORMAP_STOPS.get(cmap_key, _COLORMAP_STOPS["viridis"])]
+            if vals_num and is_diverging_data(vals_num) and str(colormap or "").strip().lower() in ("", "auto", "terrain"):
+                cramp = build_diverging_ramp(min(vals_num), max(vals_num), palette="RdBu")
+                notes.append("Detected signed data spanning zero; applied zero-centered diverging RdBu OKLab ramp.")
+            else:
+                cramp = densify_ramp_oklab(_stops_hex, steps_per_segment=6)
             if cramp is not None:
                 renderer.setSourceColorRamp(cramp)
-            cls_method = (
-                QgsClassificationEqualInterval()
-                if str(method).lower().startswith("equal")
-                else QgsClassificationQuantile()
-            )
+
+            if chosen_method == "jenks":
+                try:
+                    from qgis.core import QgsClassificationJenks
+                    cls_method = QgsClassificationJenks()
+                except Exception:
+                    cls_method = QgsClassificationQuantile()
+            elif chosen_method.startswith("equal"):
+                cls_method = QgsClassificationEqualInterval()
+            else:
+                cls_method = QgsClassificationQuantile()
             renderer.setClassificationMethod(cls_method)
-            renderer.updateClasses(layer, max(2, min(12, int(classes or 5))))
-            layer.setRenderer(renderer)
-            applied_mode = f"graduated:{field} ({classes} classes, {method})"
+            n_cls = max(2, min(12, int(classes or 5)))
+            renderer.updateClasses(layer, n_cls)
+            if vals_num:
+                span = max(vals_num) - min(vals_num)
+                for r in renderer.ranges():
+                    r.setLabel(format_range_label(r.lowerValue(), r.upperValue(), span))
+                merge_duplicate_graduated_ranges(renderer)
+            style_qa = assess_vector_style_qa(layer, renderer, field=field, method=chosen_method, values=vals_num)
+            if choice.get("categorical_hint"):
+                style_qa.setdefault("categorical_hint", choice["categorical_hint"])
+            final_renderer = renderer
+            if null_class_color:
+                final_renderer = append_null_rule_if_needed(
+                    layer, renderer, field, null_color=null_class_color, null_label=null_class_label
+                )
+            layer.setRenderer(final_renderer)
+            applied_mode = f"graduated:{field} ({n_cls} classes, {chosen_method})"
         elif req_mode == "categorized" and field:
             if field not in layer.fields().names():
                 raise ValueError(f"Field '{field}' not found. Available: {layer.fields().names()}")
+            from aery_plugin.cartography_engine import generate_oklab_categorical_palette
+            from aery_plugin.gis_guards import assess_vector_style_qa
+
             vals = []
             seen = set()
             for feat in layer.getFeatures():
@@ -349,17 +428,16 @@ def apply_pro_layer_style(
                 if v not in seen:
                     seen.add(v)
                     vals.append(v)
-                if len(vals) >= 24:
+                if len(vals) >= 48:
                     break
-            palette = [
-                "#19868f", "#d97706", "#2563eb", "#dc2626", "#16a34a",
-                "#7c3aed", "#0891b2", "#be123c", "#65a30d", "#ea580c",
-            ]
+            palette = generate_oklab_categorical_palette(len(vals))
             cats = []
             for idx, v in enumerate(vals):
                 sym = _build_vector_symbol(gt, palette[idx % len(palette)], outline_only, eff_outline, eff_width)
                 cats.append(QgsRendererCategory(v, sym, str(v)))
-            layer.setRenderer(QgsCategorizedSymbolRenderer(field, cats))
+            renderer = QgsCategorizedSymbolRenderer(field, cats)
+            layer.setRenderer(renderer)
+            style_qa = assess_vector_style_qa(layer, renderer, field=field)
             applied_mode = f"categorized:{field} ({len(cats)} categories)"
         else:
             sym = _build_vector_symbol(gt, color, bool(outline_only), eff_outline, eff_width)
@@ -380,48 +458,10 @@ def apply_pro_layer_style(
         _apply_blend_mode(layer, blend_mode)
 
         if label_field:
-            lf_raw = str(label_field).strip()
-            field_names = layer.fields().names()
-            pls = None
-            if lf_raw in field_names:
-                pls = QgsPalLayerSettings()
-                fld = layer.fields().field(lf_raw)
-                ftype = (fld.typeName() or "").lower()
-                if ftype in ("double", "real", "float", "numeric", "decimal"):
-                    pls.isExpression = True
-                    lf_low = lf_raw.lower()
-                    if lf_low.endswith("_ha"):
-                        pls.fieldName = f'format_number("{lf_raw}", 1) || \' ha\''
-                    elif lf_low.endswith("_km"):
-                        pls.fieldName = f'format_number("{lf_raw}", 1) || \' km\''
-                    elif lf_low.endswith("_m"):
-                        pls.fieldName = f'format_number("{lf_raw}", 1) || \' m\''
-                    else:
-                        pls.fieldName = f'format_number("{lf_raw}", 1)'
-                else:
-                    pls.isExpression = False
-                    pls.fieldName = lf_raw
-            elif any(tok in lf_raw for tok in ("(", "||", '"', "'")):
-                pls = QgsPalLayerSettings()
-                pls.isExpression = True
-                pls.fieldName = lf_raw
-            else:
-                notes.append(f"Label field '{label_field}' not found.")
-
-            if pls is not None:
-                tf = QgsTextFormat()
-                tf.setFont(QFont("Sans Serif", 9))
-                tf.setSize(9.0)
-                tf.setColor(QColor("#111827"))
-                buf = QgsTextBufferSettings()
-                buf.setEnabled(True)
-                buf.setSize(1.0)
-                buf.setColor(QColor("#ffffff"))
-                tf.setBuffer(buf)
-                pls.setFormat(tf)
-                pls.enabled = True
-                layer.setLabeling(QgsVectorLayerSimpleLabeling(pls))
-                layer.setLabelsEnabled(True)
+            from aery_plugin.cartography_engine import apply_cartographic_labels
+            _lbl_warn = apply_cartographic_labels(layer, label_field)
+            if _lbl_warn:
+                notes.append(_lbl_warn)
 
         layer.triggerRepaint()
         if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
@@ -434,22 +474,52 @@ def apply_pro_layer_style(
             "opacity": eff_opacity,
             "label_field": label_field or None,
             **({"notes": notes} if notes else {}),
+            **({"style_qa": style_qa} if style_qa else {}),
         }
 
     raise ValueError(f"Unsupported layer type for styling: {type(layer).__name__}")
 
 
 def query_vector_features(
-    layer_name: str,
+    layer_name: str = "",
     expression: str = "",
     spatial_layer: str = "",
     spatial_predicate: str = "intersects",
     select_on_map: bool = True,
     stats_field: str = "",
     limit: int = 20,
+    sql: str = "",
+    output_layer_name: str = "SQL Result",
+    identify_point: Optional[list[float]] = None,
+    tolerance_m: float = 50.0,
+    crs: str = "EPSG:4326",
+    include_wms: bool = True,
     iface=None,
 ) -> dict[str, Any]:
-    """Filter vector features by attribute expression and/or spatial predicate."""
+    """Filter vector features, execute SpatiaLite SQL, or multi-layer identify at a point."""
+    if sql and str(sql).strip():
+        from aery_plugin.tool_wave3_gis import execute_spatial_sql
+        return execute_spatial_sql(
+            sql=sql,
+            output_layer_name=output_layer_name or "SQL Result",
+            add_to_project=True,
+            limit=limit,
+            iface=iface,
+        )
+    if identify_point is not None:
+        from aery_plugin.tool_wave3_gis import identify_features_at_point
+        lnames = [layer_name] if layer_name else None
+        return identify_features_at_point(
+            point=identify_point,
+            crs=crs,
+            tolerance_m=tolerance_m,
+            layer_names=lnames,
+            include_wms=include_wms,
+            iface=iface,
+        )
+    if not layer_name or not str(layer_name).strip():
+        raise ValueError("Provide 'layer_name', 'sql', or 'identify_point'.")
+
     from qgis.core import (
         QgsCoordinateTransform,
         QgsFeatureRequest,
@@ -728,19 +798,24 @@ def build_ogc_uri(
     layer_name: str,
     crs: str = "EPSG:3857",
     img_format: str = "image/png",
+    bbox: Optional[list[float]] = None,
+    style_url: str = "",
 ) -> tuple[str, str]:
-    """Return ``(provider_key, qgis_uri)`` for WMS, WMTS, WFS, or OGC API Features."""
+    """Return ``(provider_key, qgis_uri)`` for WMS, WMTS, WFS, OAPIF, WCS, or vector tiles."""
     svc = str(service_type or "").strip().lower()
     base_url = str(url or "").strip()
     lname = str(layer_name or "").strip()
     srs = str(crs or "EPSG:3857").strip()
     fmt = str(img_format or "image/png").strip()
-    if not base_url or not lname:
+    if not base_url or (not lname and svc != "vectortile"):
         raise ValueError("Both 'url' and 'layer_name' are required for OGC layers.")
 
     if svc in ("wms", "wmts"):
         enc_url = urllib.parse.quote(base_url, safe=":/?&=%")
-        uri = f"contextualWMSLegend=0&crs={srs}&dpiMode=7&featureCount=10&format={fmt}&layers={lname}&styles=&url={enc_url}"
+        uri = (
+            "IgnoreGetMapUrl=1&IgnoreGetFeatureInfoUrl=1&"
+            f"contextualWMSLegend=0&crs={srs}&dpiMode=7&featureCount=10&format={fmt}&layers={lname}&styles=&url={enc_url}"
+        )
         return "wms", uri
     if svc == "wfs":
         sep = "&" if "?" in base_url else "?"
@@ -748,24 +823,85 @@ def build_ogc_uri(
         return "WFS", f"url='{full}' pagingEnabled='true' srsname='{srs}'"
     if svc in ("oapif", "ogc_api", "ogc_api_features"):
         return "OAPIF", f"url='{base_url}' typename='{lname}'"
-    raise ValueError(f"Unsupported OGC service_type '{service_type}'. Use wms, wmts, wfs, or oapif.")
+    if svc == "wcs":
+        from aery_plugin.tool_wave3_gis import build_wcs_getcoverage_url
+        return "wcs", build_wcs_getcoverage_url(base_url, lname, bbox=bbox, crs=srs, fmt="image/tiff")
+    if svc in ("vectortile", "mvt", "vector_tile"):
+        parts = ["type=xyz", f"url={urllib.parse.quote(base_url, safe=':/?&=%{}')}"]
+        if style_url:
+            parts.append(f"styleUrl={urllib.parse.quote(style_url, safe=':/?&=%')}")
+        return "vectortile", "&".join(parts)
+    raise ValueError(f"Unsupported OGC service_type '{service_type}'. Use wms, wmts, wfs, oapif, wcs, or vectortile.")
 
 
 def load_ogc_web_layer(
     url: str,
     service_type: str,
-    layer_name: str,
+    layer_name: str = "",
     display_name: str = "",
     crs: str = "EPSG:3857",
     img_format: str = "image/png",
     zoom_to_layer: bool = True,
+    bbox: Optional[list[float]] = None,
+    materialize: bool = False,
+    style_url: str = "",
+    limit: int = 20000,
+    output_path: str = "",
     iface=None,
 ) -> dict[str, Any]:
-    """Load a live WMS, WMTS, WFS, or OGC API Features layer into QGIS."""
+    """Load a live or materialized OGC web service layer (WMS/WMTS/WFS/OAPIF/WCS/vector tiles)."""
     from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
     from aery_plugin.geospatial_tools import auto_order_layers, zoom_canvas_to_layer
 
-    provider, uri = build_ogc_uri(url, service_type, layer_name, crs=crs, img_format=img_format)
+    svc = str(service_type or "").strip().lower()
+    if svc in ("vectortile", "mvt", "vector_tile"):
+        from aery_plugin.tool_wave3_gis import load_vector_tile_layer
+        return load_vector_tile_layer(
+            url=url,
+            display_name=display_name or layer_name,
+            style_url=style_url,
+            crs=crs,
+            zoom_to_layer=zoom_to_layer,
+            iface=iface,
+        )
+    if svc == "wcs":
+        from aery_plugin.tool_wave3_gis import materialize_wcs_to_geotiff
+        return materialize_wcs_to_geotiff(
+            url=url,
+            coverage_id=layer_name,
+            display_name=display_name or layer_name,
+            bbox=bbox,
+            crs=crs or "EPSG:4326",
+            output_path=output_path,
+            iface=iface,
+        )
+    if materialize and svc == "wfs":
+        from aery_plugin.tool_wave3_gis import materialize_wfs_to_gpkg
+        return materialize_wfs_to_gpkg(
+            url=url,
+            typename=layer_name,
+            display_name=display_name or layer_name,
+            bbox=bbox,
+            crs=crs or "EPSG:4326",
+            limit=limit,
+            output_gpkg=output_path,
+            iface=iface,
+        )
+    if materialize and svc in ("oapif", "ogc_api", "ogc_api_features"):
+        from aery_plugin.tool_wave3_gis import materialize_oapif_to_gpkg
+        return materialize_oapif_to_gpkg(
+            url=url,
+            collection_id=layer_name,
+            display_name=display_name or layer_name,
+            bbox=bbox,
+            limit=limit,
+            output_gpkg=output_path,
+            iface=iface,
+        )
+
+    provider, uri = build_ogc_uri(
+        url, service_type, layer_name, crs=crs, img_format=img_format, bbox=bbox, style_url=style_url
+    )
     title = str(display_name or "").strip() or layer_name
     if provider == "wms":
         layer = QgsRasterLayer(uri, title, "wms")
@@ -814,22 +950,31 @@ def register_pro_gis_tools(registry: Any) -> None:
     registry.register({
         "name": "query_features",
         "description": (
-            "Query and select vector features using a QGIS attribute expression and/or spatial predicate "
-            "(intersects, within, contains, disjoint) against another layer. Returns match count, optional "
-            "numeric stats (min/max/mean/sum), and sample rows."
+            "Query/select vector features (attribute expression + spatial predicate), run SpatiaLite SQL "
+            "across loaded layers (`sql=...`, with Cartesian-join guard), OR multi-layer identify at a "
+            "point (`identify_point=[x, y]`, incl. local rasters and live WMS GetFeatureInfo)."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "layer_name": {"type": "string", "description": "Target vector layer name or ID."},
+                "layer_name": {"type": "string", "description": "Target vector layer name or ID (optional for sql / identify_point).", "default": ""},
                 "expression": {"type": "string", "description": "Optional QGIS attribute filter expression (e.g. \"area > 10\").", "default": ""},
                 "spatial_layer": {"type": "string", "description": "Optional second vector layer for spatial filtering (auto-reprojected).", "default": ""},
                 "spatial_predicate": {"type": "string", "enum": ["intersects", "within", "contains", "disjoint"], "default": "intersects"},
                 "select_on_map": {"type": "boolean", "default": True},
                 "stats_field": {"type": "string", "description": "Optional numeric field for min/max/mean/sum summary.", "default": ""},
                 "limit": {"type": "integer", "default": 20},
+                "sql": {"type": "string", "description": "Optional SpatiaLite SQL query executed against project layers via virtual provider.", "default": ""},
+                "output_layer_name": {"type": "string", "description": "Output layer name for SQL queries.", "default": "SQL Result"},
+                "identify_point": {
+                    "type": "array",
+                    "description": "Optional [x, y] point for multi-layer identify (vector + raster + WMS GetFeatureInfo).",
+                    "items": {"type": "number"},
+                },
+                "tolerance_m": {"type": "number", "description": "Search tolerance in meters for identify_point.", "default": 50.0},
+                "crs": {"type": "string", "description": "CRS of identify_point (default EPSG:4326).", "default": "EPSG:4326"},
+                "include_wms": {"type": "boolean", "default": True},
             },
-            "required": ["layer_name"],
         },
         "execute": _run_helper("query_vector_features", {}, has_iface=True),
     })
@@ -877,19 +1022,30 @@ def register_pro_gis_tools(registry: Any) -> None:
 
     registry.register({
         "name": "load_ogc_layer",
-        "description": "Load a live OGC web service layer (WMS, WMTS, WFS, or OGC API Features) into QGIS.",
+        "description": (
+            "Load a live or materialized OGC web service layer (WMS, WMTS, WFS, OGC API Features, "
+            "WCS GeoTIFF, or Mapbox GL vector tiles) into QGIS. WMS/WMTS URIs are SSRF-hardened."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "url": {"type": "string", "description": "Service endpoint URL."},
-                "service_type": {"type": "string", "enum": ["wms", "wmts", "wfs", "oapif"]},
-                "layer_name": {"type": "string", "description": "Remote layer / typename identifier."},
+                "service_type": {"type": "string", "enum": ["wms", "wmts", "wfs", "oapif", "wcs", "vectortile"]},
+                "layer_name": {"type": "string", "description": "Remote layer / typename / coverage identifier."},
                 "display_name": {"type": "string", "default": ""},
                 "crs": {"type": "string", "default": "EPSG:3857"},
                 "img_format": {"type": "string", "default": "image/png"},
                 "zoom_to_layer": {"type": "boolean", "default": True},
+                "bbox": {
+                    "type": "array",
+                    "description": "Optional [west, south, east, north] bbox for WFS/WCS/OAPIF materialization.",
+                    "items": {"type": "number"},
+                },
+                "materialize": {"type": "boolean", "description": "Download WFS/OAPIF to local GPKG instead of live streaming.", "default": False},
+                "style_url": {"type": "string", "description": "Optional Mapbox GL style URL for vector tiles.", "default": ""},
+                "limit": {"type": "integer", "description": "Max features for WFS/OAPIF materialization.", "default": 20000},
             },
-            "required": ["url", "service_type", "layer_name"],
+            "required": ["url", "service_type"],
         },
         "execute": _run_helper("load_ogc_web_layer", {}, has_iface=True),
     })
@@ -924,7 +1080,7 @@ def register_pro_gis_tools(registry: Any) -> None:
         "description": (
             "Fetch OpenStreetMap vector features (via Overpass with mirror failover) for a preset "
             "category (roads, all_roads, power, water, rivers, buildings, settlements, places, "
-            "hospitals, schools, mining) OR a custom tag_filter (e.g. 'amenity=hospital|clinic'). "
+            "neighborhoods, hospitals, schools, mining) OR a custom tag_filter (e.g. 'amenity=hospital|clinic'). "
             "Preserves ALL geometry types (Points + Lines + Polygons — never drops linear rivers or "
             "point villages), clips strictly to boundary_layer (zero spill outside study area), and "
             "optionally reprojects to target_crs (e.g. 'EPSG:32630'). Always prefer this over writing "
@@ -938,7 +1094,8 @@ def register_pro_gis_tools(registry: Any) -> None:
                     "description": "Preset OSM category.",
                     "enum": [
                         "", "roads", "all_roads", "power", "water", "rivers",
-                        "buildings", "settlements", "places", "hospitals", "schools", "mining",
+                        "buildings", "settlements", "places", "neighborhoods",
+                        "hospitals", "schools", "mining",
                     ],
                     "default": "",
                 },
@@ -961,6 +1118,13 @@ def register_pro_gis_tools(registry: Any) -> None:
                 "clip_to_boundary": {"type": "boolean", "default": True},
                 "target_crs": {"type": "string", "description": "Optional output CRS (e.g. 'EPSG:32630').", "default": ""},
                 "timeout": {"type": "integer", "default": 60},
+                "source": {
+                    "type": "string",
+                    "description": "Data source: 'osm' (Overpass, default), 'overture' (Overture Maps GeoParquet), 'microsoft' (Microsoft Global ML buildings), or 'google' (Google Open Buildings via Overture).",
+                    "enum": ["osm", "overture", "microsoft", "google"],
+                    "default": "osm",
+                },
+                "max_features": {"type": "integer", "description": "Max features for overture/microsoft/google sources.", "default": 10000},
             },
         },
         "execute": _run_helper("fetch_osm_features", {}, has_iface=True),
@@ -983,11 +1147,14 @@ _OSM_CATEGORY_CLAUSES: dict[str, list[str]] = {
     "rivers": ['way["waterway"~"^(river|stream|canal|drain)$"]({bb});'],
     "buildings": ['wr["building"]({bb});'],
     "settlements": [
-        'node["place"~"^(city|town|village|hamlet|suburb|neighbourhood)$"]({bb});',
+        'node["place"~"^(city|town|village|hamlet|suburb|neighbourhood|quarter)$"]({bb});',
         'wr["landuse"="residential"]({bb});',
-        'wr["building"]({bb});',
     ],
-    "places": ['node["place"~"^(city|town|village|hamlet|suburb|neighbourhood)$"]({bb});'],
+    "places": ['node["place"~"^(city|town|village|hamlet|suburb|neighbourhood|quarter)$"]({bb});'],
+    "neighborhoods": [
+        'node["place"~"^(suburb|neighbourhood|quarter|village|town|city|hamlet)$"]({bb});',
+        'wr["place"~"^(suburb|neighbourhood|quarter|village|town)$"]({bb});',
+    ],
     "hospitals": ['nwr["amenity"~"^(hospital|clinic|doctors|health_post)$"]({bb});'],
     "schools": ['nwr["amenity"~"^(school|college|university|kindergarten)$"]({bb});'],
     "mining": [
@@ -1138,16 +1305,22 @@ def _parse_overpass_elements(elements: list[dict[str, Any]], default_category: s
                 lines.append({**meta, "coords": pts})
         elif etype == "relation" and str(tags.get("type") or "") in ("multipolygon", "boundary"):
             outer_ways: list[list[tuple[float, float]]] = []
+            inner_ways: list[list[tuple[float, float]]] = []
             for mem in el.get("members") or []:
-                if mem.get("type") == "way" and mem.get("role", "outer") in ("outer", ""):
+                if mem.get("type") == "way":
+                    role = str(mem.get("role") or "outer").strip().lower()
                     w_el = ways.get(int(mem.get("ref", -1)))
                     if w_el is not None:
                         w_pts = [nodes[int(nid)] for nid in (w_el.get("nodes") or []) if int(nid) in nodes]
                         if len(w_pts) >= 2:
-                            outer_ways.append(w_pts)
-            rings = _stitch_relation_outer_rings(outer_ways)
-            if rings:
-                polygons.append({**meta, "rings": rings})
+                            if role == "inner":
+                                inner_ways.append(w_pts)
+                            elif role in ("outer", ""):
+                                outer_ways.append(w_pts)
+            from aery_plugin.data_hardening import assemble_multipolygon_rings
+            polys = assemble_multipolygon_rings(outer_ways, inner_ways)
+            if polys:
+                polygons.append({**meta, "rings": [p[0] for p in polys], "polys": polys})
 
     return {"Point": points, "LineString": lines, "Polygon": polygons}
 
@@ -1183,9 +1356,27 @@ def fetch_osm_features(
     clip_to_boundary: bool = True,
     target_crs: str = "",
     timeout: int = 60,
+    source: str = "osm",
+    max_features: int = 10000,
     iface=None,
 ) -> dict[str, Any]:
-    """Fetch OSM vectors via Overpass, preserve all geometry types, clip to boundary, and optionally reproject."""
+    """Fetch OSM vectors (or Overture/Microsoft/Google buildings), clip to boundary, and optionally reproject."""
+    src_mode = str(source or "osm").strip().lower()
+    if src_mode in ("overture", "microsoft", "google"):
+        from aery_plugin.tool_buildings_overture import fetch_buildings_or_overture
+        return fetch_buildings_or_overture(
+            source=src_mode,
+            theme=category or "buildings",
+            boundary_layer=boundary_layer,
+            bbox=bbox,
+            layer_name=layer_name,
+            clip_to_boundary=clip_to_boundary,
+            target_crs=target_crs,
+            max_features=max_features,
+            timeout=timeout,
+            iface=iface,
+        )
+
     from PyQt6.QtCore import QMetaType
     from qgis.core import (
         Qgis,
@@ -1248,9 +1439,27 @@ def fetch_osm_features(
         )
 
     eff_cat = str(category or "").strip().lower()
-    ql = _build_osm_overpass_ql((south, west, north, east), category=eff_cat, tag_filter=tag_filter, timeout=timeout)
-    data = query_overpass(ql, timeout=max(30, int(timeout or 60)))
-    elements = (data or {}).get("elements") or []
+    from aery_plugin.data_hardening import repair_overpass_query, split_bbox_tiles
+    tiles = split_bbox_tiles(west, south, east, north, max_deg=0.5, max_tiles=16)
+    seen_el_keys: set[tuple[Any, Any]] = set()
+    elements: list[dict[str, Any]] = []
+    overpass_remarks: list[str] = []
+    for (tw, ts, te, tn) in tiles:
+        if eff_cat:
+            ql = _build_osm_overpass_ql((ts, tw, tn, te), category=eff_cat, tag_filter=tag_filter, timeout=timeout)
+        else:
+            ql = repair_overpass_query(str(tag_filter or ""), bbox_swne=(ts, tw, tn, te))
+            if not ql.startswith("[out:json]"):
+                ql = f"[out:json][timeout:{int(timeout or 60)}];\n{ql}"
+        data = query_overpass(ql, timeout=max(30, int(timeout or 60)))
+        if isinstance(data, dict) and data.get("remark"):
+            overpass_remarks.append(str(data["remark"]))
+        for el in (data or {}).get("elements") or []:
+            key = (el.get("type"), el.get("id"))
+            if key in seen_el_keys:
+                continue
+            seen_el_keys.add(key)
+            elements.append(el)
     parsed = _parse_overpass_elements(elements, default_category=eff_cat or str(tag_filter or "custom").strip())
 
     out_crs_str = str(target_crs or "").strip() or "EPSG:4326"
@@ -1280,11 +1489,20 @@ def fetch_osm_features(
             elif gkind == "LineString":
                 g = QgsGeometry.fromPolylineXY([QgsPointXY(x, y) for x, y in rec["coords"]])
             else:
-                rings = rec["rings"]
-                if len(rings) == 1:
-                    g = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in rings[0]]])
+                polys = rec.get("polys")
+                if polys:
+                    if len(polys) == 1:
+                        g = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in r] for r in polys[0]])
+                    else:
+                        g = QgsGeometry.fromMultiPolygonXY(
+                            [[[QgsPointXY(x, y) for x, y in r] for r in poly] for poly in polys]
+                        )
                 else:
-                    g = QgsGeometry.fromMultiPolygonXY([[[QgsPointXY(x, y) for x, y in r]] for r in rings])
+                    rings = rec["rings"]
+                    if len(rings) == 1:
+                        g = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in rings[0]]])
+                    else:
+                        g = QgsGeometry.fromMultiPolygonXY([[[QgsPointXY(x, y) for x, y in r]] for r in rings])
             if g is None or g.isNull() or g.isEmpty():
                 continue
             if gkind == "Polygon" and not g.isGeosValid():
@@ -1395,6 +1613,10 @@ def create_hillshade_layer(
             f"Layer '{layer.name()}' is a live XYZ/WMS tile stream (provider='wms'). "
             "Hillshade requires a local GeoTIFF or GDAL/vsicurl DEM."
         )
+    from aery_plugin.gis_guards import HILLSHADE_PROP, check_hillshade_of_hillshade
+    _hs_err = check_hillshade_of_hillshade(layer, "create_hillshade_layer")
+    if _hs_err:
+        raise ValueError(_hs_err)
 
     src_uri = str(layer.source() or "").strip()
     if not src_uri:
@@ -1447,6 +1669,7 @@ def create_hillshade_layer(
         if not hs.isValid():
             detail = hs.error().summary() if hs.error() else ""
             raise RuntimeError(f"Hillshade output '{out_file}' failed to load. {detail}".strip())
+        hs.setCustomProperty(HILLSHADE_PROP, layer.name())
         proj.addMapLayer(hs)
         apply_pro_layer_style(
             hs.name(),

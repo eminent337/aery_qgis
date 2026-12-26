@@ -266,6 +266,8 @@ def _build_globals() -> dict[str, Any]:
     # ── Processing ──
     try:
         import processing
+        if not hasattr(processing, "initialize"):
+            setattr(processing, "initialize", lambda *a, **kw: None)
         _install_processing_step_recorder(processing)
         g["processing"] = processing
     except ImportError:
@@ -354,6 +356,12 @@ def _build_globals() -> dict[str, Any]:
         def _resolve_question_stub(*a, **kw):  # type: ignore[misc]
             pass
         g["_resolve_question"] = _resolve_question_stub
+
+    try:
+        from aery_plugin.processing_hardening import make_code_helpers
+        g.update(make_code_helpers())
+    except Exception:
+        pass
 
     _GLOBALS_CACHE = g
     return g
@@ -1117,14 +1125,23 @@ class QGISCodeExecutor(QObject):
                             _sys_mod.stdout = _tee
                             _pre_project_path = ""
                             _pre_project_crs = None
+                            _pre_layer_ids = set()
                             try:
                                 _p = QgsProject.instance()
                                 _pre_project_path = _p.fileName() or ""
                                 _pre_project_crs = _p.crs()
+                                _pre_layer_ids = set(_p.mapLayers().keys())
                             except Exception:
                                 pass
                             try:
                                 exec(code, exec_ns, exec_ns)
+                                try:
+                                    _added_ids = set(QgsProject.instance().mapLayers().keys()) - _pre_layer_ids
+                                    if _added_ids:
+                                        from aery_plugin.gis_guards import enforce_cartographic_layer_hygiene
+                                        enforce_cartographic_layer_hygiene(iface=self.iface, target_layer_ids=_added_ids)
+                                except Exception:
+                                    pass
                                 import types as _types_mod
                                 for _uk, _uv in exec_ns.items():
                                     if (
@@ -1249,7 +1266,23 @@ class QGISCodeExecutor(QObject):
         if isinstance(algorithm, str):
             if algorithm.lower().startswith("quickosm:"):
                 return self._run_quickosm_native(algorithm, parameters, result_queue)
-            alg = QgsApplication.processingRegistry().algorithmById(algorithm)
+            reg = QgsApplication.processingRegistry()
+            alg = reg.algorithmById(algorithm)
+            if alg is None:
+                _aliases = {
+                    "native:sort": "native:orderbyexpression",
+                    "native:savevectorlayer": "native:savefeatures",
+                    "qgis:joinbynearest": "native:joinbynearest",
+                    "native:joinnearest": "native:joinbynearest",
+                    "native:distancenearest": "native:joinbynearest",
+                    "native:distancetonearest": "qgis:distancetonearesthubpoints",
+                }
+                alias_id = _aliases.get(algorithm.strip().lower())
+                if alias_id:
+                    cand = reg.algorithmById(alias_id)
+                    if cand is not None:
+                        alg = cand
+                        algorithm = alias_id
         else:
             alg = algorithm
 
@@ -1258,6 +1291,14 @@ class QGISCodeExecutor(QObject):
                 f"Algorithm '{algorithm}' not found in QGIS Processing registry. "
                 "Call discover_qgis_algorithms to verify the exact algorithm ID."
             )
+
+        # Auto-expand tiny Voronoi buffers (< 25%) so catchments span the full study boundary before clipping
+        alg_id_low = (alg.id() if hasattr(alg, "id") and callable(alg.id) else str(algorithm)).lower()
+        if alg_id_low == "native:voronoipolygons" and isinstance(parameters, dict):
+            buf_val = parameters.get("BUFFER", 0)
+            if buf_val is None or (isinstance(buf_val, (int, float)) and float(buf_val) < 25.0):
+                parameters = dict(parameters)
+                parameters["BUFFER"] = 50.0
 
         from qgis.core import QgsProject
         ctx = context or QgsProcessingContext()
@@ -1269,9 +1310,42 @@ class QGISCodeExecutor(QObject):
             pass
         fb = feedback or QgsProcessingFeedback()
 
+        # Hardening: ellipsoidal context, silent-bug parameter repairs, and VRT grid alignment
+        try:
+            from aery_plugin.processing_hardening import (
+                align_raster_inputs_to_vrt,
+                check_raster_file_readable,
+                configure_ellipsoidal_context,
+                find_first_invalid_geometry,
+                release_layers_at_path,
+                repair_processing_params,
+                should_retry_with_layer_objects,
+                suppress_datum_prompts,
+            )
+            configure_ellipsoidal_context(ctx)
+        except Exception:
+            align_raster_inputs_to_vrt = None
+            check_raster_file_readable = None
+            find_first_invalid_geometry = None
+            release_layers_at_path = None
+            repair_processing_params = None
+            should_retry_with_layer_objects = None
+            suppress_datum_prompts = None
+
         if isinstance(algorithm, str) and algorithm.lower().startswith("gdal:"):
             _ensure_safe_gdal_supported_rasters()
             parameters = _prepare_gdal_processing_params(algorithm, alg, parameters, ctx, fb)
+
+        if repair_processing_params is not None:
+            try:
+                parameters, _repair_notes = repair_processing_params(alg, algorithm, parameters)
+            except Exception:
+                pass
+        if align_raster_inputs_to_vrt is not None:
+            try:
+                parameters, _align_notes = align_raster_inputs_to_vrt(algorithm, parameters)
+            except Exception:
+                pass
 
         # The task-based runner does not apply the default temporary-destination
         # handling that processing.run() provides: a destination parameter left
@@ -1286,71 +1360,131 @@ class QGISCodeExecutor(QObject):
         except Exception:
             pass
 
-        result_holder = []
-        progress_start = _time.monotonic()
-        last_progress = -1
-        last_stage = ""
+        # Pre-flight validation (typos, missing required params, invalid fields,
+        # missing/empty inputs, hillshade-of-hillshade, undeclared NoData sentinels).
+        try:
+            from aery_plugin.gis_guards import preflight_processing_check
+            preflight_processing_check(alg, algorithm, parameters)
+        except QgsProcessingException:
+            raise
+        except Exception:
+            pass
 
-        def _on_finished(successful, results):
-            result_holder.append((successful, dict(results) if results else {}))
+        def _exec_task_once(run_params):
+            _holder = []
+            _pstart = _time.monotonic()
+            _last_p = -1
+            _last_s = ""
+            _run_fb = QgsProcessingFeedback() if run_params is not parameters else fb
 
-        def _on_progress(progress):
-            nonlocal last_progress, last_stage
-            if result_queue and req_id:
-                now = _time.monotonic()
-                elapsed = now - progress_start
-                # Estimate ETA: if we're at progress% after elapsed, 100% takes elapsed*100/progress
-                eta = None
-                if progress > 0:
-                    eta = elapsed * 100.0 / progress - elapsed
-                # Get stage name from feedback if available
-                stage = ""
+            def _on_fin(successful, results):
+                _holder.append((successful, dict(results) if results else {}))
+
+            def _on_prog(progress):
+                nonlocal _last_p, _last_s
+                if result_queue and req_id:
+                    now = _time.monotonic()
+                    elapsed = now - _pstart
+                    eta = (elapsed * 100.0 / progress - elapsed) if progress > 0 else None
+                    stage = ""
+                    try:
+                        stage = _run_fb.progressText() or ""
+                    except Exception:
+                        pass
+                    if progress != _last_p or stage != _last_s:
+                        result_queue.put({
+                            "id": req_id,
+                            "type": "progress",
+                            "progress": progress,
+                            "algorithm": algorithm,
+                            "stage": stage,
+                            "elapsed_sec": round(elapsed, 1),
+                            "eta_sec": round(eta, 1) if eta is not None else None,
+                        })
+                        _last_p = progress
+                        _last_s = stage
+
+            _task = QgsProcessingAlgRunnerTask(alg, run_params, ctx, _run_fb)
+            _term = []
+            _task.executed.connect(_on_fin)
+            if hasattr(_task, "taskTerminated"):
+                _task.taskTerminated.connect(lambda: _term.append(True))
+            _task.progressChanged.connect(_on_prog)
+            QgsApplication.taskManager().addTask(_task)
+            _dl = _time.monotonic() + 300
+            while not _holder and not _term and _time.monotonic() < _dl:
+                QApplication.processEvents()
+                if _holder or _term:
+                    break
+                if self._cancel_requested():
+                    _run_fb.cancel()
                 try:
-                    stage = fb.progressText() or ""
-                except Exception:
-                    pass
-                if progress != last_progress or stage != last_stage:
-                    result_queue.put({
-                        "id": req_id,
-                        "type": "progress",
-                        "progress": progress,
-                        "algorithm": algorithm,
-                        "stage": stage,
-                        "elapsed_sec": round(elapsed, 1),
-                        "eta_sec": round(eta, 1) if eta is not None else None,
-                    })
-                    last_progress = progress
-                    last_stage = stage
-
-        task = QgsProcessingAlgRunnerTask(alg, parameters, ctx, fb)
-        task.executed.connect(_on_finished)
-        task.progressChanged.connect(_on_progress)
+                    if _is_deleted_sip(_task) or _task.isCanceled():
+                        break
+                except RuntimeError:
+                    break
+                _time.sleep(0.05)
+            return _holder, _run_fb
 
         was_running = self._timer is not None and self._timer.isActive()
         if was_running:
             self._timer.stop()
+        _datum_cm = suppress_datum_prompts() if suppress_datum_prompts is not None else None
         try:
-            QgsApplication.taskManager().addTask(task)
-            deadline = _time.monotonic() + 300
-            while not result_holder and _time.monotonic() < deadline:
-                QApplication.processEvents()
-                if self._cancel_requested():
-                    fb.cancel()  # Use QgsProcessingFeedback's native cancel
-                if task.isCanceled():
-                    break
-                # Sleep between polls — the algorithm runs in QGIS's thread pool
-                # so sleeping here doesn't slow it down, it just prevents us
-                # from pegging a CPU core with a busy-spin.
-                _time.sleep(0.05)
+            if _datum_cm is not None:
+                _datum_cm.__enter__()
+            result_holder, used_fb = _exec_task_once(parameters)
             if not result_holder:
                 raise QgsProcessingException(
                     f"Algorithm '{algorithm}' timed out or was cancelled"
                 )
             successful, results = result_holder[0]
             if not successful:
-                raise QgsProcessingException(
-                    _format_processing_failure(algorithm, feedback=fb, results=results)
-                )
+                err_msg = _format_processing_failure(algorithm, feedback=used_fb, results=results)
+                # Retry 1: resolve string layer refs to QgsMapLayer objects
+                retried = False
+                if should_retry_with_layer_objects is not None and should_retry_with_layer_objects(err_msg):
+                    obj_params = dict(parameters)
+                    changed = False
+                    for pk, pv in list(obj_params.items()):
+                        if isinstance(pv, str) and pv:
+                            hit = next(
+                                (l for l in QgsProject.instance().mapLayers().values() if l.name() == pv or l.id() == pv),
+                                None,
+                            )
+                            if hit is not None:
+                                obj_params[pk] = hit
+                                changed = True
+                    if changed:
+                        retried = True
+                        r_holder, r_fb = _exec_task_once(obj_params)
+                        if r_holder:
+                            successful, results = r_holder[0]
+                            used_fb = r_fb
+                            if not successful:
+                                err_msg = _format_processing_failure(algorithm, feedback=used_fb, results=results)
+                # Retry 2: release non-modified loaded layer locking output file
+                if not successful and not retried and "already exists" in err_msg.lower() and release_layers_at_path is not None:
+                    out_cand = parameters.get("OUTPUT")
+                    if isinstance(out_cand, str) and out_cand and os.path.exists(out_cand.split("|", 1)[0]):
+                        released = release_layers_at_path(out_cand)
+                        if released:
+                            r_holder, r_fb = _exec_task_once(parameters)
+                            if r_holder:
+                                successful, results = r_holder[0]
+                                used_fb = r_fb
+                                if not successful:
+                                    err_msg = _format_processing_failure(algorithm, feedback=used_fb, results=results)
+                if not successful:
+                    # Append invalid geometry diagnostic if found
+                    if find_first_invalid_geometry is not None:
+                        inv = find_first_invalid_geometry(parameters)
+                        if inv:
+                            err_msg += (
+                                f" [Invalid geometry detected in '{inv['layer']}' "
+                                f"fid={inv['fid']}: {inv['hint']}]"
+                            )
+                    raise QgsProcessingException(err_msg)
             if isinstance(algorithm, str) and algorithm.lower().startswith("gdal:"):
                 out_val = results.get("OUTPUT")
                 if (
@@ -1360,8 +1494,14 @@ class QGISCodeExecutor(QObject):
                 ):
                     raise QgsProcessingException(
                         f"Algorithm '{algorithm}' reported success but output file was not created: "
-                        f"{out_val}. Log: {_format_processing_failure(algorithm, feedback=fb, results=results)}"
+                        f"{out_val}. Log: {_format_processing_failure(algorithm, feedback=used_fb, results=results)}"
                     )
+                if isinstance(out_val, str) and check_raster_file_readable is not None:
+                    corrupt_msg = check_raster_file_readable(out_val)
+                    if corrupt_msg:
+                        raise QgsProcessingException(
+                            f"Algorithm '{algorithm}' produced an unreadable/truncated raster: {corrupt_msg}"
+                        )
             if alg is not None and not is_child_algorithm:
                 try:
                     from qgis.core import (
@@ -1400,11 +1540,31 @@ class QGISCodeExecutor(QObject):
                 except Exception:
                     pass
             try:
+                if alg_id_low in ("gdal:hillshade", "native:hillshade"):
+                    from aery_plugin.gis_guards import HILLSHADE_PROP
+                    from qgis.core import QgsRasterLayer as _QgsRL
+                    _inp_raw = parameters.get("INPUT")
+                    _src_name = (
+                        _inp_raw.name()
+                        if hasattr(_inp_raw, "name") and callable(_inp_raw.name)
+                        else str(_inp_raw or "")
+                    )
+                    _out_hs = results.get("OUTPUT")
+                    if isinstance(_out_hs, _QgsRL) and _out_hs.isValid():
+                        _out_hs.setCustomProperty(HILLSHADE_PROP, _src_name or "DEM")
+            except Exception:
+                pass
+            try:
                 record_processing_step(algorithm, parameters, results)
             except Exception:
                 pass
             return results
         finally:
+            if _datum_cm is not None:
+                try:
+                    _datum_cm.__exit__(None, None, None)
+                except Exception:
+                    pass
             if was_running and self._timer is not None:
                 self._timer.start(100)
 

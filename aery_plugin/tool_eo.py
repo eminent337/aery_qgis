@@ -292,9 +292,32 @@ def register_eo_tools(registry: Any) -> None:
     async def _geocode_place(params: dict) -> str:
         from aery_plugin import eo_stac
 
+        layer_name = str(params.get("layer_name") or "").strip()
+        address_field = str(params.get("address_field") or "").strip()
+        if layer_name and address_field:
+            payload = {
+                "layer_name": layer_name,
+                "address_field": address_field,
+                "city_field": str(params.get("city_field") or "").strip(),
+                "country": str(params.get("country") or "").strip(),
+                "max_rows": int(params.get("max_rows", 500) or 500),
+                "repair_encoding": bool(params.get("repair_encoding", True)),
+            }
+            if registry.executor is None:
+                from aery_plugin.tool_wave3_gis import geocode_table_layer
+                res = await asyncio.to_thread(geocode_table_layer, **payload)
+                return json.dumps(res, indent=2)
+            code = (
+                "import json\n"
+                "from aery_plugin.tool_wave3_gis import geocode_table_layer\n"
+                f"_params = json.loads({json.dumps(json.dumps(payload))})\n"
+                "result = geocode_table_layer(**_params, iface=iface)\n"
+            )
+            return await registry._execute_qgis_code({"code": code})
+
         query = str(params.get("query") or "").strip()
         if not query:
-            raise ValueError("query is required")
+            raise ValueError("Provide 'query' for single place lookup or 'layer_name' + 'address_field' for batch table geocoding.")
         limit = int(params.get("limit", 5))
         viewbox = params.get("viewbox")
         if viewbox is None and bool(params.get("near_viewport", False)) and registry.executor is not None:
@@ -648,15 +671,14 @@ if res.get("detail"):
     registry.register({
         "name": "geocode_place",
         "description": (
-            "Look up coordinates, bounding boxes, and address details for places, towns, "
-            "bordering settlements, roads, or landmarks via Nominatim (does NOT modify the map "
-            "or add any layer). Useful for locating reference vertices before drawing a custom "
-            "polygon with draw_polygon_layer."
+            "Look up coordinates/bboxes for a place via Nominatim (single query) OR batch-geocode an "
+            "attribute table/layer (`layer_name` + `address_field`) with mojibake repair, query "
+            "relaxation, and `<layer> (Geocoded)` + `<layer> (Not Found)` output layers."
         ),
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Place, landmark, road, or junction name to geocode."},
+                "query": {"type": "string", "description": "Place, landmark, road, or junction name to geocode.", "default": ""},
                 "limit": {"type": "integer", "description": "Max candidates to return (1-10, default 5).", "default": 5},
                 "near_viewport": {"type": "boolean", "description": "Bias results toward the current QGIS map viewport (default false).", "default": False},
                 "viewbox": {
@@ -664,8 +686,13 @@ if res.get("detail"):
                     "items": {"type": "number"},
                     "description": "Optional [west, south, east, north] WGS84 bbox to bias results.",
                 },
+                "layer_name": {"type": "string", "description": "Optional table/vector layer name for batch geocoding.", "default": ""},
+                "address_field": {"type": "string", "description": "Address column name for batch geocoding.", "default": ""},
+                "city_field": {"type": "string", "description": "Optional city column name for batch geocoding.", "default": ""},
+                "country": {"type": "string", "description": "Optional country hint for batch geocoding.", "default": ""},
+                "max_rows": {"type": "integer", "description": "Max rows to geocode (default 500).", "default": 500},
+                "repair_encoding": {"type": "boolean", "description": "Auto-repair UTF-8/Latin1 mojibake (default true).", "default": True},
             },
-            "required": ["query"],
         },
         "execute": _geocode_place,
     })

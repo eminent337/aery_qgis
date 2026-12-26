@@ -86,7 +86,12 @@ class AeryPlugin:
     def _open_settings(self, initial_tab: str = "ai") -> None:
         parent = self.iface.mainWindow() if self.iface is not None else None
         project_dir = getattr(self.agent, "_project_dir", "") if self.agent is not None else ""
-        dlg = AerySettingsDialog(parent, project_dir=project_dir, initial_tab=initial_tab)
+        dlg = AerySettingsDialog(
+            parent,
+            project_dir=project_dir,
+            initial_tab=initial_tab,
+            agent=self.agent,
+        )
         dlg.exec()
         if self.agent is not None:
             try:
@@ -112,10 +117,15 @@ class AeryPlugin:
         if self.agent is not None:
             project_path = QgsProject.instance().fileName()
             if project_path:
-                try:
-                    self.agent.start_session(os.path.dirname(project_path))
-                except Exception as exc:
-                    logger.debug("v2: start_session on project change skipped: %s", exc)
+                project_dir = os.path.dirname(project_path)
+                if (
+                    ".aery_checkpoints" not in project_dir
+                    and getattr(self.agent, "_project_dir", None) != project_dir
+                ):
+                    try:
+                        self.agent.start_session(project_dir)
+                    except Exception as exc:
+                        logger.debug("v2: start_session on project change skipped: %s", exc)
             self.agent.invalidate_project_context()
         if self.hud is not None and hasattr(self.hud, "on_project_changed"):
             self.hud.on_project_changed()

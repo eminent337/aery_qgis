@@ -7,7 +7,7 @@ import os
 import re
 from typing import Any, Optional
 
-from PyQt6.QtCore import QObject, QRect, QSize, QStringListModel, QThread, QTimer, Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, QObject, QPoint, QRect, QSize, QStringListModel, QThread, QTimer, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QFont,
@@ -18,6 +18,7 @@ from PyQt6.QtGui import (
     QSyntaxHighlighter,
     QTextCharFormat,
     QTextCursor,
+    QWheelEvent,
 )
 from PyQt6.QtWidgets import (
     QCompleter,
@@ -33,6 +34,8 @@ from PyQt6.QtWidgets import (
     QMenu,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSplitter,
     QTabWidget,
     QVBoxLayout,
@@ -304,6 +307,7 @@ class _GeeCodeEditor(QPlainTextEdit):
         super().__init__(parent)
         self._ghost_text: str = ""
         self._ghost_pos: int = -1
+        self._ghost_scroll_lines: int = 0
         self._suppress_suggest: bool = False
 
         self._line_number_area = _LineNumberArea(self)
@@ -403,6 +407,30 @@ class _GeeCodeEditor(QPlainTextEdit):
         lines = [ln for ln in self._ghost_text.split("\n") if ln]
         self.ghost_changed.emit(True, max(1, len(lines)))
 
+    def _ghost_layout_lines(self) -> tuple[str, list[str]]:
+        lines = self._ghost_text.split("\n")
+        if lines[0] == "" and len(lines) > 1:
+            return "", lines[1:]
+        return lines[0], lines[1:]
+
+    def _ghost_visible_below_slots(self) -> int:
+        fm = self.fontMetrics()
+        baseline_y = self.cursorRect().top() + fm.ascent()
+        avail_h = self.viewport().height() - baseline_y - 6
+        return max(1, avail_h // max(1, fm.lineSpacing()))
+
+    def ghost_overflows_viewport(self) -> bool:
+        """Return True when the active ghost suggestion overflows vertically or horizontally."""
+        if not self._ghost_text:
+            return False
+        _first_line, below_lines = self._ghost_layout_lines()
+        if len(below_lines) > self._ghost_visible_below_slots():
+            return True
+        fm = self.fontMetrics()
+        left_x = int(self.contentOffset().x() + self.document().documentMargin() + 2)
+        avail_w = max(60, self.viewport().width() - left_x - 16)
+        return any(fm.horizontalAdvance(ln) > avail_w for ln in self._ghost_text.split("\n"))
+
     def set_ghost_text(self, text: str, expected_pos: Optional[int] = None) -> None:
         """Display dimmed inline completion right at the cursor (drops stale responses)."""
         cur_pos = self.textCursor().position()
@@ -414,6 +442,7 @@ class _GeeCodeEditor(QPlainTextEdit):
             return
         self._ghost_text = cleaned
         self._ghost_pos = cur_pos
+        self._ghost_scroll_lines = 0
         self._emit_ghost_state()
         self.viewport().update()
 
@@ -421,6 +450,7 @@ class _GeeCodeEditor(QPlainTextEdit):
         if self._ghost_text:
             self._ghost_text = ""
             self._ghost_pos = -1
+            self._ghost_scroll_lines = 0
             self._emit_ghost_state()
             self.viewport().update()
 
@@ -430,6 +460,7 @@ class _GeeCodeEditor(QPlainTextEdit):
         text = self._ghost_text
         self._ghost_text = ""
         self._ghost_pos = -1
+        self._ghost_scroll_lines = 0
         self._suppress_suggest = True
         try:
             cursor = self.textCursor()
@@ -470,6 +501,7 @@ class _GeeCodeEditor(QPlainTextEdit):
         finally:
             self._suppress_suggest = False
 
+        self._ghost_scroll_lines = 0
         if remaining.strip():
             self._ghost_text = remaining
         else:
@@ -641,9 +673,13 @@ class _GeeCodeEditor(QPlainTextEdit):
         if lines[0] == "" and len(lines) > 1:
             preview = lines[1:]
             if at_last_line:
-                shown = preview[:12]
-                remaining = len(preview) - len(shown)
-                suffix = f"  (+{remaining}L · Tab)" if remaining > 0 else "  (Tab)"
+                slots = self._ghost_visible_below_slots()
+                max_scroll = max(0, len(preview) - slots)
+                offset = max(0, min(self._ghost_scroll_lines, max_scroll))
+                self._ghost_scroll_lines = offset
+                shown = preview[offset : offset + slots]
+                remaining = len(preview) - (offset + len(shown))
+                suffix = f"  (+{remaining}L · scroll/Tab)" if remaining > 0 else "  (Tab)"
                 for i, ln in enumerate(shown):
                     _draw_elided(left_x, baseline_y + (i + 1) * line_h, ln + (suffix if i == len(shown) - 1 else ""))
             else:
@@ -653,15 +689,36 @@ class _GeeCodeEditor(QPlainTextEdit):
             if len(lines) > 1 and at_last_line:
                 _draw_elided(rect.right() + 2, baseline_y, lines[0])
                 preview = lines[1:]
-                shown = preview[:11]
-                remaining = len(preview) - len(shown)
-                suffix = f"  (+{remaining}L · Tab)" if remaining > 0 else "  (Tab)"
+                slots = self._ghost_visible_below_slots()
+                max_scroll = max(0, len(preview) - slots)
+                offset = max(0, min(self._ghost_scroll_lines, max_scroll))
+                self._ghost_scroll_lines = offset
+                shown = preview[offset : offset + slots]
+                remaining = len(preview) - (offset + len(shown))
+                suffix = f"  (+{remaining}L · scroll/Tab)" if remaining > 0 else "  (Tab)"
                 for i, ln in enumerate(shown):
                     _draw_elided(left_x, baseline_y + (i + 1) * line_h, ln + (suffix if i == len(shown) - 1 else ""))
             else:
                 extra = f"  (+{len(lines) - 1}L · Tab)" if len(lines) > 1 else "  (Tab)"
                 _draw_elided(rect.right() + 2, baseline_y, lines[0] + extra)
         painter.end()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self._ghost_text and self.is_cursor_at_last_block():
+            _first_line, below_lines = self._ghost_layout_lines()
+            slots = self._ghost_visible_below_slots()
+            max_scroll = max(0, len(below_lines) - slots)
+            if max_scroll > 0:
+                delta_y = event.angleDelta().y()
+                if delta_y != 0:
+                    step = -2 if delta_y > 0 else 2
+                    if abs(delta_y) < 120:
+                        step = -1 if delta_y > 0 else 1
+                    self._ghost_scroll_lines = max(0, min(max_scroll, self._ghost_scroll_lines + step))
+                    self.viewport().update()
+                    event.accept()
+                    return
+        super().wheelEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         popup = self._completer.popup()
@@ -718,6 +775,22 @@ class _GeeRunWorker(QObject):
         self.finished.emit(res)
 
 
+def looks_like_gee_javascript(code: str) -> bool:
+    """Return True when editor text contains high-confidence GEE JavaScript syntax."""
+    src = code or ""
+    if not src.strip():
+        return False
+    return any(
+        (
+            re.search(r"^\s*var\s+[A-Za-z_$]\w*\s*=", src, re.M),
+            re.search(r"^\s*//", src, re.M),
+            re.search(r"\bfunction\s*\(", src),
+            re.search(r"(?:===|!==)", src),
+            re.search(r"^\s*(?:Map|Export|ui|Chart)\.[A-Za-z_]\w*\([^#\n]*\);\s*$", src, re.M),
+        )
+    )
+
+
 class _GeeInspectWorker(QObject):
     finished = pyqtSignal(dict)
 
@@ -730,6 +803,20 @@ class _GeeInspectWorker(QObject):
     def run(self) -> None:
         res = self._runtime.inspect_point(self._lon, self._lat)
         self.finished.emit(res)
+
+
+class _GeeTasksWorker(QObject):
+    finished = pyqtSignal(str, dict)  # (action, result)
+
+    def __init__(self, runtime: GeeRuntime, action: str = "list", task_id: Optional[str] = None):
+        super().__init__()
+        self._runtime = runtime
+        self._action = str(action or "list")
+        self._task_id = task_id
+
+    def run(self) -> None:
+        res = self._runtime.manage_batch_tasks(self._action, task_id=self._task_id, auto_init=True)
+        self.finished.emit(self._action, res)
 
 
 class _GeeLlmWorker(QObject):
@@ -1295,6 +1382,13 @@ class GeeStudioWidget(QWidget):
         self._current_script_title = ""
         self._ai_history: list[dict[str, str]] = []
         self._pending_run_code: Optional[str] = None
+        self._ai_busy = False
+        self._dirty = False
+        self._suppress_dirty = False
+        self._js_banner_dismissed = False
+        self._tasks_in_flight = False
+        self._tasks_loaded_once = False
+        self._recent_local_paths: list[str] = []
 
         self._sync_script_signal.connect(self._apply_synced_script, Qt.ConnectionType.QueuedConnection)
         self._build_ui()
@@ -1304,11 +1398,11 @@ class GeeStudioWidget(QWidget):
         self._sync_script_signal.emit(str(code or ""), str(title or ""))
 
     def _apply_synced_script(self, code: str, title: str) -> None:
-        self._editor.replace_all_undoable(code)
+        self._set_editor_clean(code, undoable=True)
         self._error_bar.setVisible(False)
         self._last_error_text = ""
         if title:
-            self._set_script_title(title)
+            self._set_script_title(title, dirty=False)
         self._append_console("ok", f"Synced from Aery: {title or 'GEE script'}")
 
     # ── UI Construction ────────────────────────────────────────────────────
@@ -1318,9 +1412,9 @@ class GeeStudioWidget(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # Clean top bar: script title + AI status indicator on left, Load / Save on right
+        # Slim top bar: script title + AI status indicator (Load & Save live in HUD header)
         topbar = QFrame()
-        topbar.setFixedHeight(34)
+        topbar.setFixedHeight(22)
         topbar.setStyleSheet(
             f"QFrame {{ background:{BG_CARD}; border:none; border-bottom:1px solid {BORDER}; }}"
         )
@@ -1328,43 +1422,27 @@ class GeeStudioWidget(QWidget):
         tb_lay.setContentsMargins(8, 0, 8, 0)
         tb_lay.setSpacing(6)
 
-        self._script_title_lbl = QLabel("Untitled.py")
+        self._script_title_lbl = QPushButton("Untitled.py")
+        self._script_title_lbl.setFlat(True)
+        self._script_title_lbl.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._script_title_lbl.setToolTip("Untitled.py — Click for recent scripts")
         self._script_title_lbl.setStyleSheet(
-            f"color:{TEXT_DIM}; font-family:{FONT_MONO}; font-size:11px; font-weight:600; "
-            f"border:none; background:transparent;"
+            f"QPushButton {{ color:{TEXT_DIM}; font-family:{FONT_MONO}; font-size:9.5px; font-weight:600; "
+            f"border:none; background:transparent; text-align:left; padding:0 2px; }}"
+            f"QPushButton:hover {{ color:{ACCENT}; }}"
         )
+        self._script_title_lbl.clicked.connect(self._open_recent_scripts_menu)
         tb_lay.addWidget(self._script_title_lbl)
 
         self._ai_status_lbl = QLabel("")
-        self._ai_status_lbl.setFixedHeight(22)
+        self._ai_status_lbl.setFixedHeight(17)
         self._ai_status_lbl.setVisible(False)
         self._ai_status_lbl.setStyleSheet(
             f"color:{ACCENT}; background:{ACCENT_SOFT}; border:1px solid {ACCENT_SOFT_BORDER}; "
-            f"border-radius:6px; padding:0 7px; font-family:{FONT_MONO}; font-size:10.5px; font-weight:700;"
+            f"border-radius:5px; padding:0 6px; font-family:{FONT_MONO}; font-size:9px; font-weight:700;"
         )
         tb_lay.addWidget(self._ai_status_lbl)
         tb_lay.addStretch()
-
-        file_btn_qss = (
-            f"QPushButton {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
-            f"border-radius:6px; padding:0 9px; font-family:{FONT_SANS}; font-size:11px; font-weight:600; }}"
-            f"QPushButton:hover {{ border-color:{ACCENT}; color:{ACCENT}; background:{BG_CHIP_HOVER}; }}"
-        )
-        self._load_btn = QPushButton("Load")
-        self._load_btn.setFixedHeight(24)
-        self._load_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._load_btn.setToolTip("Load Pre-existing, Saved, or Local script (Ctrl+O)")
-        self._load_btn.setStyleSheet(file_btn_qss)
-        self._load_btn.clicked.connect(self._open_script_dialog)
-        tb_lay.addWidget(self._load_btn)
-
-        self._save_btn = QPushButton("Save")
-        self._save_btn.setFixedHeight(24)
-        self._save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._save_btn.setToolTip("Save to Saved Scripts or Local File (Ctrl+S)")
-        self._save_btn.setStyleSheet(file_btn_qss)
-        self._save_btn.clicked.connect(self._open_save_menu)
-        tb_lay.addWidget(self._save_btn)
         root.addWidget(topbar)
 
         body = QWidget()
@@ -1374,32 +1452,6 @@ class GeeStudioWidget(QWidget):
         lay = QVBoxLayout(body)
         lay.setContentsMargins(6, 6, 6, 6)
         lay.setSpacing(5)
-
-        # Improved multi-turn Ask AI prompt bar (also accepts /ndvi, /lulc, /sar, /dem, /stats, /rf)
-        ai_bar = QHBoxLayout()
-        ai_bar.setSpacing(4)
-        self._ide_ai_input = QLineEdit()
-        self._ide_ai_input.setPlaceholderText("Ask AI to write, edit, convert JS→Py, or type /ndvi, /lulc…")
-        self._ide_ai_input.setFixedHeight(28)
-        self._ide_ai_input.setStyleSheet(
-            f"QLineEdit {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:1px solid {ACCENT_SOFT_BORDER}; "
-            f"border-radius:6px; padding:0 8px; font-family:{FONT_SANS}; font-size:12px; }}"
-            f"QLineEdit:focus {{ border-color:{ACCENT}; }}"
-        )
-        self._ide_ai_input.returnPressed.connect(self._on_ide_ai_submit)
-        ai_bar.addWidget(self._ide_ai_input, 1)
-
-        self._ide_ai_btn = QPushButton("Ask AI")
-        self._ide_ai_btn.setFixedHeight(28)
-        self._ide_ai_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._ide_ai_btn.setStyleSheet(
-            f"QPushButton {{ background:{ACCENT}; color:{ACCENT_FG}; border:none; "
-            f"border-radius:6px; padding:0 10px; font-family:{FONT_SANS}; font-size:11px; font-weight:700; }}"
-            f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
-        )
-        self._ide_ai_btn.clicked.connect(self._on_ide_ai_submit)
-        ai_bar.addWidget(self._ide_ai_btn)
-        lay.addLayout(ai_bar)
 
         # Shared save/load project guard (hidden unless user runs GEE on an unsaved project)
         self._project_guard = _GeeProjectGuardBanner(on_ready=self._on_gee_project_ready)
@@ -1431,8 +1483,50 @@ class GeeStudioWidget(QWidget):
         eb_lay.addWidget(self._fix_ai_btn)
         lay.addWidget(self._error_bar)
 
-        # Code Editor over optional Ghost Preview & Console | Inspector (with ▶ Run at far right)
+        # JS → Python paste/edit auto-convert banner
+        self._js_banner = QFrame()
+        self._js_banner.setVisible(False)
+        self._js_banner.setStyleSheet(
+            "QFrame { background:#fef9ee; border:1px solid #e6cfa0; border-radius:6px; }"
+        )
+        jsb_lay = QHBoxLayout(self._js_banner)
+        jsb_lay.setContentsMargins(7, 3, 5, 3)
+        jsb_lay.setSpacing(6)
+        js_lbl = QLabel("JavaScript detected")
+        js_lbl.setStyleSheet(
+            "color:#92400e; font-size:10.5px; font-weight:700; border:none; background:transparent;"
+        )
+        jsb_lay.addWidget(js_lbl, 1)
+        self._convert_js_btn = QPushButton("Convert JS → Py")
+        self._convert_js_btn.setFixedHeight(22)
+        self._convert_js_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._convert_js_btn.setStyleSheet(
+            f"QPushButton {{ background:{ACCENT}; color:{ACCENT_FG}; border:none; "
+            f"border-radius:5px; padding:0 8px; font-family:{FONT_SANS}; font-size:10.5px; font-weight:700; }}"
+            f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
+        )
+        self._convert_js_btn.clicked.connect(self.convert_js_to_python)
+        jsb_lay.addWidget(self._convert_js_btn)
+        self._dismiss_js_btn = QPushButton("×")
+        self._dismiss_js_btn.setFixedSize(20, 20)
+        self._dismiss_js_btn.setFlat(True)
+        self._dismiss_js_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._dismiss_js_btn.setToolTip("Dismiss")
+        self._dismiss_js_btn.setStyleSheet(
+            "QPushButton { color:#92400e; border:none; background:transparent; font-size:13px; font-weight:700; padding:0; }"
+            "QPushButton:hover { color:#78350f; }"
+        )
+        self._dismiss_js_btn.clicked.connect(self._dismiss_js_banner)
+        jsb_lay.addWidget(self._dismiss_js_btn)
+        lay.addWidget(self._js_banner)
+
+        # Code Editor + scrollable AI Preview card over Console | Inspector | Tasks (with ▶ Run at far right)
         vsplit = QSplitter(Qt.Orientation.Vertical)
+
+        editor_pane = QWidget()
+        ep_lay = QVBoxLayout(editor_pane)
+        ep_lay.setContentsMargins(0, 0, 0, 0)
+        ep_lay.setSpacing(4)
 
         self._editor = _GeeCodeEditor()
         self._editor.setPlaceholderText("# Write a comment describing what to map or analyze — press Tab to accept AI suggestions…")
@@ -1443,19 +1537,91 @@ class GeeStudioWidget(QWidget):
         self._editor._update_line_number_area_width(0)
         self._editor.auto_suggest_requested.connect(self._on_auto_suggest_requested)
         self._editor.ghost_changed.connect(self._on_ghost_changed)
+        self._editor.textChanged.connect(self._on_editor_text_changed)
         self._highlighter = _PythonGeeHighlighter(self._editor.document())
-        vsplit.addWidget(self._editor)
+        ep_lay.addWidget(self._editor, 1)
 
-        # Compact read-only preview shown ONLY when multi-line ghost text sits above existing code
+        # Scrollable AI ghost preview card shown right below the editor for multi-line / overflowing suggestions
+        self._ghost_card = QFrame()
+        self._ghost_card.setObjectName("GeeGhostCard")
+        self._ghost_card.setVisible(False)
+        self._ghost_card.setStyleSheet(
+            f"QFrame#GeeGhostCard {{ background:{ACCENT_SOFT}; border:1px solid {ACCENT_SOFT_BORDER}; border-radius:6px; }}"
+        )
+        gc_lay = QVBoxLayout(self._ghost_card)
+        gc_lay.setContentsMargins(0, 0, 0, 0)
+        gc_lay.setSpacing(0)
+
+        gc_hdr = QHBoxLayout()
+        gc_hdr.setContentsMargins(6, 3, 4, 2)
+        gc_hdr.setSpacing(4)
+        self._ghost_card_title = QLabel("AI Preview")
+        self._ghost_card_title.setStyleSheet(
+            f"color:{ACCENT}; font-family:{FONT_MONO}; font-size:9.5px; font-weight:700; "
+            f"border:none; background:transparent;"
+        )
+        gc_hdr.addWidget(self._ghost_card_title)
+        gc_hdr.addStretch()
+
+        self._ghost_accept_line_btn = QPushButton("+1 Line")
+        self._ghost_accept_line_btn.setFixedHeight(20)
+        self._ghost_accept_line_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ghost_accept_line_btn.setToolTip("Accept next line (Ctrl+Right)")
+        self._ghost_accept_line_btn.setStyleSheet(
+            f"QPushButton {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:1px solid {ACCENT_SOFT_BORDER}; "
+            f"border-radius:4px; padding:0 6px; font-family:{FONT_SANS}; font-size:9.5px; font-weight:600; }}"
+            f"QPushButton:hover {{ border-color:{ACCENT}; color:{ACCENT}; }}"
+        )
+        self._ghost_accept_line_btn.clicked.connect(self._accept_ghost_line_from_ui)
+        gc_hdr.addWidget(self._ghost_accept_line_btn)
+
+        self._ghost_accept_btn = QPushButton("Accept (Tab)")
+        self._ghost_accept_btn.setFixedHeight(20)
+        self._ghost_accept_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ghost_accept_btn.setToolTip("Accept full suggestion (Tab)")
+        self._ghost_accept_btn.setStyleSheet(
+            f"QPushButton {{ background:{ACCENT}; color:{ACCENT_FG}; border:none; "
+            f"border-radius:4px; padding:0 7px; font-family:{FONT_SANS}; font-size:9.5px; font-weight:700; }}"
+            f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
+        )
+        self._ghost_accept_btn.clicked.connect(self._accept_ghost_from_ui)
+        gc_hdr.addWidget(self._ghost_accept_btn)
+
+        self._ghost_dismiss_btn = QPushButton("×")
+        self._ghost_dismiss_btn.setFixedSize(20, 20)
+        self._ghost_dismiss_btn.setFlat(True)
+        self._ghost_dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._ghost_dismiss_btn.setToolTip("Dismiss suggestion (Esc)")
+        self._ghost_dismiss_btn.setStyleSheet(
+            f"QPushButton {{ color:{TEXT_DIM}; border:none; background:transparent; font-size:13px; font-weight:700; padding:0; }}"
+            f"QPushButton:hover {{ color:{ERROR}; }}"
+        )
+        self._ghost_dismiss_btn.clicked.connect(self._dismiss_ghost_from_ui)
+        gc_hdr.addWidget(self._ghost_dismiss_btn)
+        gc_lay.addLayout(gc_hdr)
+
         self._ghost_preview = QPlainTextEdit()
         self._ghost_preview.setReadOnly(True)
-        self._ghost_preview.setVisible(False)
-        self._ghost_preview.setMaximumHeight(96)
+        self._ghost_preview.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self._ghost_preview.setMinimumHeight(72)
+        self._ghost_preview.setMaximumHeight(145)
         self._ghost_preview.setStyleSheet(
-            f"QPlainTextEdit {{ background:{ACCENT_SOFT}; color:{TEXT_DIM}; border:1px solid {ACCENT_SOFT_BORDER}; "
-            f"border-radius:6px; padding:4px 6px; font-family:{FONT_MONO}; font-size:11px; }}"
+            f"QPlainTextEdit {{ background:#f3fafb; color:{TEXT_MAIN}; border:none; "
+            f"border-top:1px solid {ACCENT_SOFT_BORDER}; border-bottom-left-radius:6px; "
+            f"border-bottom-right-radius:6px; padding:4px 6px; font-family:{FONT_MONO}; font-size:11px; }}"
+            f"QScrollBar:vertical {{ background:transparent; width:6px; margin:2px 0; }}"
+            f"QScrollBar::handle:vertical {{ background:{ACCENT_SOFT_BORDER}; border-radius:3px; min-height:18px; }}"
+            f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height:0px; }}"
+            f"QScrollBar:horizontal {{ background:transparent; height:6px; margin:0 2px; }}"
+            f"QScrollBar::handle:horizontal {{ background:{ACCENT_SOFT_BORDER}; border-radius:3px; min-width:18px; }}"
+            f"QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width:0px; }}"
         )
-        lay.addWidget(self._ghost_preview)
+        self._ghost_preview_highlighter = _PythonGeeHighlighter(self._ghost_preview.document())
+        self._ghost_preview.installEventFilter(self)
+        gc_lay.addWidget(self._ghost_preview)
+        ep_lay.addWidget(self._ghost_card)
+
+        vsplit.addWidget(editor_pane)
 
         self._bottom_tabs = QTabWidget()
         self._bottom_tabs.setMinimumHeight(96)
@@ -1528,12 +1694,60 @@ class GeeStudioWidget(QWidget):
         insp_lay.addWidget(self._inspector_out, 1)
         self._bottom_tabs.addTab(insp_wrap, "Inspector")
 
+        tasks_wrap = QWidget()
+        tasks_lay = QVBoxLayout(tasks_wrap)
+        tasks_lay.setContentsMargins(6, 5, 6, 5)
+        tasks_lay.setSpacing(4)
+        tasks_hdr = QHBoxLayout()
+        tasks_hdr.setSpacing(6)
+        self._tasks_refresh_btn = QPushButton("Refresh")
+        self._tasks_refresh_btn.setFixedHeight(24)
+        self._tasks_refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._tasks_refresh_btn.setToolTip("Load recent Google Earth Engine batch export tasks")
+        self._tasks_refresh_btn.setStyleSheet(
+            f"QPushButton {{ background:{BG_INPUT}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
+            f"border-radius:5px; padding:0 8px; font-size:11px; font-weight:600; }}"
+            f"QPushButton:hover {{ border-color:{ACCENT}; color:{ACCENT}; }}"
+        )
+        self._tasks_refresh_btn.clicked.connect(self.refresh_tasks)
+        tasks_hdr.addWidget(self._tasks_refresh_btn)
+
+        self._tasks_status_lbl = QLabel("Click Refresh to load exports.")
+        self._tasks_status_lbl.setMinimumWidth(0)
+        self._tasks_status_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self._tasks_status_lbl.setStyleSheet(
+            f"color:{TEXT_DIM}; font-family:{FONT_SANS}; font-size:10.5px; background:transparent; border:none;"
+        )
+        tasks_hdr.addWidget(self._tasks_status_lbl, 1)
+        tasks_lay.addLayout(tasks_hdr)
+
+        self._tasks_scroll = QScrollArea()
+        self._tasks_scroll.setWidgetResizable(True)
+        self._tasks_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._tasks_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._tasks_scroll.setStyleSheet(
+            f"QScrollArea {{ background:{BG_INPUT_WHITE}; border:none; }}"
+            f"QScrollBar:vertical {{ background:transparent; width:6px; margin:2px 0; }}"
+            f"QScrollBar::handle:vertical {{ background:{BORDER_STRONG}; border-radius:3px; min-height:20px; }}"
+            f"QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height:0px; }}"
+        )
+
+        self._tasks_host = QWidget()
+        self._tasks_host.setMinimumWidth(0)
+        self._tasks_host.setStyleSheet(f"background:{BG_INPUT_WHITE};")
+        self._tasks_layout = QVBoxLayout(self._tasks_host)
+        self._tasks_layout.setContentsMargins(0, 0, 0, 0)
+        self._tasks_layout.setSpacing(4)
+        self._tasks_layout.addStretch()
+        self._tasks_scroll.setWidget(self._tasks_host)
+        tasks_lay.addWidget(self._tasks_scroll, 1)
+
+        self._bottom_tabs.addTab(tasks_wrap, "Tasks")
+        self._bottom_tabs.currentChanged.connect(self._on_bottom_tab_changed)
+
         vsplit.addWidget(self._bottom_tabs)
-        vsplit.setSizes([285, 120])
-        # Keep editor + splitter above ghost preview? Move preview cleanly between splitter and tabs via re-insert
-        lay.removeWidget(self._ghost_preview)
+        vsplit.setSizes([265, 140])
         lay.addWidget(vsplit, 1)
-        lay.insertWidget(lay.indexOf(vsplit) + 1, self._ghost_preview)
 
         QShortcut(QKeySequence("Ctrl+Return"), body).activated.connect(self.run_editor_script)
         QShortcut(QKeySequence("Ctrl+S"), body).activated.connect(self._open_save_menu)
@@ -1550,16 +1764,74 @@ class GeeStudioWidget(QWidget):
         """Retained for callers in hud_capsule/plugin (top-right pill removed)."""
         return
 
-    def _set_script_title(self, title: str) -> None:
+    def _update_script_title_label(self) -> None:
+        base = self._current_script_title or "Untitled.py"
+        short = base if len(base) <= 26 else base[:23] + "…"
+        self._script_title_lbl.setText(f"{short} •" if self._dirty else short)
+        suffix = " (unsaved)" if self._dirty else ""
+        self._script_title_lbl.setToolTip(f"{base}{suffix} — Click for recent scripts")
+
+    def _set_script_title(self, title: str, *, dirty: Optional[bool] = None) -> None:
         clean = (title or "").strip() or "Untitled.py"
         self._current_script_title = "" if clean == "Untitled.py" else clean
-        short = clean if len(clean) <= 28 else clean[:25] + "…"
-        self._script_title_lbl.setText(short)
-        self._script_title_lbl.setToolTip(clean)
+        if dirty is not None:
+            self._dirty = bool(dirty)
+        self._update_script_title_label()
+
+    def _set_editor_clean(self, code: str, *, undoable: bool = True) -> None:
+        self._suppress_dirty = True
+        try:
+            if undoable:
+                self._editor.replace_all_undoable(code)
+            else:
+                self._editor.setPlainTextSilent(code)
+        finally:
+            self._suppress_dirty = False
+        self._dirty = False
+        self._js_banner_dismissed = False
+        self._update_script_title_label()
+        self._check_js_banner()
+
+    def _record_recent_local_path(self, path: str) -> None:
+        p = str(path or "").strip()
+        if not p:
+            return
+        self._recent_local_paths = [p] + [x for x in self._recent_local_paths if x != p]
+        self._recent_local_paths = self._recent_local_paths[:5]
+
+    def _on_editor_text_changed(self) -> None:
+        if not self._suppress_dirty:
+            has_text = bool(self._editor.toPlainText())
+            new_dirty = has_text or bool(self._current_script_title)
+            if new_dirty != self._dirty:
+                self._dirty = new_dirty
+                self._update_script_title_label()
+        self._check_js_banner()
+
+    def _check_js_banner(self) -> None:
+        is_js = looks_like_gee_javascript(self._editor.toPlainText())
+        if not is_js:
+            self._js_banner_dismissed = False
+            self._js_banner.setVisible(False)
+            return
+        if not self._js_banner_dismissed:
+            self._js_banner.setVisible(True)
+
+    def _dismiss_js_banner(self) -> None:
+        self._js_banner_dismissed = True
+        self._js_banner.setVisible(False)
+
+    def convert_js_to_python(self) -> None:
+        self._js_banner_dismissed = False
+        self._js_banner.setVisible(False)
+        self.ask_ide_ai(
+            "Convert this Google Earth Engine JavaScript script into clean, runnable Python 3 ee code for QGIS. "
+            "Keep the exact datasets, dates, region/bounds, band math, and Map.addLayer visualization parameters. "
+            "Remove var declarations, semicolons, and JS comments."
+        )
 
     def clear_editor(self) -> None:
-        self._editor.clear_ghost_text()
-        self._editor.setPlainTextSilent("")
+        self._set_editor_clean("", undoable=False)
         self._console.clear()
         self._inspector_out.clear()
         self._error_bar.setVisible(False)
@@ -1568,9 +1840,11 @@ class GeeStudioWidget(QWidget):
         self._current_script_path = ""
         self._pending_run_code = None
         self._project_guard.setVisible(False)
-        self._set_script_title("Untitled.py")
+        self._js_banner_dismissed = False
+        self._js_banner.setVisible(False)
+        self._set_script_title("Untitled.py", dirty=False)
         self._ai_status_lbl.setVisible(False)
-        self._ghost_preview.setVisible(False)
+        self._ghost_card.setVisible(False)
 
     # ── Load / Save Library & Local Files ──────────────────────────────────
 
@@ -1579,7 +1853,8 @@ class GeeStudioWidget(QWidget):
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(self._editor.toPlainText())
             self._current_script_path = path
-            self._set_script_title(os.path.basename(path))
+            self._record_recent_local_path(path)
+            self._set_script_title(os.path.basename(path), dirty=False)
             self._append_console("ok", f"Saved script: {path}")
             return True
         except Exception as exc:
@@ -1588,7 +1863,7 @@ class GeeStudioWidget(QWidget):
 
     def save_script_to_library(self, title: str) -> dict[str, Any]:
         entry = save_script(title, self._editor.toPlainText())
-        self._set_script_title(entry["title"])
+        self._set_script_title(entry["title"], dirty=False)
         self._append_console("ok", f"Saved to library: {entry['title']}")
         return entry
 
@@ -1596,11 +1871,12 @@ class GeeStudioWidget(QWidget):
         try:
             with open(path, "r", encoding="utf-8") as fh:
                 content = fh.read()
-            self._editor.replace_all_undoable(content)
+            self._set_editor_clean(content, undoable=True)
             self._error_bar.setVisible(False)
             self._last_error_text = ""
             self._current_script_path = path
-            self._set_script_title(os.path.basename(path))
+            self._record_recent_local_path(path)
+            self._set_script_title(os.path.basename(path), dirty=False)
             self._append_console("ok", f"Loaded script: {path}")
             return True
         except Exception as exc:
@@ -1609,7 +1885,52 @@ class GeeStudioWidget(QWidget):
 
     load_script_from_path = open_script_from_path
 
-    def _open_save_menu(self) -> None:
+    def _load_saved_entry(self, entry: dict[str, Any]) -> None:
+        code = str(entry.get("code") or "")
+        title = str(entry.get("title") or "Saved Script")
+        self._current_script_path = ""
+        self._set_editor_clean(code, undoable=True)
+        self._error_bar.setVisible(False)
+        self._last_error_text = ""
+        self._set_script_title(title, dirty=False)
+        self._append_console("ok", f"Loaded script: {title}")
+
+    def build_recent_scripts_menu(self) -> QMenu:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            f"QMenu {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:1px solid {BORDER_STRONG}; "
+            f"border-radius:6px; padding:4px; font-family:{FONT_SANS}; font-size:11.5px; }}"
+            f"QMenu::item {{ padding:5px 12px; border-radius:4px; }}"
+            f"QMenu::item:selected {{ background:{ACCENT_SOFT}; color:{ACCENT}; }}"
+            f"QMenu::separator {{ height:1px; background:{BORDER}; margin:4px 6px; }}"
+        )
+        added = 0
+        for entry in (load_saved_scripts() or [])[:8]:
+            title = str(entry.get("title") or "Saved Script")
+            act = menu.addAction(title)
+            act.triggered.connect(lambda _checked=False, e=entry: self._load_saved_entry(e))
+            added += 1
+        for path in self._recent_local_paths:
+            if not os.path.exists(path):
+                continue
+            act = menu.addAction(os.path.basename(path))
+            act.setToolTip(path)
+            act.triggered.connect(lambda _checked=False, p=path: self.open_script_from_path(p))
+            added += 1
+        if added == 0:
+            empty_act = menu.addAction("No saved scripts yet")
+            empty_act.setEnabled(False)
+        menu.addSeparator()
+        browse_act = menu.addAction("Browse all scripts & recipes…")
+        browse_act.triggered.connect(self._open_script_dialog)
+        return menu
+
+    def _open_recent_scripts_menu(self) -> None:
+        menu = self.build_recent_scripts_menu()
+        pos = self._script_title_lbl.mapToGlobal(self._script_title_lbl.rect().bottomLeft())
+        menu.exec(pos)
+
+    def _open_save_menu(self, anchor: Optional[QWidget] = None) -> None:
         menu = QMenu(self)
         menu.setStyleSheet(
             f"QMenu {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:1px solid {BORDER_STRONG}; "
@@ -1619,7 +1940,12 @@ class GeeStudioWidget(QWidget):
         )
         act_lib = menu.addAction("Save to Saved Scripts…")
         act_file = menu.addAction("Save to Local File…")
-        pos = self._save_btn.mapToGlobal(self._save_btn.rect().bottomLeft())
+        target = anchor if anchor is not None else self
+        pos = (
+            target.mapToGlobal(target.rect().bottomLeft())
+            if anchor is not None
+            else self.mapToGlobal(QPoint(0, 22))
+        )
         chosen = menu.exec(pos)
         if chosen is act_lib:
             self._save_to_library_dialog()
@@ -1665,10 +1991,11 @@ class GeeStudioWidget(QWidget):
             self.open_script_from_path(dlg.selected_local_path)
             return
         if dlg.selected_code:
-            self._editor.replace_all_undoable(dlg.selected_code)
+            self._current_script_path = ""
+            self._set_editor_clean(dlg.selected_code, undoable=True)
             self._error_bar.setVisible(False)
             self._last_error_text = ""
-            self._set_script_title(dlg.selected_title)
+            self._set_script_title(dlg.selected_title, dirty=False)
             self._append_console("ok", f"Loaded script: {dlg.selected_title}")
 
     # ── AI Status & Ghost Preview ──────────────────────────────────────────
@@ -1681,10 +2008,36 @@ class GeeStudioWidget(QWidget):
             self._ai_status_lbl.clear()
             self._ai_status_lbl.setVisible(False)
 
+    def eventFilter(self, obj, event) -> bool:
+        if obj is self._ghost_preview and event.type() == QEvent.Type.KeyPress and self._editor.ghost_text():
+            key = event.key()
+            if key == Qt.Key.Key_Tab:
+                self._accept_ghost_from_ui()
+                return True
+            if key == Qt.Key.Key_Right and (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+                self._accept_ghost_line_from_ui()
+                return True
+            if key == Qt.Key.Key_Escape:
+                self._dismiss_ghost_from_ui()
+                return True
+        return super().eventFilter(obj, event)
+
+    def _accept_ghost_from_ui(self) -> None:
+        self._editor._accept_ghost_text()
+        self._editor.setFocus()
+
+    def _accept_ghost_line_from_ui(self) -> None:
+        self._editor._accept_ghost_line()
+        self._editor.setFocus()
+
+    def _dismiss_ghost_from_ui(self) -> None:
+        self._editor.clear_ghost_text()
+        self._editor.setFocus()
+
     def _on_ghost_changed(self, has_ghost: bool, line_count: int) -> None:
         if not has_ghost:
-            self._ghost_preview.setVisible(False)
-            if not self._suggest_in_flight and self._ide_ai_btn.isEnabled():
+            self._ghost_card.setVisible(False)
+            if not self._suggest_in_flight and not self._ai_busy:
                 self._set_ai_status("")
             return
         if line_count > 1:
@@ -1692,13 +2045,20 @@ class GeeStudioWidget(QWidget):
         else:
             self._set_ai_status("Tab accept · Esc")
 
-        # Show full read-only preview below editor when multi-line ghost sits above existing code
-        show_panel = line_count > 1 and not self._editor.is_cursor_at_last_block()
+        show_panel = (
+            line_count > 1
+            or not self._editor.is_cursor_at_last_block()
+            or self._editor.ghost_overflows_viewport()
+        )
         if show_panel:
+            self._ghost_card_title.setText(f"AI Preview · {line_count} line{'s' if line_count != 1 else ''}")
+            self._ghost_accept_line_btn.setVisible(line_count > 1)
             self._ghost_preview.setPlainText(self._editor.ghost_text().lstrip("\n"))
-            self._ghost_preview.setVisible(True)
+            self._ghost_preview.verticalScrollBar().setValue(0)
+            self._ghost_preview.horizontalScrollBar().setValue(0)
+            self._ghost_card.setVisible(True)
         else:
-            self._ghost_preview.setVisible(False)
+            self._ghost_card.setVisible(False)
 
     # ── IDE AI Actions (Comment-to-script + Multi-turn Edit + Fix) ─────────
 
@@ -1726,31 +2086,24 @@ class GeeStudioWidget(QWidget):
         )
         self._start_worker(worker, self._on_llm_finished)
 
-    def _on_ide_ai_submit(self) -> None:
-        prompt = self._ide_ai_input.text().strip()
-        if not prompt:
-            return
-        self._ide_ai_input.clear()
-        self.ask_ide_ai(prompt)
-
     def ask_ide_ai(self, prompt: str) -> None:
         clean = (prompt or "").strip()
         if not clean:
             return
         recipe = get_recipe_by_slash(clean)
         if recipe is not None:
-            self._editor.replace_all_undoable(recipe["code"])
+            self._current_script_path = ""
+            self._set_editor_clean(recipe["code"], undoable=True)
             self._error_bar.setVisible(False)
             self._last_error_text = ""
-            self._set_script_title(recipe["title"])
+            self._set_script_title(recipe["title"], dirty=False)
             self._ai_history.append({"role": "user", "content": clean})
             self._ai_history.append({"role": "assistant", "content": f"Loaded recipe: {recipe['title']}"})
             self._ai_history = self._ai_history[-12:]
             self._append_console("ok", f"Loaded recipe '{recipe['title']}'. Click ▶ Run to display on canvas.")
             return
 
-        self._ide_ai_btn.setEnabled(False)
-        self._ide_ai_btn.setText("…")
+        self._ai_busy = True
         self._set_ai_status("● AI editing…")
         self._append_console("info", f"AI prompt: {clean}")
         self._last_edit_prompt = clean
@@ -1769,6 +2122,7 @@ class GeeStudioWidget(QWidget):
         err = self._last_error_text.strip()
         if not err:
             return
+        self._ai_busy = True
         self._fix_ai_btn.setEnabled(False)
         self._fix_ai_btn.setText("Fixing…")
         self._set_ai_status("● AI fixing…")
@@ -1808,8 +2162,7 @@ class GeeStudioWidget(QWidget):
                 self._set_ai_status("")
             return
 
-        self._ide_ai_btn.setEnabled(True)
-        self._ide_ai_btn.setText("Ask AI")
+        self._ai_busy = False
         self._fix_ai_btn.setEnabled(True)
         self._fix_ai_btn.setText("Fix with AI")
         self._set_ai_status("")
@@ -1982,6 +2335,149 @@ class GeeStudioWidget(QWidget):
         self._bottom_tabs.setCurrentIndex(1)
         worker = _GeeInspectWorker(self.runtime, lon, lat)
         self._start_worker(worker, lambda res: self._inspector_out.setPlainText(_json.dumps(res, indent=2)))
+
+    # ── Batch Export Tasks ─────────────────────────────────────────────────
+
+    def _is_ee_session_active(self) -> bool:
+        if self.runtime._ee_override is not None:
+            return True
+        try:
+            import sys
+            ee_mod = sys.modules.get("ee")
+            if ee_mod is None:
+                return False
+            data_mod = getattr(ee_mod, "data", None)
+            return bool(getattr(data_mod, "_credentials", None))
+        except Exception:
+            return False
+
+    def _on_bottom_tab_changed(self, idx: int) -> None:
+        if idx == 2 and not self._tasks_loaded_once and not self._tasks_in_flight:
+            if self._is_ee_session_active():
+                self.refresh_tasks()
+
+    def refresh_tasks(self) -> None:
+        if self._tasks_in_flight:
+            return
+        self._tasks_in_flight = True
+        self._tasks_refresh_btn.setEnabled(False)
+        self._tasks_status_lbl.setText("Loading tasks…")
+        worker = _GeeTasksWorker(self.runtime, action="list")
+        self._start_worker(worker, self._on_tasks_finished)
+
+    def cancel_task(self, task_id: str) -> None:
+        tid = str(task_id or "").strip()
+        if not tid or self._tasks_in_flight:
+            return
+        self._tasks_in_flight = True
+        self._tasks_refresh_btn.setEnabled(False)
+        self._tasks_status_lbl.setText(f"Cancelling {tid}…")
+        worker = _GeeTasksWorker(self.runtime, action="cancel", task_id=tid)
+        self._start_worker(worker, self._on_tasks_finished)
+
+    def _on_tasks_finished(self, action: str, res: dict[str, Any]) -> None:
+        self._tasks_in_flight = False
+        self._tasks_refresh_btn.setEnabled(True)
+        if action == "cancel":
+            if res.get("ok"):
+                self._append_console("ok", str(res.get("message") or "Task cancelled."))
+                self.refresh_tasks()
+            else:
+                err = str(res.get("error") or "Failed to cancel task.")
+                self._tasks_status_lbl.setText(err)
+                self._append_console("error", err)
+            return
+        self._tasks_loaded_once = True
+        self._render_tasks(res)
+
+    def _render_tasks(self, res: dict[str, Any]) -> None:
+        while self._tasks_layout.count() > 0:
+            item = self._tasks_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+        if not res.get("ok"):
+            err = str(res.get("error") or "Could not load tasks.")
+            self._tasks_status_lbl.setText(err)
+            self._tasks_layout.addStretch()
+            return
+
+        tasks = list(res.get("tasks") or [])
+        if not tasks:
+            self._tasks_status_lbl.setText("No Earth Engine export tasks found.")
+            self._tasks_layout.addStretch()
+            return
+
+        active_states = {"READY", "RUNNING", "SUBMITTED", "UNSUBMITTED"}
+        badge_styles = {
+            "RUNNING": (ACCENT_SOFT, ACCENT, ACCENT_SOFT_BORDER),
+            "READY": ("#fef3c7", "#92400e", "#fcd34d"),
+            "SUBMITTED": ("#fef3c7", "#92400e", "#fcd34d"),
+            "UNSUBMITTED": ("#fef3c7", "#92400e", "#fcd34d"),
+            "COMPLETED": ("#dcfce7", "#166534", "#86efac"),
+            "FAILED": (ERROR_BG, ERROR, ERROR_BORDER),
+            "CANCELLED": (BG_INPUT, TEXT_DIM, BORDER),
+            "CANCEL_REQUESTED": (BG_INPUT, TEXT_DIM, BORDER),
+        }
+
+        active_count = 0
+        for task in tasks:
+            tid = str(task.get("id") or "")
+            desc = str(task.get("description") or tid or "Untitled export")
+            state = str(task.get("state") or "UNKNOWN").upper()
+            ttype = str(task.get("task_type") or "").strip()
+            is_active = state in active_states
+            if is_active:
+                active_count += 1
+
+            row = QFrame()
+            row.setObjectName("GeeTaskRow")
+            row.setMinimumWidth(0)
+            row.setStyleSheet(
+                f"QFrame#GeeTaskRow {{ background:{BG_CARD}; border:1px solid {BORDER}; border-radius:5px; }}"
+            )
+            rl = QHBoxLayout(row)
+            rl.setContentsMargins(6, 4, 5, 4)
+            rl.setSpacing(5)
+
+            bg_c, fg_c, br_c = badge_styles.get(state, (BG_INPUT, TEXT_DIM, BORDER))
+            badge = QLabel(state[:9])
+            badge.setFixedHeight(17)
+            badge.setStyleSheet(
+                f"background:{bg_c}; color:{fg_c}; border:1px solid {br_c}; border-radius:4px; "
+                f"padding:0 5px; font-family:{FONT_MONO}; font-size:8.5px; font-weight:700;"
+            )
+            rl.addWidget(badge)
+
+            name_lbl = QLabel(desc)
+            name_lbl.setMinimumWidth(0)
+            name_lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+            tip = f"{desc} · {tid}" + (f" ({ttype})" if ttype else "")
+            name_lbl.setToolTip(tip)
+            name_lbl.setStyleSheet(
+                f"color:{TEXT_MAIN}; font-family:{FONT_SANS}; font-size:10.5px; font-weight:600; "
+                f"border:none; background:transparent;"
+            )
+            rl.addWidget(name_lbl, 1)
+
+            if is_active and tid:
+                cancel_btn = QPushButton("Cancel")
+                cancel_btn.setFixedHeight(20)
+                cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                cancel_btn.setStyleSheet(
+                    f"QPushButton {{ background:{ERROR_BG}; color:{ERROR}; border:1px solid {ERROR_BORDER}; "
+                    f"border-radius:4px; padding:0 6px; font-size:9.5px; font-weight:600; }}"
+                    f"QPushButton:hover {{ background:{ERROR}; color:#ffffff; }}"
+                )
+                cancel_btn.clicked.connect(lambda _checked=False, t=tid: self.cancel_task(t))
+                rl.addWidget(cancel_btn)
+
+            self._tasks_layout.addWidget(row)
+
+        self._tasks_layout.addStretch()
+        total = len(tasks)
+        self._tasks_status_lbl.setText(f"{total} task{'s' if total != 1 else ''} ({active_count} active)")
 
     # ── Thread Management & Cleanup ────────────────────────────────────────
 

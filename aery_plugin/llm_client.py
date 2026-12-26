@@ -753,6 +753,11 @@ class GeminiClient(LLMClientBase):
                     parts.append({"text": ""})
                 contents.append({"role": role, "parts": parts})
 
+        if not contents:
+            contents = [{"role": "user", "parts": [{"text": "Continue and summarize the results."}]}]
+        elif contents[0].get("role") != "user":
+            contents.insert(0, {"role": "user", "parts": [{"text": "Continue the current GIS task."}]})
+
         payload = {"contents": contents}
         if system_instruction:
             payload["system_instruction"] = system_instruction
@@ -1381,6 +1386,10 @@ class AntigravityClient(LLMClientBase):
         system_text = "\n".join(system_texts).strip()
 
         contents, _tool_map = self._convert_messages(messages, model=model)
+        if not contents:
+            contents = [{"role": "user", "parts": [{"text": "Continue and summarize the results."}]}]
+        elif contents[0].get("role") != "user":
+            contents.insert(0, {"role": "user", "parts": [{"text": "Continue the current GIS task."}]})
         generation_config: dict = {}
         temperature = kwargs.get("temperature")
         if temperature is not None:

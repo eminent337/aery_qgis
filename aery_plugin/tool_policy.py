@@ -76,6 +76,14 @@ CURATED_QGIS_TOOLS = frozenset({
     "search_gee_catalog",
     "export_gee_to_drive",
     "manage_gee_tasks",
+    # Wave 2 Consolidated GIS, Data, Analysis & Reporting Engines (7)
+    "project_hygiene",
+    "search_open_data",
+    "analyze_hydrology",
+    "analyze_network_access",
+    "analyze_spatial_stats",
+    "analyze_terrain_advanced",
+    "create_report_artifact",
 })
 
 # Tools that never mutate project data or execute code. In "plan" mode only
@@ -108,6 +116,7 @@ READ_ONLY_TOOLS = frozenset({
     "pan_to",
     "zoom_to_place",
     "refresh_canvas",
+    "search_open_data",
 })
 
 PERMISSION_MODES = {"default", "acceptEdits", "bypassPermissions", "plan", "dontAsk"}

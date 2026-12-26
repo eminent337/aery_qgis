@@ -842,6 +842,14 @@ def _layer_cartographic_rank(layer) -> float:
         if gtype == Qgis.GeometryType.Polygon:
             if any(k in name_low for k in ("footprint", "swath")):
                 return 2.5
+            if any(k in name_low for k in ("voronoi", "catchment", "corridor", "buffer")):
+                return 2.3
+            try:
+                from aery_plugin.gis_guards import layer_paints_fill
+                if not layer_paints_fill(layer):
+                    return 1.8
+            except Exception:
+                pass
             return 2
         return 2
 
@@ -852,7 +860,7 @@ def _layer_cartographic_rank(layer) -> float:
         basemap_words = (
             "openstreetmap", "google satellite", "google hybrid", "google maps",
             "google terrain", "esri ", "carto", "positron", "dark matter",
-            "basemap", "stamen", "opentopomap",
+            "dark gray", "light gray", "basemap", "stamen", "opentopomap",
         )
         is_basemap_name = name_low == "osm" or name_low.startswith("osm ") or any(w in name_low for w in basemap_words)
         if (prov == "wms" and "type=xyz" in src_low and not is_gee and not is_titiler) or (
@@ -927,6 +935,44 @@ def auto_order_layers(iface=None) -> list[str]:
 
     indexed = list(enumerate(children))
     desired = [node for _, node in sorted(indexed, key=_node_rank)]
+
+    # Ratio-aware stable pass: within the same polygon tier (1.8..2.5), keep smaller
+    # extent-area polygons above polygons that are >= 2.5x larger.
+    try:
+        from aery_plugin.gis_guards import layer_extent_area_deg2
+
+        def _poly_tier_area(n) -> tuple[Optional[float], Optional[float]]:
+            if not isinstance(n, QgsLayerTreeLayer):
+                return (None, None)
+            lyr = n.layer()
+            if lyr is None:
+                return (None, None)
+            rk = _layer_cartographic_rank(lyr)
+            if 1.8 <= rk <= 2.5:
+                return (rk, layer_extent_area_deg2(lyr))
+            return (None, None)
+
+        changed = True
+        guard = 0
+        max_passes = len(desired) * 2
+        while changed and guard < max_passes:
+            changed = False
+            guard += 1
+            for i in range(len(desired) - 1):
+                r_hi, a_hi = _poly_tier_area(desired[i])
+                r_lo, a_lo = _poly_tier_area(desired[i + 1])
+                if (
+                    r_hi is not None
+                    and r_hi == r_lo
+                    and a_hi is not None
+                    and a_lo is not None
+                    and a_lo > 0.0
+                    and a_hi >= a_lo * 2.5
+                ):
+                    desired[i], desired[i + 1] = desired[i + 1], desired[i]
+                    changed = True
+    except Exception:
+        pass
 
     if desired != children:
         for target_idx, node in enumerate(desired):
@@ -1131,13 +1177,14 @@ def load_cog_layer(
     probe: bool = True,
     zoom_to_layer: bool = True,
     background: bool = False,
+    extract_window_path: str = "",
+    bbox: Optional[list] = None,
 ) -> dict:
     """Load a remote Cloud-Optimized GeoTIFF (COG) directly into the QGIS map canvas.
 
-    Uses GDAL's /vsicurl/ virtual filesystem for tile streaming. When ``background=True``,
-    validates the remote COG inside a non-blocking ``QgsTask`` and mounts it on the GUI
-    thread upon completion. Default ``background=False`` keeps multi-step pipelines
-    (e.g. immediate GDAL clip) race-free.
+    Uses GDAL's /vsicurl/ virtual filesystem for tile streaming. When ``extract_window_path``
+    and ``bbox=[west, south, east, north]`` are provided, extracts a local block-aligned
+    DEFLATE TILED GeoTIFF window instead of streaming the full remote COG.
     """
     from qgis.core import Qgis, QgsApplication, QgsMessageLog, QgsProject, QgsRasterLayer, QgsTask
 
@@ -1155,6 +1202,25 @@ def load_cog_layer(
         source_uri = f"/vsicurl/{url}"
     else:
         source_uri = url
+
+    if extract_window_path and bbox and len(bbox) == 4:
+        try:
+            from osgeo import gdal
+            os.makedirs(os.path.dirname(os.path.abspath(extract_window_path)), exist_ok=True)
+            west, south, east, north = (float(v) for v in bbox)
+            gdal.Translate(
+                extract_window_path,
+                source_uri,
+                projWin=[west, north, east, south],
+                projWinSRS="EPSG:4326",
+                format="GTiff",
+                creationOptions=["COMPRESS=DEFLATE", "TILED=YES"],
+            )
+            if os.path.isfile(extract_window_path) and os.path.getsize(extract_window_path) > 0:
+                source_uri = extract_window_path
+                background = False
+        except Exception as _win_exc:
+            return {"success": False, "error": f"COG window extraction failed: {_win_exc}"}
 
     if background:
         class _CogLoadTask(QgsTask):
@@ -1801,7 +1867,7 @@ def set_layer_style(layer: str, style: str, band: int = 1,
     return result
 
 
-def multi_map_layout(layout_name: str, output_path: str,
+def multi_map_layout(layout_name: str = "", output_path: str = "",
                      paper_format: str = "A3", orientation: str = "landscape",
                      grid: str = "", panels: list = None,
                      margin_mm: float = 15,
@@ -1818,7 +1884,9 @@ def multi_map_layout(layout_name: str, output_path: str,
                      scalebar_position: str = "auto",
                      notes: str = "",
                      accent_color: str = "#19868f",
-                     iface=None) -> dict:
+                     title: str = "",
+                     iface=None,
+                     **_extra_kwargs) -> dict:
     """Create a publication-grade QGIS 4 print-layout PDF.
 
     Single-panel maps support two styles:
@@ -1876,6 +1944,8 @@ def multi_map_layout(layout_name: str, output_path: str,
     out_file = str(output_path or "").strip()
     if not out_file:
         raise ValueError("output_path is required for multi_map_layout.")
+    layout_name = str(layout_name or title or "Map Layout").strip()
+    banner_title = str(title or layout_name).strip()
     if not os.path.isabs(out_file):
         pf = proj.fileName()
         base_dir = os.path.dirname(pf) if pf else os.getcwd()
@@ -1883,6 +1953,13 @@ def multi_map_layout(layout_name: str, output_path: str,
     parent_dir = os.path.dirname(out_file)
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
+
+    # Enforce cartographic hygiene (outline boundaries, translucent Voronoi, points/lines on top)
+    try:
+        from aery_plugin.gis_guards import enforce_cartographic_layer_hygiene
+        enforce_cartographic_layer_hygiene(iface=iface)
+    except Exception:
+        pass
 
     # Remove any existing layout with the same name (QGIS 4 returns a Python list)
     for existing in list(mgr.printLayouts()):
@@ -1893,16 +1970,6 @@ def multi_map_layout(layout_name: str, output_path: str,
     layout.initializeDefaults()
     layout.setName(layout_name)
     page = layout.pageCollection().page(0)
-    page.setPageSize(
-        paper_format,
-        QgsLayoutItemPage.Orientation.Landscape
-        if str(orientation).strip().lower() == "landscape"
-        else QgsLayoutItemPage.Orientation.Portrait,
-    )
-    page_w = float(page.pageSize().width())
-    page_h = float(page.pageSize().height())
-    margin = max(6.0, float(margin_mm or 15.0))
-
     # Build ordered map of layers in layer-tree order (top -> bottom)
     tree_layers = [l for l in root.layerOrder() if l is not None and l.isValid()]
     if not tree_layers:
@@ -1912,6 +1979,40 @@ def multi_map_layout(layout_name: str, output_path: str,
         node = root.findLayer(lyr.id())
         if node is None or node.isVisible():
             visible_layers.append(lyr)
+
+    # Resolve orientation='auto' from subject extent aspect ratio
+    eff_orient = str(orientation or "landscape").strip().lower()
+    if eff_orient == "auto":
+        try:
+            from aery_plugin.layout_engine import choose_page_orientation
+            _tmp_ext = QgsRectangle()
+            for _l in visible_layers:
+                try:
+                    _src = str(_l.source() or "").lower()
+                    _prov = str(_l.providerType() or "").lower()
+                    if _prov == "wms" and "type=xyz" in _src and "earthengine.googleapis.com" not in _src:
+                        continue
+                    _le = _l.extent()
+                    if _le and not _le.isEmpty() and _le.isFinite():
+                        if _tmp_ext.isEmpty():
+                            _tmp_ext = QgsRectangle(_le)
+                        else:
+                            _tmp_ext.combineExtentWith(_le)
+                except Exception:
+                    continue
+            eff_orient = choose_page_orientation(_tmp_ext, "auto")
+        except Exception:
+            eff_orient = "landscape"
+
+    page.setPageSize(
+        paper_format,
+        QgsLayoutItemPage.Orientation.Landscape
+        if eff_orient == "landscape"
+        else QgsLayoutItemPage.Orientation.Portrait,
+    )
+    page_w = float(page.pageSize().width())
+    page_h = float(page.pageSize().height())
+    margin = max(6.0, float(margin_mm or 15.0))
 
     def _is_basemap_lyr(lyr) -> bool:
         try:
@@ -2132,6 +2233,11 @@ def multi_map_layout(layout_name: str, output_path: str,
                 leg.setResizeToContents(False)
             except Exception:
                 pass
+        try:
+            from aery_plugin.layout_engine import curate_layout_legend
+            curate_layout_legend(leg, layout, legend_layers)
+        except Exception:
+            pass
         return leg
 
     def _add_notes_card(notes_text: str, corner: str, map_x: float, map_y: float,
@@ -2281,7 +2387,7 @@ def multi_map_layout(layout_name: str, output_path: str,
     inner_w = page_w - 2 * inner_x
     header_y = nl_inset + 3.0
 
-    title_text = str(eff_panels[0].get("title") or layout_name) if n_panels == 1 else str(layout_name)
+    title_text = str(eff_panels[0].get("title") or banner_title) if n_panels == 1 else banner_title
     title_lbl = QgsLayoutItemLabel(layout)
     title_lbl.setText(title_text)
     title_lbl.setTextFormat(_make_text_format(14.5, bold=True, color_hex="#0f172a"))
@@ -2579,27 +2685,43 @@ def multi_map_layout(layout_name: str, output_path: str,
             parts = [int(p.strip()) for p in str(grid).split(",") if p.strip()]
             rows = parts[0] if parts else math.ceil(math.sqrt(n_panels))
             cols = parts[1] if len(parts) > 1 else rows
-        gap = 8.0
+        footer_h = 6.2
+        footer_y = body_bottom - footer_h
+        avail_h = (footer_y - 1.8) - body_top
+        gap = 6.0
         gpad_l = 8.0 if show_grid else 0.0
+        gpad_r = 5.0 if show_grid else 0.0
+        gpad_t = 4.5 if show_grid else 0.0
         gpad_b = 6.0 if show_grid else 0.0
         cell_w = (inner_w - gap * (cols - 1)) / cols
-        cell_h = (body_h - gap * (rows - 1)) / rows
+        cell_h = (avail_h - gap * (rows - 1)) / rows
+        panel_records = []
+        union_layers = []
+        seen_union_ids: set[str] = set()
         for idx, pdef in enumerate(eff_panels):
             row, col = idx // cols, idx % cols
             x = inner_x + col * (cell_w + gap)
             y = body_top + row * (cell_h + gap)
-            lbl_h = 6.0 if pdef.get("title") else 0.0
+            lbl_h = 5.5 if pdef.get("title") else 0.0
             if lbl_h:
                 plbl = QgsLayoutItemLabel(layout)
                 plbl.setText(str(pdef.get("title")))
-                plbl.setTextFormat(_make_text_format(9.5, bold=True, color_hex="#0f172a"))
+                plbl.setTextFormat(_make_text_format(9.2, bold=True, color_hex="#0f172a"))
                 plbl.attemptMove(QgsLayoutPoint(x, y, MM))
                 plbl.attemptResize(QgsLayoutSize(cell_w, lbl_h, MM))
                 layout.addLayoutItem(plbl)
             panel_layers = _resolve_panel_layers(pdef.get("layer_set"))
+            for lyr in panel_layers:
+                if lyr.id() not in seen_union_ids and not _is_basemap_lyr(lyr):
+                    union_layers.append(lyr)
+                    seen_union_ids.add(lyr.id())
+            mx = x + gpad_l
+            my = y + lbl_h + gpad_t
+            mw = max(20.0, cell_w - gpad_l - gpad_r)
+            mh = max(20.0, cell_h - lbl_h - gpad_t - gpad_b)
             map_itm = QgsLayoutItemMap(layout)
-            map_itm.attemptMove(QgsLayoutPoint(x + gpad_l, y + lbl_h + 1.0, MM))
-            map_itm.attemptResize(QgsLayoutSize(max(20.0, cell_w - gpad_l - 2.0), max(20.0, cell_h - lbl_h - gpad_b - 1.0), MM))
+            map_itm.attemptMove(QgsLayoutPoint(mx, my, MM))
+            map_itm.attemptResize(QgsLayoutSize(mw, mh, MM))
             map_itm.setCrs(proj_crs)
             map_itm.setLayers(panel_layers)
             map_itm.setKeepLayerSet(True)
@@ -2609,15 +2731,90 @@ def multi_map_layout(layout_name: str, output_path: str,
             map_itm.zoomToExtent(rect)
             _attach_coord_grid(map_itm)
             layout.addLayoutItem(map_itm)
-            if idx == 0:
-                sb = QgsLayoutItemScaleBar(layout)
-                _configure_scale_bar(sb, map_itm, min(60.0, cell_w * 0.45))
-                sb.attemptMove(QgsLayoutPoint(x + gpad_l + 3.0, y + cell_h - gpad_b - 11.0, MM))
-                layout.addLayoutItem(sb)
+            panel_records.append((map_itm, panel_layers, mx, my, mw, mh))
+
+        m0, _l0, mx0, my0, mw0, mh0 = panel_records[0]
+        mlast, _llast, mxl, myl, mwl, mhl = panel_records[-1]
+        if show_north_arrow:
+            na_corner = na_pos if na_pos in valid_corners else "top_right"
+            _add_north_arrow_overlay(na_corner, mx0, my0, mw0, mh0)
+        if show_scalebar:
+            sb0 = QgsLayoutItemScaleBar(layout)
+            _configure_scale_bar(sb0, m0, min(48.0, mw0 * 0.40))
+            sb0.setBoxContentSpace(1.8)
+            _style_overlay_card(sb0)
+            sb0.update()
+            _place_in_corner(sb0, sb_pos if sb_pos in valid_corners else "bottom_left", mx0, my0, mw0, mh0, inset=3.0)
+            layout.addLayoutItem(sb0)
+            if len(panel_records) == 2:
+                m1, _l1, mx1, my1, mw1, mh1 = panel_records[1]
+                sb1 = QgsLayoutItemScaleBar(layout)
+                _configure_scale_bar(sb1, m1, min(42.0, mw1 * 0.40))
+                sb1.setBoxContentSpace(1.8)
+                _style_overlay_card(sb1)
+                sb1.update()
+                _place_in_corner(sb1, "bottom_left", mx1, my1, mw1, mh1, inset=3.0)
+                layout.addLayoutItem(sb1)
+        if show_legend and union_layers:
+            leg = _build_legend(m0, union_layers, wrap_chars=24, overlay=True)
+            leg_target = panel_records[0] if leg_pos in valid_corners else panel_records[-1]
+            _place_in_corner(leg, leg_pos if leg_pos in valid_corners else "bottom_right", leg_target[2], leg_target[3], leg_target[4], leg_target[5], inset=3.0)
+            layout.addLayoutItem(leg)
+        if clean_notes:
+            n_target = panel_records[1] if len(panel_records) >= 2 else panel_records[0]
+            _add_notes_card(clean_notes, "top_left", n_target[2], n_target[3], n_target[4], n_target[5])
+
+        footer_rule = QgsLayoutItemShape(layout)
+        footer_rule.setShapeType(QgsLayoutItemShape.Shape.Rectangle)
+        footer_rule.setSymbol(QgsFillSymbol.createSimple({"color": "#cbd5e1", "outline_style": "no"}))
+        footer_rule.attemptMove(QgsLayoutPoint(inner_x, footer_y - 1.0, MM))
+        footer_rule.attemptResize(QgsLayoutSize(inner_w, 0.25, MM))
+        layout.addLayoutItem(footer_rule)
+
+        try:
+            scale_str = f"1 : {int(round(m0.scale())):,}"
+        except Exception:
+            scale_str = "N/A"
+        meta_parts = [
+            f"Overview Scale: {scale_str}",
+            f"CRS: {proj_crs.authid()}",
+            f"Source: {str(data_source or '').strip() or 'OpenStreetMap / QGIS'}",
+            f"Date: {today_str}",
+        ]
+        if str(author or "").strip():
+            meta_parts.append(f"Prepared by: {str(author).strip()}")
+        footer_lbl = QgsLayoutItemLabel(layout)
+        footer_lbl.setText("   |   ".join(meta_parts))
+        footer_lbl.setTextFormat(_make_text_format(7.0, bold=False, color_hex="#334155"))
+        footer_lbl.setVAlign(Qt.AlignmentFlag.AlignVCenter)
+        footer_lbl.attemptMove(QgsLayoutPoint(inner_x, footer_y, MM))
+        footer_lbl.attemptResize(QgsLayoutSize(inner_w, footer_h, MM))
+        layout.addLayoutItem(footer_lbl)
 
     mgr.addLayout(layout)
+    collision_adjustments = []
+    furniture = {}
+    try:
+        from aery_plugin.layout_engine import PixelSizeHold, furniture_check, resolve_overlay_collisions
+        collision_adjustments = resolve_overlay_collisions(layout)
+        furniture = furniture_check(layout)
+    except Exception:
+        PixelSizeHold = None
+    try:
+        from aery_plugin.gis_guards import assess_layout_quality
+        layout_qa = assess_layout_quality(layout, auto_clamp_offpage=True)
+    except Exception as _qa_exc:
+        layout_qa = {"status": "unknown", "warnings": [str(_qa_exc)]}
+    if collision_adjustments:
+        layout_qa["collision_adjustments"] = collision_adjustments
+    if furniture:
+        layout_qa["furniture"] = furniture
     exporter = QgsLayoutExporter(layout)
-    exported = exporter.exportToPdf(out_file, QgsLayoutExporter.PdfExportSettings())
+    if PixelSizeHold is not None:
+        with PixelSizeHold(proj, 300):
+            exported = exporter.exportToPdf(out_file, QgsLayoutExporter.PdfExportSettings())
+    else:
+        exported = exporter.exportToPdf(out_file, QgsLayoutExporter.PdfExportSettings())
     ok = exported == QgsLayoutExporter.ExportResult.Success
     n_bytes = os.path.getsize(out_file) if ok and os.path.isfile(out_file) else 0
     return {
@@ -2628,6 +2825,7 @@ def multi_map_layout(layout_name: str, output_path: str,
         "crs": proj_crs.authid(),
         "panel_count": n_panels,
         "layout_style": eff_style,
+        "layout_qa": layout_qa,
     }
 
 
@@ -2725,9 +2923,9 @@ def _build_leaflet_html(layer_files: list, basemap: str = "osm",
             '&copy; <a href="https://opentopomap.org">OpenTopoMap</a>',
         ),
         "stamen_toner": (
-            "Toner",
-            "https://tiles.stadiamaps.com/tiles/stamen_toner/{z}/{x}/{y}.png",
-            "&copy; Stadia Maps / Stamen Design",
+            "Esri Light Gray Canvas",
+            "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+            "Tiles &copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors",
         ),
     }
 
@@ -3056,8 +3254,9 @@ GEOSPATIAL_TOOLS = [
                                       "description": "Scale bar placement (default: auto)"},
                 "notes": {"type": "string", "description": "Optional multi-line key findings or methodology notes card"},
                 "accent_color": {"type": "string", "description": "Hex accent color for header rule and notes title (default: '#19868f')"},
+                "title": {"type": "string", "description": "Display title for the map header (alias for layout_name)"},
             },
-            "required": ["layout_name", "output_path"],
+            "required": ["output_path"],
         },
         "execute": multi_map_layout,
     },

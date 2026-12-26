@@ -243,38 +243,170 @@ def _apply_shadow(widget: QWidget, blur: int = 22, alpha: int = 42, y_offset: in
         pass
 
 
-def _md_to_html(text: str) -> str:
-    """Lightweight safe Markdown -> HTML renderer tuned for Aerynel's light theme."""
-    escaped = html.escape(text or "")
-    escaped = re.sub(
-        r"```[a-zA-Z0-9_-]*\n(.*?)```",
-        lambda m: (
-            f"<pre style='background:#f5f2ec;border:1px solid #d5cfc4;"
-            f"border-radius:6px;padding:6px;font-family:{FONT_MONO};font-size:10.5px;"
-            f"color:#101520;white-space:pre-wrap;margin:4px 0;'>{m.group(1)}</pre>"
-        ),
-        escaped,
-        flags=re.DOTALL,
-    )
-    escaped = re.sub(
-        r"`([^`\n]+)`",
-        lambda m: (
+_OUT_FILE_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_/.-])([A-Za-z0-9_.-]+\.(?:pdf|gpkg|tif|tiff|html|docx|csv|png|model3))\b",
+    re.IGNORECASE,
+)
+
+
+def _format_inline_md(text: str) -> str:
+    """Format inline Markdown tokens on already-HTML-escaped text."""
+    # Inline code placeholders so links/emphasis don't rewrite code contents
+    code_tokens: list[str] = []
+
+    def _stash_code(m: re.Match) -> str:
+        idx = len(code_tokens)
+        code_tokens.append(
             f"<code style='background:#eeeae2;color:{ACCENT};border:1px solid #d5cfc4;"
             f"padding:1px 4px;border-radius:4px;font-family:{FONT_MONO};font-size:10.5px;'>"
             f"{m.group(1)}</code>"
-        ),
-        escaped,
+        )
+        return f"\x00C{idx}\x00"
+
+    out = re.sub(r"`([^`\n]+)`", _stash_code, text)
+    out = re.sub(
+        r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+        lambda m: f"<a href='{m.group(2)}' style='color:{ACCENT};text-decoration:underline;'>{m.group(1)}</a>",
+        out,
     )
-    escaped = re.sub(r"\*\*([^*]+)\*\*", r"<b style='color:#101520;'>\1</b>", escaped)
-    escaped = re.sub(
-        r"(?m)^#{1,3}\s+(.+)$",
-        lambda m: f"<div style='color:{ACCENT};font-weight:700;margin:4px 0 2px 0;'>{m.group(1)}</div>",
-        escaped,
+    out = re.sub(r"\*\*([^*]+)\*\*", r"<b style='color:#101520;'>\1</b>", out)
+    out = re.sub(r"(?<!\*)\*([^*\n]+)\*(?!\*)", r"<i>\1</i>", out)
+    out = _OUT_FILE_TOKEN_RE.sub(
+        lambda m: f"<span style='color:{ACCENT};font-weight:600;'>{m.group(1)}</span>",
+        out,
     )
-    escaped = re.sub(r"(?m)^[-*]\s+(.+)$", r"• \1", escaped)
+    for idx, snippet in enumerate(code_tokens):
+        out = out.replace(f"\x00C{idx}\x00", snippet)
+    return out
+
+
+def _is_table_sep(line: str) -> bool:
+    stripped = line.strip().strip("|").strip()
+    if not stripped or "-" not in stripped:
+        return False
+    cells = [c.strip() for c in line.strip().strip("|").split("|")]
+    return all(bool(re.match(r"^:?-{2,}:?$", c)) for c in cells if c) and len(cells) >= 1
+
+
+def _render_md_table(header_line: str, sep_line: str, body_lines: list[str]) -> str:
+    def _split_row(ln: str) -> list[str]:
+        s = ln.strip()
+        if s.startswith("|"):
+            s = s[1:]
+        if s.endswith("|"):
+            s = s[:-1]
+        return [c.strip() for c in s.split("|")]
+
+    headers = _split_row(header_line)
+    seps = _split_row(sep_line)
+    rows = [_split_row(r) for r in body_lines]
+    col_count = max(len(headers), max((len(r) for r in rows), default=0))
+
+    # Determine column alignment (explicit markdown colon OR auto right-align numeric)
+    aligns: list[str] = []
+    for ci in range(col_count):
+        sep = seps[ci] if ci < len(seps) else ""
+        if sep.startswith(":") and sep.endswith(":"):
+            aligns.append("center")
+        elif sep.endswith(":"):
+            aligns.append("right")
+        else:
+            vals = [r[ci].replace(",", "").strip() for r in rows if ci < len(r) and r[ci].strip()]
+            is_num = bool(vals) and all(re.match(r"^-?\d+(?:\.\d+)?%?$", v) for v in vals)
+            aligns.append("right" if is_num else "left")
+
+    ths = "".join(
+        f"<th align='{aligns[i]}' style='padding:3px 4px;border-bottom:1.5px solid #d5cfc4;"
+        f"color:{TEXT_DIM};font-size:9.5px;font-weight:700;background:#f5f2ec;'>"
+        f"{_format_inline_md(headers[i] if i < len(headers) else '')}</th>"
+        for i in range(col_count)
+    )
+    trs = []
+    for r in rows:
+        tds = "".join(
+            f"<td align='{aligns[i]}' style='padding:2px 4px;border-bottom:1px solid #e7e2d8;"
+            f"color:{TEXT_MAIN};font-size:9.5px;'>"
+            f"{_format_inline_md(r[i] if i < len(r) else '')}</td>"
+            for i in range(col_count)
+        )
+        trs.append(f"<tr>{tds}</tr>")
+    return (
+        "<table cellspacing='0' cellpadding='0' style='width:100%;table-layout:fixed;border-collapse:collapse;"
+        "margin:5px 0;border:1px solid #e5e0d5;background:#ffffff;'>"
+        f"<thead><tr>{ths}</tr></thead><tbody>{''.join(trs)}</tbody></table>"
+    )
+
+
+def _md_to_html(text: str) -> str:
+    """Safe rich Markdown -> HTML renderer (code blocks, GFM tables, lists, links, emphasis)."""
+    escaped = html.escape(text or "")
+    code_blocks: list[str] = []
+
+    def _stash_block(m: re.Match) -> str:
+        idx = len(code_blocks)
+        code_blocks.append(
+            f"<pre style='background:#f5f2ec;border:1px solid #d5cfc4;"
+            f"border-radius:6px;padding:6px;font-family:{FONT_MONO};font-size:10.5px;"
+            f"color:#101520;white-space:pre-wrap;margin:4px 0;'>{m.group(1)}</pre>"
+        )
+        return f"\n\x00B{idx}\x00\n"
+
+    escaped = re.sub(r"```[a-zA-Z0-9_-]*\n(.*?)```", _stash_block, escaped, flags=re.DOTALL)
+
+    lines = escaped.split("\n")
+    out_parts: list[str] = []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        bmatch = re.match(r"^\x00B(\d+)\x00$", ln.strip())
+        if bmatch:
+            out_parts.append(code_blocks[int(bmatch.group(1))])
+            i += 1
+            continue
+        if (
+            "|" in ln
+            and i + 1 < len(lines)
+            and "|" in lines[i + 1]
+            and _is_table_sep(lines[i + 1])
+        ):
+            hdr_line = ln
+            sep_line = lines[i + 1]
+            i += 2
+            body_lines: list[str] = []
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                body_lines.append(lines[i])
+                i += 1
+            out_parts.append(_render_md_table(hdr_line, sep_line, body_lines))
+            continue
+        hm = re.match(r"^#{1,3}\s+(.+)$", ln)
+        if hm:
+            out_parts.append(
+                f"<div style='color:{ACCENT};font-weight:700;margin:5px 0 2px 0;'>"
+                f"{_format_inline_md(hm.group(1))}</div>"
+            )
+            i += 1
+            continue
+        bm = re.match(r"^[-*]\s+(.+)$", ln)
+        if bm:
+            out_parts.append(f"<div style='margin:1px 0 1px 6px;'>• {_format_inline_md(bm.group(1))}</div>")
+            i += 1
+            continue
+        nm = re.match(r"^(\d+)\.\s+(.+)$", ln)
+        if nm:
+            out_parts.append(
+                f"<div style='margin:1px 0 1px 4px;'><b>{nm.group(1)}.</b> {_format_inline_md(nm.group(2))}</div>"
+            )
+            i += 1
+            continue
+        if not ln.strip():
+            out_parts.append("<div style='height:5px;'></div>")
+        else:
+            out_parts.append(f"<div>{_format_inline_md(ln)}</div>")
+        i += 1
+
     return (
         f"<div style='color:{TEXT_MAIN};font-family:{FONT_SANS};font-size:12px;'>"
-        f"{escaped.replace(chr(10), '<br>')}"
+        f"{''.join(out_parts)}"
         f"</div>"
     )
 
@@ -291,6 +423,7 @@ class _AutoFitBubble(QTextBrowser):
         self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
         self.setLineWrapMode(QTextEdit.LineWrapMode.WidgetWidth)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setMinimumWidth(0)
         self.document().setDocumentMargin(0)
         self.document().documentLayout().documentSizeChanged.connect(self._sync_height)
 
@@ -299,6 +432,9 @@ class _AutoFitBubble(QTextBrowser):
         self._sync_height()
 
     def _sync_height(self, _size=None) -> None:
+        vp_w = self.viewport().width()
+        target_w = min(vp_w, CAPSULE_WIDTH - 44) if vp_w > 120 else (CAPSULE_WIDTH - 44)
+        self.document().setTextWidth(max(180, target_w))
         h = max(22, int(self.document().documentLayout().documentSize().height()) + 8)
         if self.minimumHeight() != h or self.maximumHeight() != h:
             self.setFixedHeight(h)
@@ -625,6 +761,9 @@ class _ToolPill(QFrame):
         self.tool_name = tool_name
         self._expanded = False
         self.setObjectName("AeryToolPill")
+        self.setMinimumWidth(0)
+        self.setMaximumWidth(CAPSULE_WIDTH - 22)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         self.setStyleSheet(
             f"#AeryToolPill {{ background:{BG_SURFACE}; border:1px solid {BORDER}; border-radius:8px; }}"
         )
@@ -636,11 +775,15 @@ class _ToolPill(QFrame):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(4)
 
-        self._header_btn = QPushButton(f"TOOL  {tool_name}")
+        disp_name = tool_name if len(tool_name) <= 22 else (tool_name[:21] + "…")
+        self._header_btn = QPushButton(f"TOOL  {disp_name}")
+        self._header_btn.setToolTip(tool_name)
+        self._header_btn.setMinimumWidth(0)
+        self._header_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._header_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._header_btn.setStyleSheet(
             f"QPushButton {{ background:transparent; color:{TEXT_MAIN}; border:none; "
-            f"text-align:left; font-family:{FONT_MONO}; font-size:10.5px; font-weight:700; padding:0; }}"
+            f"text-align:left; font-family:{FONT_MONO}; font-size:10px; font-weight:700; padding:0; }}"
         )
         self._header_btn.clicked.connect(self._toggle_details)
         row.addWidget(self._header_btn, 1)
@@ -655,6 +798,8 @@ class _ToolPill(QFrame):
 
         self._rationale = QLabel(rationale)
         self._rationale.setWordWrap(True)
+        self._rationale.setMinimumWidth(0)
+        self._rationale.setMaximumWidth(CAPSULE_WIDTH - 42)
         self._rationale.setStyleSheet(
             f"color:{TEXT_DIM}; font-family:{FONT_SANS}; font-size:9.5px; "
             f"background:transparent; border:none;"
@@ -664,6 +809,8 @@ class _ToolPill(QFrame):
 
         self._details = QLabel("")
         self._details.setWordWrap(True)
+        self._details.setMinimumWidth(0)
+        self._details.setMaximumWidth(CAPSULE_WIDTH - 42)
         self._details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self._details.setStyleSheet(
             f"color:{TEXT_DIM}; font-family:{FONT_MONO}; font-size:9px; "
@@ -812,6 +959,10 @@ class AeryFloatingHud(QWidget):
         self._running = False
         self._turn_count = 0
         self._last_tool_name: Optional[str] = None
+        self._turn_artifacts: list[dict[str, Any]] = []
+        self._turn_mutated = False
+        self._history_popup: Any = None
+        self._model_popup: Any = None
         self._project_guard: Optional[_ProjectGuardCard] = None
         self._pending_project_prompt: Optional[tuple[str, list[tuple[str, str]]]] = None
         self._permission_mode = "default"
@@ -946,13 +1097,13 @@ class AeryFloatingHud(QWidget):
             f"border-top-right-radius:11px; }}"
         )
         h_lay = QHBoxLayout(header)
-        h_lay.setContentsMargins(7, 0, 5, 0)
-        h_lay.setSpacing(3)
+        h_lay.setContentsMargins(6, 0, 4, 0)
+        h_lay.setSpacing(2)
 
         badge_lbl = QLabel()
-        badge_lbl.setFixedSize(20, 20)
+        badge_lbl.setFixedSize(18, 18)
         badge_lbl.setStyleSheet("background:transparent; border:none;")
-        hdr_pix = _render_logo_pixmap(20)
+        hdr_pix = _render_logo_pixmap(18)
         if not hdr_pix.isNull():
             badge_lbl.setPixmap(hdr_pix)
         else:
@@ -960,80 +1111,140 @@ class AeryFloatingHud(QWidget):
             badge_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             badge_lbl.setStyleSheet(
                 f"background:{ACCENT}; color:#ffffff; border-radius:5px; "
-                f"font-family:{FONT_MONO}; font-size:11px; font-weight:700;"
+                f"font-family:{FONT_MONO}; font-size:10px; font-weight:700;"
             )
         h_lay.addWidget(badge_lbl)
 
         self._brand_title = QLabel("AERYQGIS")
         self._brand_title.setStyleSheet(
-            f"color:{ACCENT}; font-family:{FONT_MONO}; font-size:11px; font-weight:700; "
-            f"letter-spacing:0.5px; background:transparent; border:none;"
+            f"color:{ACCENT}; font-family:{FONT_MONO}; font-size:10px; font-weight:700; "
+            f"letter-spacing:0.3px; background:transparent; border:none;"
         )
         h_lay.addWidget(self._brand_title)
-        h_lay.addStretch()
+        h_lay.addSpacing(4)
 
         self._provider_btn = QPushButton("Sign in ⌄")
+        self._provider_btn.setObjectName("AeryProviderBtn")
         self._provider_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._provider_btn.setMaximumWidth(86)
+        self._provider_btn.setFixedHeight(20)
+        self._provider_btn.setMinimumWidth(78)
+        self._provider_btn.setMaximumWidth(116)
+        self._provider_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._provider_btn.setToolTip("Switch AI provider or model")
         self._provider_btn.setStyleSheet(
             f"QPushButton {{ background:{BG_INPUT}; color:{TEXT_MAIN}; "
             f"border:1px solid {BORDER_INPUT}; border-radius:6px; "
-            f"padding:2px 5px; font-family:{FONT_MONO}; font-size:9px; font-weight:600; }}"
+            f"padding:2px 6px; font-family:{FONT_MONO}; font-size:8.5px; font-weight:600; "
+            f"text-align:center; }}"
             f"QPushButton:hover {{ background:#ffffff; border-color:{BORDER_STRONG}; }}"
         )
-        self._provider_btn.clicked.connect(self._open_settings)
-        h_lay.addWidget(self._provider_btn)
+        self._provider_btn.clicked.connect(self.open_model_switcher)
+        h_lay.addWidget(self._provider_btn, 1)
 
         self._mode_switch_btn = QPushButton("GEE")
         self._mode_switch_btn.setObjectName("AeryModeSwitchBtn")
         self._mode_switch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._mode_switch_btn.setFixedHeight(21)
-        self._mode_switch_btn.setMaximumWidth(46)
+        self._mode_switch_btn.setFixedHeight(20)
+        self._mode_switch_btn.setMaximumWidth(38)
         self._mode_switch_btn.setToolTip("Switch to Google Earth Engine Studio")
         self._mode_switch_btn.setStyleSheet(
             f"QPushButton {{ background:{ACCENT_SOFT}; color:{ACCENT}; "
             f"border:1px solid {ACCENT_SOFT_BORDER}; border-radius:6px; "
-            f"padding:2px 7px; font-family:{FONT_MONO}; font-size:9px; font-weight:700; }}"
+            f"padding:1px 5px; font-family:{FONT_MONO}; font-size:8.5px; font-weight:700; }}"
             f"QPushButton:hover {{ background:{ACCENT}; color:{ACCENT_FG}; border-color:{ACCENT}; }}"
         )
         self._mode_switch_btn.clicked.connect(self.toggle_workspace_mode)
         h_lay.addWidget(self._mode_switch_btn)
 
+        hdr_icon_qss = (
+            f"QPushButton {{ background:transparent; color:{TEXT_DIM}; border:none; "
+            f"border-radius:6px; font-size:11px; padding:0; }}"
+            f"QPushButton:hover {{ background:{BG_CHIP_HOVER}; color:{TEXT_MAIN}; }}"
+        )
+
+        self._gee_load_btn = QPushButton()
+        self._gee_load_btn.setObjectName("AeryGeeLoadBtn")
+        self._gee_load_btn.setFixedSize(22, 22)
+        self._gee_load_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gee_load_btn.setToolTip("Load script (Ctrl+O)")
+        load_icon = _load_svg_icon("icon_folder_open.svg")
+        if not load_icon.isNull():
+            self._gee_load_btn.setIcon(load_icon)
+            self._gee_load_btn.setIconSize(QSize(14, 14))
+        else:
+            self._gee_load_btn.setText("📂")
+        self._gee_load_btn.setStyleSheet(hdr_icon_qss)
+        self._gee_load_btn.clicked.connect(self._on_gee_load)
+        self._gee_load_btn.setVisible(False)
+        h_lay.addWidget(self._gee_load_btn)
+
+        self._gee_save_btn = QPushButton()
+        self._gee_save_btn.setObjectName("AeryGeeSaveBtn")
+        self._gee_save_btn.setFixedSize(22, 22)
+        self._gee_save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._gee_save_btn.setToolTip("Save script (Ctrl+S)")
+        save_icon = _load_svg_icon("icon_save.svg")
+        if not save_icon.isNull():
+            self._gee_save_btn.setIcon(save_icon)
+            self._gee_save_btn.setIconSize(QSize(14, 14))
+        else:
+            self._gee_save_btn.setText("💾")
+        self._gee_save_btn.setStyleSheet(hdr_icon_qss)
+        self._gee_save_btn.clicked.connect(self._on_gee_save)
+        self._gee_save_btn.setVisible(False)
+        h_lay.addWidget(self._gee_save_btn)
+
+        self._history_btn = QPushButton()
+        self._history_btn.setObjectName("AeryMapHistoryBtn")
+        self._history_btn.setFixedSize(22, 22)
+        self._history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._history_btn.setToolTip("Map history & chats")
+        hist_icon = _load_svg_icon("icon_history.svg")
+        if not hist_icon.isNull():
+            self._history_btn.setIcon(hist_icon)
+            self._history_btn.setIconSize(QSize(14, 14))
+        else:
+            self._history_btn.setText("⟲")
+        self._history_btn.setStyleSheet(hdr_icon_qss)
+        self._history_btn.clicked.connect(self.open_history_popup)
+        h_lay.addWidget(self._history_btn)
+
         self._clear_btn = QPushButton()
         self._clear_btn.setObjectName("AeryClearBtn")
         self._clear_btn.setFixedSize(22, 22)
         self._clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._clear_btn.setToolTip("Clear Chat")
-        eraser_icon = _load_svg_icon("icon_eraser.svg")
-        if not eraser_icon.isNull():
-            self._clear_btn.setIcon(eraser_icon)
+        self._clear_btn.setToolTip("New chat")
+        new_chat_icon = _load_svg_icon("icon_new_chat.svg")
+        if new_chat_icon.isNull():
+            new_chat_icon = _load_svg_icon("icon_eraser.svg")
+        if not new_chat_icon.isNull():
+            self._clear_btn.setIcon(new_chat_icon)
             self._clear_btn.setIconSize(QSize(14, 14))
         else:
-            self._clear_btn.setText("↺")
-        self._clear_btn.setStyleSheet(
-            f"QPushButton {{ background:transparent; color:{TEXT_DIM}; border:none; "
-            f"border-radius:6px; font-size:12px; padding:0; }}"
-            f"QPushButton:hover {{ background:{BG_CHIP_HOVER}; color:{TEXT_MAIN}; }}"
-        )
+            self._clear_btn.setText("✎")
+        self._clear_btn.setStyleSheet(hdr_icon_qss)
         self._clear_btn.clicked.connect(self._clear_conversation)
         h_lay.addWidget(self._clear_btn)
 
-        for glyph, tip, handler in (
-            ("⚙", "AI Settings", self._open_settings),
-            ("×", "Close", self.collapse),
-        ):
-            btn = QPushButton(glyph)
-            btn.setFixedSize(21, 21)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setToolTip(tip)
-            btn.setStyleSheet(
+        self._settings_btn = QPushButton()
+        self._settings_btn.setObjectName("AerySettingsBtn")
+        self._settings_btn.setFixedSize(22, 22)
+        self._settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._settings_btn.setToolTip("AI Settings")
+        settings_icon = _load_svg_icon("icon_settings.svg")
+        if not settings_icon.isNull():
+            self._settings_btn.setIcon(settings_icon)
+            self._settings_btn.setIconSize(QSize(15, 15))
+            self._settings_btn.setStyleSheet(hdr_icon_qss)
+        else:
+            self._settings_btn.setText("⚙")
+            self._settings_btn.setStyleSheet(
                 f"QPushButton {{ background:transparent; color:{TEXT_DIM}; border:none; "
-                f"border-radius:6px; font-size:12px; padding:0; }}"
+                f"border-radius:6px; font-size:15px; padding:0; }}"
                 f"QPushButton:hover {{ background:{BG_CHIP_HOVER}; color:{TEXT_MAIN}; }}"
             )
-            btn.clicked.connect(handler)
-            h_lay.addWidget(btn)
+        self._settings_btn.clicked.connect(self._open_settings)
+        h_lay.addWidget(self._settings_btn)
 
         card_lay.addWidget(header)
 
@@ -1056,6 +1267,8 @@ class AeryFloatingHud(QWidget):
             "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }"
         )
         self._feed_widget = QWidget()
+        self._feed_widget.setMinimumWidth(0)
+        self._feed_widget.setMaximumWidth(CAPSULE_WIDTH - 4)
         self._feed_widget.setStyleSheet("background:transparent;")
         self._feed_layout = QVBoxLayout(self._feed_widget)
         self._feed_layout.setContentsMargins(10, 10, 10, 10)
@@ -1101,11 +1314,12 @@ class AeryFloatingHud(QWidget):
         footer_lay.setSpacing(6)
 
         self._chips_wrap = QWidget()
+        self._chips_wrap.setMinimumWidth(0)
+        self._chips_wrap.setMaximumWidth(CAPSULE_WIDTH - 16)
         self._chips_wrap.setStyleSheet("background:transparent;")
-        self._chips_grid = QGridLayout(self._chips_wrap)
+        self._chips_grid = QHBoxLayout(self._chips_wrap)
         self._chips_grid.setContentsMargins(0, 0, 0, 0)
-        self._chips_grid.setHorizontalSpacing(4)
-        self._chips_grid.setVerticalSpacing(4)
+        self._chips_grid.setSpacing(4)
         self._chips_wrap.setVisible(False)
         footer_lay.addWidget(self._chips_wrap)
 
@@ -1284,20 +1498,32 @@ class AeryFloatingHud(QWidget):
             active_layer=active_layer,
             last_tool=self._last_tool_name,
         )
-        for idx, (label, prompt) in enumerate(chips[:3]):
+        visible_chips = chips[:3]
+        count = len(visible_chips)
+        if count >= 3:
+            chip_h, font_px, pad_x, radius = 21, "8.5px", "4px", "8px"
+        else:
+            chip_h, font_px, pad_x, radius = 22, "9.5px", "7px", "9px"
+        chip_qss = (
+            f"QPushButton {{ background:{BG_CHIP}; color:{TEXT_DIM}; "
+            f"border:1px solid {BORDER}; border-radius:{radius}; padding:2px {pad_x}; "
+            f"font-family:{FONT_SANS}; font-size:{font_px}; font-weight:500; }}"
+            f"QPushButton:hover {{ background:#ffffff; color:{TEXT_MAIN}; border-color:{BORDER_STRONG}; }}"
+        )
+        for label, prompt in visible_chips:
             chip = QPushButton(label.replace("&", "&&"))
-            chip.setToolTip(prompt)
+            chip.setToolTip(f"{label} — {prompt}")
+            chip.setMinimumWidth(0)
+            chip.setFixedHeight(chip_h)
+            chip.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
             chip.setCursor(Qt.CursorShape.PointingHandCursor)
-            chip.setStyleSheet(
-                f"QPushButton {{ background:{BG_CHIP}; color:{TEXT_DIM}; "
-                f"border:1px solid {BORDER}; border-radius:10px; padding:3px 8px; "
-                f"font-family:{FONT_SANS}; font-size:10.5px; font-weight:500; }}"
-                f"QPushButton:hover {{ background:#ffffff; color:{TEXT_MAIN}; border-color:{BORDER_STRONG}; }}"
-            )
+            chip.setStyleSheet(chip_qss)
             chip.clicked.connect(lambda _c=False, p=prompt: self.send_prompt(p))
-            self._chips_grid.addWidget(chip, idx // 2, idx % 2)
+            self._chips_grid.addWidget(chip, 1)
 
-        self._chips_wrap.setVisible(bool(chips) and not self._running)
+        if visible_chips:
+            self._chips_wrap.setFixedHeight(chip_h)
+        self._chips_wrap.setVisible(bool(visible_chips) and not self._running)
         if self._turn_count > 0:
             self._scroll_to_bottom_settled()
 
@@ -1350,6 +1576,17 @@ class AeryFloatingHud(QWidget):
             self._mode_switch_btn.setText("Aery")
             self._mode_switch_btn.setToolTip("Switch back to AeryQGIS Assistant")
             self._pill_input.setPlaceholderText("Ask GEE IDE AI...")
+            self._pill_input.setToolTip("Ask GEE AI to write, edit, convert JS→Py, or type /ndvi, /lulc, /sar, /dem, /stats, /rf")
+            self._history_btn.setVisible(False)
+            self._gee_load_btn.setVisible(True)
+            self._gee_save_btn.setVisible(True)
+            eraser_icon = _load_svg_icon("icon_eraser.svg")
+            if not eraser_icon.isNull():
+                self._clear_btn.setIcon(eraser_icon)
+                self._clear_btn.setIconSize(QSize(14, 14))
+            else:
+                self._clear_btn.setText("⌫")
+            self._clear_btn.setToolTip("Clear Editor")
             self._body_stack.setCurrentIndex(1)
             if self._gee_widget is not None:
                 self._gee_widget.refresh_gee_status()
@@ -1361,8 +1598,27 @@ class AeryFloatingHud(QWidget):
             self._mode_switch_btn.setText("GEE")
             self._mode_switch_btn.setToolTip("Switch to Google Earth Engine Studio")
             self._pill_input.setPlaceholderText("Ask AeryQGIS...")
+            self._pill_input.setToolTip("")
+            self._history_btn.setVisible(True)
+            self._gee_load_btn.setVisible(False)
+            self._gee_save_btn.setVisible(False)
+            new_chat_icon = _load_svg_icon("icon_new_chat.svg")
+            if new_chat_icon.isNull():
+                new_chat_icon = _load_svg_icon("icon_eraser.svg")
+            if not new_chat_icon.isNull():
+                self._clear_btn.setIcon(new_chat_icon)
+                self._clear_btn.setIconSize(QSize(14, 14))
+            self._clear_btn.setToolTip("New chat")
             self._body_stack.setCurrentIndex(0)
         self._reposition()
+
+    def _on_gee_load(self) -> None:
+        if self._gee_widget is not None:
+            self._gee_widget._open_script_dialog()
+
+    def _on_gee_save(self) -> None:
+        if self._gee_widget is not None:
+            self._gee_widget._open_save_menu(anchor=self._gee_save_btn)
 
     def toggle_workspace_mode(self) -> None:
         self.set_workspace_mode("aery" if self._workspace_mode == "gee" else "gee")
@@ -1385,6 +1641,7 @@ class AeryFloatingHud(QWidget):
             width = CAPSULE_WIDTH
 
         self._card.setFixedWidth(width)
+        self._feed_widget.setMaximumWidth(CAPSULE_WIDTH - 4)
         if self._expanded:
             ph = parent.height() if parent is not None else 700
             max_h = 540 if in_ide else MAX_CARD_HEIGHT
@@ -1412,13 +1669,41 @@ class AeryFloatingHud(QWidget):
             short = model.split("/")[-1] if "/" in model else model
             full = f"{name} · {short}" if short else name
             pill_text = short or name or "Sign in"
-            if len(pill_text) > 10:
-                pill_text = pill_text[:9] + "…"
+            if len(pill_text) > 15:
+                pill_text = pill_text[:14] + "…"
             self._provider_btn.setText(f"{pill_text} ⌄")
             self._provider_btn.setToolTip(f"Active: {full} (click to switch)")
         except Exception:
             self._provider_btn.setText("Sign in ⌄")
             self._provider_btn.setToolTip("Sign in to an AI provider")
+
+    def open_model_switcher(self) -> None:
+        """Open the inline provider & model switcher dropdown below the model pill."""
+        from aery_plugin.hud_widgets import ModelSwitcherPopup
+
+        if self._model_popup is None:
+            pop = ModelSwitcherPopup(parent=self)
+            pop.model_selected.connect(self._on_model_switched)
+            pop.open_settings_requested.connect(self._open_settings)
+            self._model_popup = pop
+        self._model_popup.refresh()
+        if self._model_popup.isVisible():
+            self._model_popup.hide()
+            return
+        pos = self._provider_btn.mapToGlobal(QPoint(0, self._provider_btn.height() + 6))
+        self._model_popup.move(pos)
+        self._model_popup.show()
+
+    def _on_model_switched(self, provider_id: str, model_id: str) -> None:
+        try:
+            from aery_plugin import oauth_helper
+            oauth_helper.set_active_provider(provider_id, model_id)
+            if self.agent is not None and hasattr(self.agent, "reinitialize"):
+                self.agent.reinitialize()
+            self.refresh_provider_label()
+            self._append_system_note(f"Switched model: {model_id}")
+        except Exception as exc:
+            self._append_bubble("error", f"Could not switch model: {exc}")
 
     def _complete_project_guard(self, project_path: str) -> None:
         """Idempotently dismiss the project guard and dispatch any queued prompt once."""
@@ -1514,7 +1799,12 @@ class AeryFloatingHud(QWidget):
         try:
             from aery_plugin.provider_settings import AerySettingsDialog
             project_dir = getattr(self.agent, "_project_dir", "") if self.agent is not None else ""
-            dlg = AerySettingsDialog(self.window(), project_dir=project_dir, initial_tab=initial_tab)
+            dlg = AerySettingsDialog(
+                self.window(),
+                project_dir=project_dir,
+                initial_tab=initial_tab,
+                agent=self.agent,
+            )
             dlg.exec()
             if self.agent is not None:
                 self.agent.reinitialize()
@@ -1534,6 +1824,111 @@ class AeryFloatingHud(QWidget):
         except Exception as exc:
             self._append_bubble("error", f"Tool registry error: {exc}")
 
+    def open_history_popup(self) -> None:
+        """Open the Map History & Chats popover anchored beneath the header button."""
+        from aery_plugin.hud_widgets import MapHistoryPopup
+
+        project_dir = getattr(self.agent, "_project_dir", "") if self.agent is not None else ""
+        if not project_dir:
+            try:
+                from qgis.core import QgsProject
+                pf = QgsProject.instance().fileName()
+                if pf:
+                    project_dir = os.path.dirname(pf)
+            except Exception:
+                project_dir = ""
+        active_sid = str(getattr(self.agent, "_session_id", "") or "")
+
+        if self._history_popup is None:
+            pop = MapHistoryPopup(project_dir=project_dir, active_session_id=active_sid, parent=self)
+            pop.restore_requested.connect(self._on_undo_checkpoint)
+            pop.checkpoint_deleted.connect(self._on_delete_checkpoint)
+            pop.save_checkpoint_requested.connect(self._on_save_checkpoint)
+            pop.session_selected.connect(self._on_resume_session)
+            pop.session_deleted.connect(self._on_delete_session)
+            self._history_popup = pop
+        else:
+            self._history_popup.set_context(project_dir=project_dir, active_session_id=active_sid)
+
+        if self._history_popup.isVisible():
+            self._history_popup.hide()
+            return
+        pos = self._history_btn.mapToGlobal(QPoint(-self._history_popup.width() + self._history_btn.width(), self._history_btn.height() + 6))
+        self._history_popup.move(pos)
+        self._history_popup.show()
+
+    def _on_save_checkpoint(self) -> None:
+        try:
+            from aery_plugin.tool_project_ops import _checkpoint_save
+            res = _checkpoint_save(label="manual snapshot")
+            self._append_system_note(f"Checkpoint saved: {res.get('label', res.get('id', 'ok'))}")
+        except Exception as exc:
+            self._append_bubble("error", f"Could not save checkpoint: {exc}")
+
+    def _on_delete_checkpoint(self, checkpoint_id: str) -> None:
+        try:
+            from aery_plugin.tool_project_ops import _checkpoint_delete
+            _checkpoint_delete(checkpoint_id)
+        except Exception as exc:
+            self._append_bubble("error", f"Could not delete checkpoint: {exc}")
+
+    def _on_undo_checkpoint(self, checkpoint_id: str = "") -> None:
+        try:
+            from aery_plugin.tool_project_ops import _checkpoint_undo
+            res = _checkpoint_undo(checkpoint_id=checkpoint_id or "")
+            if self.iface is not None and hasattr(self.iface, "mapCanvas") and self.iface.mapCanvas() is not None:
+                self.iface.mapCanvas().refresh()
+            self._append_system_note(f"Restored map checkpoint: {res.get('label', res.get('id', 'ok'))}")
+            self.refresh_contextual_chips()
+        except Exception as exc:
+            self._append_bubble("error", f"Could not restore checkpoint: {exc}")
+
+    def _on_resume_session(self, session_id: str) -> None:
+        if self.agent is None:
+            return
+        project_dir = getattr(self.agent, "_project_dir", "") or ""
+        if not project_dir:
+            return
+        try:
+            self.agent.resume_session(project_dir, session_id)
+        except Exception as exc:
+            self._append_bubble("error", f"Could not resume chat: {exc}")
+            return
+        self._rebuild_transcript_from_agent()
+
+    def _on_delete_session(self, session_id: str) -> None:
+        project_dir = getattr(self.agent, "_project_dir", "") if self.agent is not None else ""
+        if not project_dir:
+            return
+        try:
+            from aery_plugin.session import delete_session
+            delete_session(project_dir, session_id)
+            if self.agent is not None and getattr(self.agent, "_session_id", None) == session_id:
+                self._clear_conversation()
+        except Exception as exc:
+            self._append_bubble("error", f"Could not delete chat: {exc}")
+
+    def _rebuild_transcript_from_agent(self) -> None:
+        """Clear feed widgets and replay user/assistant messages from active agent session."""
+        while self._feed_layout.count() > 2:
+            item = self._feed_layout.takeAt(1)
+            w = item.widget()
+            if w is not None:
+                w.setVisible(False)
+                w.setParent(None)
+                w.deleteLater()
+        msgs = list(getattr(self.agent, "_messages", []) or [])
+        replayed = 0
+        for m in msgs:
+            role = m.get("role")
+            content = m.get("content")
+            if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+                self._append_bubble(role, content)
+                replayed += 1
+        self._empty_state.setVisible(replayed == 0)
+        self._turn_count = replayed
+        self._scroll_to_bottom_settled()
+
     def _clear_conversation(self) -> None:
         if self._workspace_mode == "gee" and self._gee_widget is not None:
             self._gee_widget.clear_editor()
@@ -1543,6 +1938,12 @@ class AeryFloatingHud(QWidget):
                 self.agent.reset()
             except Exception as exc:
                 logger.debug("hud: reset failed: %s", exc)
+            try:
+                project_dir = getattr(self.agent, "_project_dir", "") or ""
+                if project_dir and hasattr(self.agent, "start_session"):
+                    self.agent.start_session(project_dir)
+            except Exception as exc:
+                logger.debug("hud: start_session on new chat failed: %s", exc)
         while self._feed_layout.count() > 2:
             item = self._feed_layout.takeAt(1)
             w = item.widget()
@@ -1555,6 +1956,8 @@ class AeryFloatingHud(QWidget):
         self._streaming_card = None
         self._streaming_text = ""
         self._active_tools.clear()
+        self._turn_artifacts = []
+        self._turn_mutated = False
         self._turn_count = 0
         self._last_tool_name = None
         self._project_guard = None
@@ -1731,6 +2134,8 @@ class AeryFloatingHud(QWidget):
         self._streaming_card = None
         self._streaming_text = ""
         self._active_tools.clear()
+        self._turn_artifacts = []
+        self._turn_mutated = False
         self._set_running(True, status="✻ working... · AeryQGIS Agent")
 
         if self.agent is None:
@@ -1748,23 +2153,31 @@ class AeryFloatingHud(QWidget):
 
     # ── Transcript Rendering ───────────────────────────────────────────────
 
-    def _insert_feed_widget(self, widget: QWidget) -> None:
+    def _insert_feed_widget(self, widget: QWidget, force: bool = True) -> None:
         self._feed_layout.insertWidget(self._feed_layout.count() - 1, widget)
-        self._scroll_to_bottom_settled()
+        self._scroll_to_bottom_settled(force=force)
 
-    def _scroll_to_bottom(self) -> None:
+    def _is_near_bottom(self) -> bool:
+        sb = self._scroll.verticalScrollBar()
+        return (sb.maximum() - sb.value()) <= 48
+
+    def _scroll_to_bottom(self, force: bool = True) -> None:
+        if not force and not self._is_near_bottom():
+            return
         self._feed_layout.activate()
         self._feed_widget.adjustSize()
         sb = self._scroll.verticalScrollBar()
         sb.setValue(sb.maximum())
 
-    def _scroll_to_bottom_settled(self) -> None:
-        QTimer.singleShot(0, self._scroll_to_bottom)
-        QTimer.singleShot(50, self._scroll_to_bottom)
+    def _scroll_to_bottom_settled(self, force: bool = True) -> None:
+        QTimer.singleShot(0, lambda f=force: self._scroll_to_bottom(force=f))
+        QTimer.singleShot(50, lambda f=force: self._scroll_to_bottom(force=f))
 
     def _append_system_note(self, text: str) -> None:
         lbl = QLabel(text)
         lbl.setWordWrap(True)
+        lbl.setMinimumWidth(0)
+        lbl.setMaximumWidth(CAPSULE_WIDTH - 22)
         lbl.setStyleSheet(
             f"background:{BG_BUBBLE_SYSTEM}; color:{TEXT_DIM}; border:1px solid {BORDER}; "
             f"border-radius:7px; padding:4px 8px; font-family:{FONT_MONO}; font-size:9px;"
@@ -1774,6 +2187,8 @@ class AeryFloatingHud(QWidget):
     def _append_bubble(self, role: str, text: str) -> QTextBrowser:
         card = QFrame()
         card.setObjectName(f"AeryTurn_{role}")
+        card.setMinimumWidth(0)
+        card.setMaximumWidth(CAPSULE_WIDTH - 22)
         card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum)
         if role == "user":
             bg, border_c, label_text, label_fg = BG_BUBBLE_USER, BORDER_USER, "YOU", ACCENT
@@ -1832,7 +2247,7 @@ class AeryFloatingHud(QWidget):
         try:
             if bubble is not None and bubble.parentWidget() is not None:
                 self._fit_bubble_height(bubble)
-                self._scroll_to_bottom()
+                self._scroll_to_bottom(force=False)
         except RuntimeError:
             pass
 
@@ -1846,7 +2261,7 @@ class AeryFloatingHud(QWidget):
 
     def _fit_bubble_height(self, bubble: QTextBrowser) -> None:
         doc = bubble.document()
-        max_w = max(180, CAPSULE_WIDTH - 52)
+        max_w = max(180, CAPSULE_WIDTH - 48)
         vp_w = bubble.viewport().width()
         width = vp_w if (140 < vp_w <= max_w) else max_w
         doc.setTextWidth(width)
@@ -1931,7 +2346,7 @@ class AeryFloatingHud(QWidget):
             else:
                 self._streaming_bubble.setHtml(_md_to_html(self._streaming_text))
                 self._fit_bubble_height(self._streaming_bubble)
-            self._scroll_to_bottom()
+            self._scroll_to_bottom(force=False)
         elif etype == "tool_start":
             name = ev.get("tool", "tool")
             self._streaming_bubble = None
@@ -1939,11 +2354,22 @@ class AeryFloatingHud(QWidget):
             self._streaming_text = ""
             pill = _ToolPill(name, str(ev.get("rationale", "")))
             self._active_tools[name] = pill
-            self._insert_feed_widget(pill)
+            self._insert_feed_widget(pill, force=False)
             self._set_running(True, status=f"✻ Running {name}...")
         elif etype == "tool_done":
             name = ev.get("tool", "tool")
             self._last_tool_name = name
+            try:
+                from aery_plugin.tool_policy import READ_ONLY_TOOLS
+                if name and name not in READ_ONLY_TOOLS:
+                    self._turn_mutated = True
+            except Exception:
+                pass
+            arts = ev.get("artifacts")
+            if isinstance(arts, list):
+                for a in arts:
+                    if isinstance(a, dict):
+                        self._turn_artifacts.append(a)
             pill = self._active_tools.pop(name, None)
             if pill is not None:
                 pill.set_done(str(ev.get("result", "")))
@@ -1979,6 +2405,21 @@ class AeryFloatingHud(QWidget):
         self._set_running(False)
         if reply and self._streaming_bubble is None and not self._streaming_text:
             self._append_bubble("assistant", reply)
+        if self._streaming_card is not None and (self._turn_artifacts or self._turn_mutated):
+            try:
+                from aery_plugin.hud_widgets import ResultArtifactsTray
+                tray = ResultArtifactsTray(
+                    artifacts=list(self._turn_artifacts),
+                    show_undo=bool(self._turn_mutated),
+                    iface=self.iface,
+                    on_undo=self._on_undo_checkpoint,
+                    parent=self._streaming_card,
+                )
+                self._streaming_card.layout().addWidget(tray)
+            except Exception as exc:
+                logger.debug("hud: ResultArtifactsTray failed: %s", exc)
+        self._turn_artifacts = []
+        self._turn_mutated = False
         self._streaming_bubble = None
         self._streaming_card = None
         self._streaming_text = ""

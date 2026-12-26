@@ -104,10 +104,20 @@ def format_compact_viewport(iface: Any) -> Optional[str]:
         cx = (west + east) / 2.0
         cy = (south + north) / 2.0
 
+        import math as _math
+        area_km2 = (
+            111.32 * (north - south)
+            * 111.32 * max(0.01, _math.cos(_math.radians(cy))) * (east - west)
+        )
+        area_str = f"{area_km2:.0f}km2" if area_km2 >= 100.0 else f"{area_km2:.1f}km2"
         parts = [
             f"center=[lat={cy:.4f}, lon={cx:.4f}]",
             f"wgs84_bbox=[{west:.4f}, {south:.4f}, {east:.4f}, {north:.4f}]",
+            f"area={area_str}",
         ]
+        if crs_auth == "EPSG:3857" and abs(cy) > 15.0:
+            distort = 1.0 / max(0.01, _math.cos(_math.radians(cy)))
+            parts.append(f"scale_distortion={distort:.2f}x")
         try:
             scale = float(canvas.scale())
             if scale > 0:
@@ -117,6 +127,157 @@ def format_compact_viewport(iface: Any) -> Optional[str]:
         if crs_auth:
             parts.append(f"crs={crs_auth}")
         return ", ".join(parts)
+    except Exception:
+        return None
+
+
+def _compact_style_summary(lyr: Any) -> str:
+    """Return a concise 1-token summary of a layer's renderer and labeling."""
+    try:
+        from qgis.core import (
+            QgsCategorizedSymbolRenderer,
+            QgsGraduatedSymbolRenderer,
+            QgsPalettedRasterRenderer,
+            QgsRasterLayer,
+            QgsSingleBandGrayRenderer,
+            QgsSingleBandPseudoColorRenderer,
+            QgsVectorLayer,
+        )
+        if isinstance(lyr, QgsVectorLayer):
+            ren = lyr.renderer()
+            if isinstance(ren, QgsGraduatedSymbolRenderer):
+                st = f"graduated:{ren.classAttribute()}({len(ren.ranges())})"
+            elif isinstance(ren, QgsCategorizedSymbolRenderer):
+                st = f"categorized:{ren.classAttribute()}({len(ren.categories())})"
+            else:
+                try:
+                    from aery_plugin.gis_guards import layer_paints_fill
+                    from qgis.core import Qgis
+                    if lyr.geometryType() == Qgis.GeometryType.Polygon and not layer_paints_fill(lyr):
+                        st = "outline"
+                    else:
+                        st = "single"
+                except Exception:
+                    st = "single"
+            try:
+                if lyr.labelsEnabled() and lyr.labeling() is not None:
+                    fn = getattr(lyr.labeling().settings(), "fieldName", "") or ""
+                    if fn:
+                        st += f"+labels:{fn[:18]}"
+            except Exception:
+                pass
+            return st
+        if isinstance(lyr, QgsRasterLayer):
+            ren = lyr.renderer()
+            if isinstance(ren, QgsPalettedRasterRenderer):
+                return f"paletted({len(ren.classes())})"
+            if isinstance(ren, QgsSingleBandPseudoColorRenderer):
+                return "pseudocolor"
+            if isinstance(ren, QgsSingleBandGrayRenderer):
+                return "gray"
+    except Exception:
+        pass
+    return ""
+
+
+def _view_offset_tag(lyr: Any, view_bbox_4326: Optional[tuple[float, float, float, float]]) -> str:
+    """If ``lyr`` lies outside ``view_bbox_4326``, return ``', out <km>km <dir>'``."""
+    if view_bbox_4326 is None:
+        return ""
+    try:
+        import math as _math
+        from aery_plugin.gis_guards import layer_extent_wgs84
+        ext = layer_extent_wgs84(lyr)
+        if ext is None:
+            return ""
+        vw, vs, ve, vn = view_bbox_4326
+        if not (ext.xMaximum() < vw or ext.xMinimum() > ve or ext.yMaximum() < vs or ext.yMinimum() > vn):
+            return ""
+        lon1, lat1 = (vw + ve) / 2.0, (vs + vn) / 2.0
+        lon2, lat2 = float(ext.center().x()), float(ext.center().y())
+        if abs(lat1) > 90 or abs(lat2) > 90:
+            return ""
+        p1, p2, dlon = _math.radians(lat1), _math.radians(lat2), _math.radians(lon2 - lon1)
+        a = _math.sin((p2 - p1) / 2.0) ** 2 + _math.cos(p1) * _math.cos(p2) * _math.sin(dlon / 2.0) ** 2
+        km = 2.0 * 6371.0088 * _math.asin(min(1.0, _math.sqrt(a)))
+        bearing = _math.degrees(_math.atan2(
+            _math.sin(dlon) * _math.cos(p2),
+            _math.cos(p1) * _math.sin(p2) - _math.sin(p1) * _math.cos(p2) * _math.cos(dlon),
+        ))
+        octants = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+        compass = octants[int(((bearing % 360.0) + 22.5) // 45.0) % 8]
+        km_str = f"{km:.1f}" if km < 10.0 else f"{km:.0f}"
+        return f", out {km_str}km {compass}"
+    except Exception:
+        return ""
+
+
+def _degree_in_projected_flag(lyr: Any) -> bool:
+    """Return True if a projected CRS layer has tiny degree-like coordinates."""
+    try:
+        crs = lyr.crs()
+        if crs is None or not crs.isValid() or crs.isGeographic():
+            return False
+        ext = lyr.extent()
+        if ext is None or ext.isEmpty() or not ext.isFinite():
+            return False
+        xmin, ymin, xmax, ymax = ext.xMinimum(), ext.yMinimum(), ext.xMaximum(), ext.yMaximum()
+        return (
+            -180.5 <= xmin <= 180.5 and -180.5 <= xmax <= 180.5
+            and -90.5 <= ymin <= 90.5 and -90.5 <= ymax <= 90.5
+            and 0.0 < (xmax - xmin) < 10.0 and 0.0 < (ymax - ymin) < 10.0
+            and (abs(xmax) > 1e-4 or abs(ymax) > 1e-4)
+        )
+    except Exception:
+        return False
+
+
+def _sample_active_attributes(lyr: Any) -> str:
+    """Return a compact 1-feature attribute sample for the active local vector layer."""
+    try:
+        from qgis.core import QgsFeatureRequest, QgsVectorLayer
+        if not isinstance(lyr, QgsVectorLayer):
+            return ""
+        if (lyr.providerType() or "").lower() in ("wfs", "oapif", "arcgisfeatureserver"):
+            return ""
+        req = QgsFeatureRequest().setLimit(1).setFlags(QgsFeatureRequest.Flag.NoGeometry)
+        feat = next(lyr.getFeatures(req), None)
+        if feat is None:
+            return ""
+        pairs = []
+        for fn in lyr.fields().names():
+            val = feat[fn]
+            if val is None or str(val) == "NULL":
+                continue
+            sv = str(val)
+            if len(sv) > 30:
+                sv = sv[:29] + "…"
+            pairs.append(f"{fn}={sv}")
+            if len(pairs) >= 6:
+                break
+        return f", sample={{{', '.join(pairs)}}}" if pairs else ""
+    except Exception:
+        return ""
+
+
+def _canvas_bbox_4326(iface: Any) -> Optional[tuple[float, float, float, float]]:
+    if iface is None:
+        return None
+    try:
+        canvas = iface.mapCanvas()
+        if canvas is None:
+            return None
+        ext = canvas.extent()
+        if ext is None or ext.isEmpty() or not ext.isFinite():
+            return None
+        src_crs = canvas.mapSettings().destinationCrs()
+        if src_crs is not None and src_crs.isValid() and src_crs.authid() != "EPSG:4326":
+            from qgis.core import QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsProject
+            ct = QgsCoordinateTransform(src_crs, QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance())
+            ext = ct.transformBoundingBox(ext)
+        if ext.isEmpty() or not ext.isFinite():
+            return None
+        return (float(ext.xMinimum()), float(ext.yMinimum()), float(ext.xMaximum()), float(ext.yMaximum()))
     except Exception:
         return None
 
@@ -142,22 +303,48 @@ def format_compact_layers(max_layers: int = 25, iface: Any = None) -> str:
             except Exception:
                 active_id = None
 
+        view_bbox = _canvas_bbox_4326(iface)
         root = project.layerTreeRoot()
         lines: list[str] = [header] if header else []
         for lyr in layers[:max_layers]:
             try:
                 node = root.findLayer(lyr.id()) if root is not None else None
-                vis = "visible" if (node is None or node.isVisible()) else "hidden"
-                active_tag = ", ACTIVE" if (active_id is not None and lyr.id() == active_id) else ""
+                is_vis = (node is None or node.isVisible())
+                vis = "visible" if is_vis else "hidden"
+                hidden_tag = ""
+                if is_vis and root is not None:
+                    try:
+                        from aery_plugin.gis_guards import layer_cover_report
+                        cov = layer_cover_report(lyr, root=root)
+                        if cov.get("hidden_by"):
+                            hidden_tag = f", HIDDEN BY {cov['hidden_by']}"
+                    except Exception:
+                        pass
+                is_active = (active_id is not None and lyr.id() == active_id)
+                active_tag = ", ACTIVE" if is_active else ""
+                style_s = _compact_style_summary(lyr)
+                # Omit default 'single'/'gray' to keep token budget lean and preserve compact format
+                style_tag = f", style={style_s}" if (style_s and style_s not in ("single", "gray")) else ""
+                view_tag = _view_offset_tag(lyr, view_bbox)
+                deg_tag = ", DEGREE_IN_PROJ" if _degree_in_projected_flag(lyr) else ""
+                sample_tag = _sample_active_attributes(lyr) if is_active else ""
                 name = lyr.name()
                 if isinstance(lyr, QgsVectorLayer):
                     geom = lyr.geometryType().name if hasattr(lyr.geometryType(), "name") else str(lyr.geometryType())
                     count = lyr.featureCount()
-                    lines.append(f"- {name} (vector/{geom}, {count} features, {vis}{active_tag})")
+                    lines.append(
+                        f"- {name} (vector/{geom}, {count} features, {vis}"
+                        f"{hidden_tag}{view_tag}{deg_tag}{style_tag}{active_tag}{sample_tag})"
+                    )
                 elif isinstance(lyr, QgsRasterLayer):
-                    lines.append(f"- {name} (raster, {lyr.width()}x{lyr.height()}, {vis}{active_tag})")
+                    lines.append(
+                        f"- {name} (raster, {lyr.width()}x{lyr.height()}, {vis}"
+                        f"{hidden_tag}{view_tag}{deg_tag}{style_tag}{active_tag})"
+                    )
                 else:
-                    lines.append(f"- {name} (layer, {vis}{active_tag})")
+                    lines.append(
+                        f"- {name} (layer, {vis}{hidden_tag}{view_tag}{deg_tag}{active_tag})"
+                    )
             except Exception:
                 continue
         if len(lines) == (1 if header else 0):

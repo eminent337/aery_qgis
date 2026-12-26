@@ -66,25 +66,49 @@ BASEMAP_REGISTRY = {
         "url": "https://a.tile.opentopomap.org/{z}/{x}/{y}.png",
         "attribution": "© OpenTopoMap (CC-BY-SA)",
     },
+    "esri-dark": {
+        "label": "Esri Dark Gray Canvas",
+        "url": "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        "attribution": "© Esri, HERE, Garmin, © OpenStreetMap contributors",
+    },
+    "esri-light": {
+        "label": "Esri Light Gray Canvas",
+        "url": "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        "attribution": "© Esri, HERE, Garmin, © OpenStreetMap contributors",
+    },
     "carto-dark": {
-        "label": "CARTO Dark Matter",
-        "url": "https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png",
-        "attribution": "© CARTO, © OpenStreetMap contributors",
+        "label": "Esri Dark Gray Canvas",
+        "url": "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}",
+        "attribution": "© Esri, HERE, Garmin, © OpenStreetMap contributors",
     },
 }
 
 
 def resolve_basemap(reference: str) -> Optional[dict]:
-    """Resolve a basemap name/id/label or HTTPS XYZ URL template."""
+    """Resolve a basemap name/id/label or HTTPS XYZ URL template (zero-key safe)."""
     target = (reference or "").strip().lower()
     if not target:
         return None
     if target.startswith("https://"):
+        # Redirect keyless Carto/Stadia tile URLs (which now return 'API KEY REQUIRED' watermarks)
+        # to zero-key Esri Dark/Light Gray Canvas.
+        if (
+            ("basemaps.cartocdn.com" in target or "tiles.stadiamaps.com" in target)
+            and "api_key=" not in target
+            and "apikey=" not in target
+        ):
+            if "dark" in target:
+                return BASEMAP_REGISTRY["esri-dark"]
+            return BASEMAP_REGISTRY["esri-light"]
         return {
             "label": reference.strip().split("/")[-1] or "Basemap",
             "url": reference.strip(),
             "attribution": "",
         }
+    if target in ("dark", "carto-dark", "dark-matter", "dark_all", "dark gray", "esri-dark-gray"):
+        return BASEMAP_REGISTRY["esri-dark"]
+    if target in ("light", "carto-light", "positron", "light_all", "light gray", "esri-light-gray"):
+        return BASEMAP_REGISTRY["esri-light"]
     if target in BASEMAP_REGISTRY:
         return BASEMAP_REGISTRY[target]
     for entry in BASEMAP_REGISTRY.values():
@@ -151,9 +175,11 @@ class ToolRegistry:
         register_gee_tools(self)
         register_pro_gis_tools(self)
         register_web_and_image_tools(self)
+        from aery_plugin.tool_wave2 import register_wave2_tools
+        register_wave2_tools(self)
         self._register_default_hooks()
 
-        # Keep only the curated 50-tool surface active.
+        # Keep only the curated 59-tool surface active.
         self._tools = {k: v for k, v in self._tools.items() if k in CURATED_QGIS_TOOLS}
         self._initialized = True
 
@@ -348,8 +374,20 @@ class ToolRegistry:
         })
         self.register({
             "name": "capture_canvas",
-            "description": "Capture the live QGIS map canvas rendering as a high-resolution base64 PNG image so you can visually inspect and verify layers and styling.",
-            "parameters": {"type": "object", "properties": {}},
+            "description": "Capture the live QGIS map canvas (or inspect a print layout / exported PDF/image with optional crop zoom) as a base64 PNG.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "enum": ["canvas", "layout", "file"], "description": "Inspection target (default 'canvas')."},
+                    "layout_name": {"type": "string", "description": "Print layout name when target='layout'."},
+                    "file_path": {"type": "string", "description": "Image/PDF path when target='file'."},
+                    "crop": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "Optional normalized [x, y, width, height] crop box in 0..1 with up to 8x zoom.",
+                    },
+                },
+            },
             "execute": self._execute_capture_canvas,
         })
         self.register({
@@ -571,6 +609,8 @@ class ToolRegistry:
                     "layer_name": {"type": "string"},
                     "output_path": {"type": "string"},
                     "driver": {"type": "string", "default": "GeoPackage"},
+                    "append": {"type": "boolean", "default": False, "description": "Set true to add/update a layer inside an existing .gpkg without overwriting other tables."},
+                    "table_name": {"type": "string", "description": "Optional GeoPackage table/layer name (defaults to layer_name)."},
                 },
                 "required": ["layer_name", "output_path"],
             },
@@ -857,31 +897,36 @@ else:
     async def _execute_load_layer_tool(self, params: dict) -> str:
         path = params["path"].strip()
         layer_name = params.get("layer_name", "")
+        crs = params.get("crs", "")
         code = f"""
 import os
 from qgis.core import QgsProject, QgsVectorLayer, QgsRasterLayer
+from aery_plugin.data_hardening import load_any_layer
 from aery_plugin.geospatial_tools import auto_order_layers, zoom_canvas_to_layer
 p = {repr(path)}
-name = {repr(layer_name)} or os.path.splitext(os.path.basename(p))[0]
-_, ext = os.path.splitext(p.lower())
-layer = QgsVectorLayer(p, name, 'ogr') if ext in ('.gpkg', '.shp', '.geojson', '.kml', '.tab', '.csv') else QgsRasterLayer(p, name, 'gdal')
-if not layer.isValid():
-    raise RuntimeError(f"Failed to load layer from '{{p}}'")
+name = {repr(layer_name)}
+crs_arg = {repr(crs)}
+loaded = load_any_layer(p, layer_name=name, crs=crs_arg)
+layer = loaded["layer"]
+ltype = loaded["type"]
+lcrs = loaded["crs"]
+crs_warnings = loaded.get("crs_warnings") or []
+extra_notes = loaded.get("notes") or []
 QgsProject.instance().addMapLayer(layer)
 auto_order_layers(iface=None)
-ltype = 'vector' if isinstance(layer, QgsVectorLayer) else 'raster'
-lcrs = layer.crs().authid() if layer.crs() and layer.crs().isValid() else ''
+_warn_suffix = f" CRS warnings: {{crs_warnings}}" if crs_warnings else ""
+_note_suffix = f" Notes: {{extra_notes}}" if extra_notes else ""
 lext = layer.extent()
 if lext and lext.isFinite() and lext.width() > 0 and lext.height() > 0:
     z = zoom_canvas_to_layer(layer, iface, padding=1.1, ensure_visible=True)
     if z.get("success"):
-        result = f"Successfully loaded '{{layer.name()}}' (type={{ltype}}, id={{layer.id()}}, crs={{lcrs}}, canvas_crs={{z.get('canvas_crs')}}, extent={{z.get('extent')}}) into QGIS."
+        result = f"Successfully loaded '{{layer.name()}}' (type={{ltype}}, id={{layer.id()}}, crs={{lcrs}}, canvas_crs={{z.get('canvas_crs')}}, extent={{z.get('extent')}}) into QGIS.{{_warn_suffix}}{{_note_suffix}}"
     else:
         iface.mapCanvas().refresh()
-        result = f"Successfully loaded '{{layer.name()}}' (type={{ltype}}, id={{layer.id()}}, crs={{lcrs}}) into QGIS. Zoom warning: {{z.get('error')}}"
+        result = f"Successfully loaded '{{layer.name()}}' (type={{ltype}}, id={{layer.id()}}, crs={{lcrs}}) into QGIS. Zoom warning: {{z.get('error')}}{{_warn_suffix}}{{_note_suffix}}"
 else:
     iface.mapCanvas().refresh()
-    result = f"Successfully loaded '{{layer.name()}}' (type={{ltype}}, id={{layer.id()}}, crs={{lcrs}}, extent=DEGENERATE) into QGIS. WARNING: extent is invalid (xmin==xmax or ymin==ymax). Clip to a known boundary before use."
+    result = f"Successfully loaded '{{layer.name()}}' (type={{ltype}}, id={{layer.id()}}, crs={{lcrs}}, extent=DEGENERATE) into QGIS. WARNING: extent is invalid (xmin==xmax or ymin==ymax). Clip to a known boundary before use.{{_warn_suffix}}{{_note_suffix}}"
 """
         return await self._execute_qgis_code({"code": code})
 
@@ -898,10 +943,24 @@ result = f"Georeferenced successfully: '{{res.get('output_path')}}' ({{res.get('
         return await self._execute_qgis_code({"code": code})
 
     async def _execute_capture_canvas(self, params: dict) -> str:
-        result = await asyncio.to_thread(self.executor.execute, "__capture_canvas__", 30)
-        if result.get("success"):
-            return result["result"]
-        raise RuntimeError(result.get("error", "Canvas capture failed"))
+        p = params or {}
+        target = str(p.get("target") or "canvas").strip().lower()
+        layout_name = str(p.get("layout_name") or "").strip()
+        file_path = str(p.get("file_path") or "").strip()
+        crop = p.get("crop")
+        if target == "canvas" and not layout_name and not file_path and not crop:
+            result = await asyncio.to_thread(self.executor.execute, "__capture_canvas__", 30)
+            if result.get("success"):
+                return result["result"]
+            raise RuntimeError(result.get("error", "Canvas capture failed"))
+        code = (
+            "import json\n"
+            "from aery_plugin.layout_engine import render_look\n"
+            f"_res = render_look(iface=iface, target={repr(target)}, layout_name={repr(layout_name)}, "
+            f"file_path={repr(file_path)}, crop={repr(crop)})\n"
+            "result = json.dumps(_res)\n"
+        )
+        return await self._execute_qgis_code({"code": code})
 
     async def _execute_zoom_to_layer(self, params: dict) -> str:
         layer_name = params["layer_name"]
@@ -1047,64 +1106,79 @@ from qgis.core import (
     QgsRasterLayer,
     QgsRectangle,
 )
+from aery_plugin.processing_hardening import suppress_datum_prompts
 proj = QgsProject.instance()
 canvas = iface.mapCanvas()
-_prev_crs = canvas.mapSettings().destinationCrs() if canvas is not None else proj.crs()
-_prev_extent = QgsRectangle(canvas.extent()) if canvas is not None else QgsRectangle()
-_had_data_layers = any(
-    "type=xyz" not in l.publicSource().lower()
-    or "earthengine.googleapis.com" in l.publicSource().lower()
-    for l in proj.mapLayers().values()
-)
-for _old in [
-    l for l in list(proj.mapLayers().values())
-    if (
-        l.name() == {repr(name)}
-        or (
-            "type=xyz" in l.publicSource().lower()
-            and "earthengine.googleapis.com" not in l.publicSource().lower()
-        )
+with suppress_datum_prompts():
+    _prev_crs = canvas.mapSettings().destinationCrs() if canvas is not None else proj.crs()
+    _prev_extent = QgsRectangle(canvas.extent()) if canvas is not None else QgsRectangle()
+    _had_data_layers = any(
+        "type=xyz" not in l.publicSource().lower()
+        or "earthengine.googleapis.com" in l.publicSource().lower()
+        for l in proj.mapLayers().values()
     )
-]:
-    proj.removeMapLayer(_old)
-uri = 'type=xyz&url={url}&zmax=19&zmin=0'
-layer = QgsRasterLayer(uri, {repr(name)}, 'wms')
-if not layer.isValid():
-    raise RuntimeError(f"Basemap layer failed to load: {{layer.error().summary()}}")
-crs3857 = QgsCoordinateReferenceSystem('EPSG:3857')
-proj.setCrs(crs3857)
-proj.addMapLayer(layer, False)
-proj.layerTreeRoot().insertLayer(-1, layer)
-_node = proj.layerTreeRoot().findLayer(layer.id())
-if _node:
-    _node.setItemVisibilityChecked(True)
-try:
-    from aery_plugin.geospatial_tools import auto_order_layers
-    auto_order_layers(iface=None)
-except Exception:
-    pass
-canvas.setRenderFlag(True)
-canvas.setDestinationCrs(crs3857)
-_keep_extent = None
-if (
-    not _prev_extent.isEmpty()
-    and _prev_extent.width() > 0
-    and _prev_extent.height() > 0
-    and _had_data_layers
-):
-    _keep_extent = _prev_extent
-    if _prev_crs.isValid() and _prev_crs != crs3857:
-        try:
-            _keep_extent = QgsCoordinateTransform(_prev_crs, crs3857, proj).transformBoundingBox(_prev_extent)
-        except Exception:
-            _keep_extent = None
-if _keep_extent is not None and not _keep_extent.isEmpty():
-    canvas.setExtent(_keep_extent)
-else:
-    canvas.setExtent(QgsRectangle(-20037508.34, -20037508.34, 20037508.34, 20037508.34))
-canvas.refreshAllLayers()
-canvas.refresh()
-result = f"Added basemap '{{layer.name()}}' (provider={{layer.providerType()}}, crs={{layer.crs().authid()}})"
+    for _old in [
+        l for l in list(proj.mapLayers().values())
+        if (
+            l.name() == {repr(name)}
+            or (
+                "type=xyz" in l.publicSource().lower()
+                and "earthengine.googleapis.com" not in l.publicSource().lower()
+            )
+        )
+    ]:
+        proj.removeMapLayer(_old)
+    uri = 'type=xyz&url={url}&zmax=19&zmin=0'
+    layer = QgsRasterLayer(uri, {repr(name)}, 'wms')
+    if not layer.isValid():
+        raise RuntimeError(f"Basemap layer failed to load: {{layer.error().summary()}}")
+    crs3857 = QgsCoordinateReferenceSystem('EPSG:3857')
+    # _keep_existing_crs: never clobber an existing valid project CRS (e.g. UTM EPSG:32630)
+    if proj.crs().isValid() and proj.crs().authid():
+        _dest_crs = proj.crs()
+    else:
+        _dest_crs = crs3857
+        proj.setCrs(_dest_crs)
+    proj.addMapLayer(layer, False)
+    proj.layerTreeRoot().insertLayer(-1, layer)
+    _node = proj.layerTreeRoot().findLayer(layer.id())
+    if _node:
+        _node.setItemVisibilityChecked(True)
+    try:
+        from aery_plugin.geospatial_tools import auto_order_layers
+        auto_order_layers(iface=None)
+    except Exception:
+        pass
+    canvas.setRenderFlag(True)
+    canvas.setDestinationCrs(_dest_crs)
+    _keep_extent = None
+    if (
+        not _prev_extent.isEmpty()
+        and _prev_extent.width() > 0
+        and _prev_extent.height() > 0
+        and _had_data_layers
+    ):
+        _keep_extent = _prev_extent
+        if _prev_crs.isValid() and _prev_crs != _dest_crs:
+            try:
+                _keep_extent = QgsCoordinateTransform(_prev_crs, _dest_crs, proj).transformBoundingBox(_prev_extent)
+            except Exception:
+                _keep_extent = None
+    if _keep_extent is not None and not _keep_extent.isEmpty():
+        canvas.setExtent(_keep_extent)
+    else:
+        _world = QgsRectangle(-20037508.34, -20037508.34, 20037508.34, 20037508.34)
+        if _dest_crs != crs3857:
+            try:
+                _world = QgsCoordinateTransform(crs3857, _dest_crs, proj).transformBoundingBox(
+                    QgsRectangle(-180.0, -85.0, 180.0, 85.0)
+                )
+            except Exception:
+                pass
+        canvas.setExtent(_world)
+    canvas.refreshAllLayers()
+    canvas.refresh()
+result = f"Added basemap '{{layer.name()}}' (provider={{layer.providerType()}}, crs={{layer.crs().authid()}}, project_crs={{proj.crs().authid()}})"
 """
         return await self._execute_qgis_code({"code": code})
 
@@ -1148,6 +1222,8 @@ result = "Visibility toggled"
     async def _execute_export_layer(self, params: dict) -> str:
         layer_name, output_path = params["layer_name"], params["output_path"]
         driver = params.get("driver", "GeoPackage")
+        append = bool(params.get("append", False))
+        table_name = str(params.get("table_name") or "").strip()
         code = f"""
 import os
 from qgis.core import QgsProject, QgsVectorFileWriter, QgsVectorLayer
@@ -1174,8 +1250,12 @@ if not isinstance(layer, QgsVectorLayer):
 opts = QgsVectorFileWriter.SaveVectorOptions()
 opts.driverName = _ogr_driver
 opts.fileEncoding = "UTF-8"
-opts.layerName = layer.name()
-opts.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteFile
+_tbl_name = str({repr(table_name)} or layer.name()).strip()
+opts.layerName = _tbl_name
+if _ogr_driver == "GPKG" and {repr(append)} and os.path.isfile(out_path):
+    opts.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+else:
+    opts.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteFile
 if _ogr_driver == "GPKG":
     # Drop any pre-existing 'fid' column so OGR/SQLite assigns fresh unique primary keys
     # (avoids UNIQUE constraint failed after native:multiparttosingleparts).
@@ -1187,7 +1267,7 @@ err, err_msg, new_file, new_layer = QgsVectorFileWriter.writeAsVectorFormatV3(
 )
 if err != QgsVectorFileWriter.WriterError.NoError:
     raise RuntimeError(f"Failed to export '{{layer.name()}}' to '{{out_path}}': {{err_msg or err}}")
-result = f"Exported to {{new_file or out_path}}"
+result = f"Exported to {{new_file or out_path}} (layer='{{_tbl_name}}')"
 """
         return await self._execute_qgis_code({"code": code})
 
@@ -1247,6 +1327,24 @@ if _order:
     ):
         resolved_hits.reverse()
         _inverted_note = " (auto-reversed bottom-to-top order so vectors stay above rasters)"
+    # Lift any point/line layers listed below an opaque filled polygon so they remain visible
+    from qgis.core import Qgis as _Qgis, QgsVectorLayer as _QgsVec
+    from aery_plugin.gis_guards import layer_cover_report, layer_paints_fill
+    def _is_opaque_polygon(_lyr):
+        return layer_paints_fill(_lyr)
+    def _is_point_or_line(_lyr):
+        return isinstance(_lyr, _QgsVec) and _lyr.geometryType() in (_Qgis.GeometryType.Point, _Qgis.GeometryType.Line)
+    _first_opq = next((idx for idx, l in enumerate(resolved_hits) if _is_opaque_polygon(l)), None)
+    if _first_opq is not None:
+        _buried_pl = [l for l in resolved_hits[_first_opq + 1:] if _is_point_or_line(l)]
+        if _buried_pl:
+            _buried_ids = {{l.id() for l in _buried_pl}}
+            resolved_hits = (
+                resolved_hits[:_first_opq]
+                + _buried_pl
+                + [l for l in resolved_hits[_first_opq:] if l.id() not in _buried_ids]
+            )
+            _inverted_note += " (lifted points/lines above opaque polygons so they stay visible)"
     pos = 0
     for hit in resolved_hits:
         node = root.findLayer(hit.id())
@@ -1298,7 +1396,20 @@ else:
 if iface is not None and hasattr(iface, 'mapCanvas') and iface.mapCanvas() is not None:
     iface.mapCanvas().refresh()
 final_names = [c.name() for c in root.children()]
-result = f"Layer order (top -> bottom): {{final_names}}{{_inverted_note}}"
+_hidden_notes = []
+try:
+    from aery_plugin.gis_guards import layer_cover_report as _lcr
+    for _cn in root.children():
+        _cl = _cn.layer() if hasattr(_cn, "layer") else None
+        if _cl is None or not _cn.isVisible():
+            continue
+        _rep = _lcr(_cl, root=root)
+        if _rep.get("hidden_by"):
+            _hidden_notes.append(f"{{_cl.name()}} (below {{_rep['hidden_by']}})")
+except Exception:
+    pass
+_hidden_suffix = f" | Hidden layers: {{', '.join(_hidden_notes)}}" if _hidden_notes else ""
+result = f"Layer order (top -> bottom): {{final_names}}{{_inverted_note}}{{_hidden_suffix}}"
 """
         return await self._execute_qgis_code({"code": code})
 
@@ -1429,25 +1540,38 @@ if _is_gdal_raster_out:
         resolved['OUTPUT'] = os.path.join(_out_dir, f"{{_slug}}_{{int(time.time() * 1000)}}.tif")
 
 res = processing.run(_alg_id, resolved)
+_alg_low = _alg_id.lower()
+_inp_obj = resolved.get('INPUT')
+_hs_src_name = _inp_obj.name() if hasattr(_inp_obj, 'name') and callable(_inp_obj.name) else str(_inp_obj or '')
+_added_rasters = []
 out = {{}}
 for k, v in res.items():
     if hasattr(v, 'id'):
         try:
             if (isinstance(v, (QgsVectorLayer, QgsRasterLayer)) or hasattr(v, 'dataProvider')) and v.isValid():
+                if _alg_low in ('gdal:hillshade', 'native:hillshade') and isinstance(v, QgsRasterLayer):
+                    v.setCustomProperty('aery/hillshade_of', _hs_src_name or 'DEM')
                 if QgsProject.instance().mapLayer(v.id()) is None:
                     QgsProject.instance().addMapLayer(v)
+                if isinstance(v, QgsRasterLayer):
+                    _added_rasters.append(v)
         except Exception:
             pass
         out[k] = v.id()
     elif isinstance(v, str) and os.path.isfile(v) and v.lower().endswith(('.tif', '.tiff', '.img', '.vrt')):
         _existing = next((l for l in QgsProject.instance().mapLayers().values() if l.source() == v), None)
         if _existing is not None:
+            if _alg_low in ('gdal:hillshade', 'native:hillshade') and isinstance(_existing, QgsRasterLayer):
+                _existing.setCustomProperty('aery/hillshade_of', _hs_src_name or 'DEM')
             out[k] = {{'path': v, 'layer_name': _existing.name(), 'layer_id': _existing.id()}}
         else:
             _lname = os.path.splitext(os.path.basename(v))[0]
             _rl = QgsRasterLayer(v, _lname, 'gdal')
             if _rl.isValid():
+                if _alg_low in ('gdal:hillshade', 'native:hillshade'):
+                    _rl.setCustomProperty('aery/hillshade_of', _hs_src_name or 'DEM')
                 QgsProject.instance().addMapLayer(_rl)
+                _added_rasters.append(_rl)
                 out[k] = {{'path': v, 'layer_name': _rl.name(), 'layer_id': _rl.id()}}
             else:
                 out[k] = v
@@ -1458,6 +1582,23 @@ try:
     auto_order_layers(iface=None)
 except Exception:
     pass
+_auto_outlined = []
+try:
+    from aery_plugin.gis_guards import outline_filled_polygons_over_raster
+    for _rl_out in _added_rasters:
+        _auto_outlined.extend(outline_filled_polygons_over_raster(_rl_out))
+except Exception:
+    pass
+_post_checks = None
+try:
+    import json as _json
+    from aery_plugin.gis_guards import verify_processing_postconditions
+    _post_checks = verify_processing_postconditions(_alg_id, resolved, res)
+    if _auto_outlined:
+        _post_checks = dict(_post_checks or {{}})
+        _post_checks['auto_outlined_polygons'] = _auto_outlined
+except Exception:
+    _post_checks = None
 try:
     if hasattr(QgsProject.instance(), 'refreshEmbeddedLayers'):
         QgsProject.instance().refreshEmbeddedLayers()
@@ -1469,6 +1610,9 @@ try:
 except Exception:
     pass
 result = f"Algorithm execution complete: {{out}}"
+if _post_checks:
+    import json as _json
+    result += f"\\nPost-run checks: {{_json.dumps(_post_checks)}}"
 """
         result = await self._execute_qgis_code({"code": code})
         try:

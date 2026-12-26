@@ -13,10 +13,18 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import webbrowser
 from typing import Any, Callable, Optional
 
 DEFAULT_GEE_CONFIG_PATH = os.path.expanduser("~/.local/share/aery_qgis/gee_config.json")
+GEE_REGISTER_URL = "https://code.earthengine.google.com/register"
+GEE_CLOUD_PROJECTS_URL = "https://console.cloud.google.com/earth-engine/configuration"
+GEE_ENABLE_API_URL_TMPL = "https://console.cloud.google.com/apis/library/earthengine.googleapis.com?project={project_id}"
+_RESOURCE_MANAGER_PROJECTS_URL = (
+    "https://cloudresourcemanager.googleapis.com/v1/projects"
+    "?filter=lifecycleState:ACTIVE&pageSize=50"
+)
 _INITIALIZED_PROJECT: Optional[str] = None
 _INITIALIZED = False
 
@@ -98,6 +106,111 @@ def get_gee_status(config_path: Optional[str] = None) -> dict[str, Any]:
     }
 
 
+def classify_gee_init_error(error_text: str, project_id: str = "") -> dict[str, str]:
+    """Classify an ``ee.Initialize`` failure into actionable guidance & URL."""
+    raw = str(error_text or "").strip()
+    low = raw.lower()
+    pid = str(project_id or "").strip()
+
+    if any(k in low for k in ("not registered", "not signed up", "registration")):
+        return {
+            "code": "not_registered",
+            "message": (
+                "This Google account/project is not registered for Earth Engine yet. "
+                "Register it in your browser, then click 'Save & Test'."
+            ),
+            "action_label": "Register for Earth Engine",
+            "action_url": GEE_REGISTER_URL,
+        }
+    if any(k in low for k in ("earthengine.googleapis.com", "has not been used", "is disabled", "not enabled")):
+        url = (
+            GEE_ENABLE_API_URL_TMPL.format(project_id=urllib.parse.quote(pid))
+            if pid
+            else GEE_CLOUD_PROJECTS_URL
+        )
+        return {
+            "code": "api_not_enabled",
+            "message": (
+                f"The Earth Engine API is not enabled for project '{pid or '(selected)'}'. "
+                "Enable it in Google Cloud Console, wait ~30s, then click 'Save & Test'."
+            ),
+            "action_label": "Enable Earth Engine API",
+            "action_url": url,
+        }
+    if pid and any(
+        k in low
+        for k in ("does not exist", "not found", "permission denied", "caller does not have permission", "invalid project")
+    ):
+        return {
+            "code": "invalid_project",
+            "message": (
+                f"Project '{pid}' was not found or your Google account does not have access to it. "
+                "Click 'Find' to pick an available project, or create/register a new one."
+            ),
+            "action_label": "Create / Register GEE Project",
+            "action_url": GEE_REGISTER_URL,
+        }
+    if not pid or any(k in low for k in ("no project", "project is required", "project id", "specify a project")):
+        return {
+            "code": "missing_project",
+            "message": (
+                "No Earth Engine Cloud Project ID is configured. "
+                "Click 'Find' to pick an existing project, or create/register a free one."
+            ),
+            "action_label": "Create / Register GEE Project",
+            "action_url": GEE_REGISTER_URL,
+        }
+    return {
+        "code": "other",
+        "message": raw or "Earth Engine initialization failed.",
+        "action_label": "Open GEE Cloud Setup",
+        "action_url": GEE_CLOUD_PROJECTS_URL,
+    }
+
+
+def list_gee_projects(timeout: int = 12) -> dict[str, Any]:
+    """List active Google Cloud Projects accessible to the signed-in Earth Engine account."""
+    try:
+        import ee.oauth
+        creds = ee.oauth.get_credentials()
+        if creds is None:
+            return {"ok": False, "projects": [], "error": "No Earth Engine OAuth credentials found."}
+        if not getattr(creds, "valid", False) or not getattr(creds, "token", None):
+            from google.auth.transport.requests import Request
+            creds.refresh(Request())
+        token = getattr(creds, "token", "") or ""
+        if not token:
+            return {"ok": False, "projects": [], "error": "Could not obtain OAuth access token."}
+
+        req = urllib.request.Request(
+            _RESOURCE_MANAGER_PROJECTS_URL,
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+        projects: list[dict[str, str]] = []
+        for item in payload.get("projects") or []:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("projectId") or "").strip()
+            if not pid:
+                continue
+            name = str(item.get("name") or pid).strip()
+            projects.append({"project_id": pid, "name": name})
+
+        def _sort_key(p: dict[str, str]) -> tuple[int, str]:
+            pl = p["project_id"].lower()
+            nl = p["name"].lower()
+            preferred = 0 if (pl.startswith("ee-") or "earth" in nl or "earthengine" in pl or "gee" in pl) else 1
+            return (preferred, pl)
+
+        projects.sort(key=_sort_key)
+        return {"ok": True, "projects": projects, "error": None}
+    except Exception as exc:
+        return {"ok": False, "projects": [], "error": str(exc)}
+
+
 def initialize_gee(
     project_id: Optional[str] = None,
     config_path: Optional[str] = None,
@@ -148,17 +261,44 @@ def initialize_gee(
             "error": None,
         }
     except Exception as exc:
+        available_projects: list[dict[str, str]] = []
+        if not pid:
+            disc = list_gee_projects()
+            if disc.get("ok") and disc.get("projects"):
+                available_projects = list(disc["projects"])
+                cand = available_projects[0]["project_id"]
+                if cand.lower().startswith("ee-") or len(available_projects) == 1:
+                    try:
+                        import ee
+                        ee.Initialize(project=cand)
+                        save_gee_project_id(cand, config_path)
+                        _INITIALIZED = True
+                        _INITIALIZED_PROJECT = cand
+                        return {
+                            "ee_installed": True,
+                            "authenticated": True,
+                            "project_id": cand,
+                            "initialized": True,
+                            "auto_selected": True,
+                            "available_projects": available_projects,
+                            "error": None,
+                        }
+                    except Exception:
+                        pass
+
         _INITIALIZED = False
         _INITIALIZED_PROJECT = None
-        hint = str(exc)
-        if "project" in hint.lower() and not pid:
-            hint += " (Set your Google Cloud Project ID in Settings → Earth Engine.)"
+        diag = classify_gee_init_error(str(exc), pid)
         return {
             "ee_installed": True,
             "authenticated": True,
             "project_id": pid,
             "initialized": False,
-            "error": hint,
+            "error": diag["message"],
+            "error_code": diag["code"],
+            "action_label": diag["action_label"],
+            "action_url": diag["action_url"],
+            **({"available_projects": available_projects} if available_projects else {}),
         }
 
 
@@ -294,10 +434,12 @@ def authenticate_gee_browser(
             st = initialize_gee(project_id=project_id, config_path=config_path)
             if st.get("initialized"):
                 if on_done:
-                    on_done(True, f"Connected to Earth Engine (project: {st.get('project_id') or 'default'}).")
+                    extra = " (auto-selected)" if st.get("auto_selected") else ""
+                    on_done(True, f"Connected to Earth Engine (project: {st.get('project_id') or 'default'}){extra}.")
             else:
                 if on_done:
-                    on_done(False, f"Signed in, but init failed: {st.get('error')}")
+                    act = st.get("action_label") or "Open GEE Cloud Setup"
+                    on_done(False, f"Signed in, but setup is needed: {st.get('error')} Click '{act}'.")
         except Exception as exc:
             if on_done:
                 on_done(False, str(exc))

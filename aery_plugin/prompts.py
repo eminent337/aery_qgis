@@ -108,15 +108,13 @@ Tool selection (prefer dedicated tools before writing code):
 - Boundaries/polygons: try `fetch_place_boundary` first; if `found_exact_boundary` is `false`, get vertices via `geocode_place`/`web_search`/`query_overpass`, draw via `draw_polygon_layer` (`dashed=True`, `replace_existing=True`), then `capture_canvas`.
 - Processing (ALL installed QGIS native/GDAL/GRASS/SAGA algorithms): verify IDs/params via `discover_qgis_algorithms`/`get_algorithm_parameters` (+`validate_algorithm_run`), then call `run_processing_algorithm` or `chain_processing_algorithms`.
 - Custom logic: use `run_qgis_code` for PyQGIS/NumPy/Pandas/GeoPandas tasks not covered above; set `result`.
-- Research: `web_search` and `web_fetch` for external facts/URLs.
+- Analysis, Data & Reports: `project_hygiene`, `search_open_data`, `analyze_hydrology`, `analyze_network_access`, `analyze_spatial_stats`, `analyze_terrain_advanced`, `create_report_artifact`.
+- Research: `web_search`, `web_fetch`.
 
-Zero-key EO & STAC tools:
-- `search_sentinel1_live_scenes` (`sentinel-1-rtc`, 2014–now; pass explicit `start_date`/`end_date` for seasonal queries).
-- `search_sentinel2_recent_scenes` (`sentinel-2-l2a`, 2015–now; `year`, `start_date`, `end_date`, `days_back`, `max_cloud_pct`).
-- `search_stac`, `load_cog_layer`, `compute_satellite_swath_footprint` (62 EO/SAR satellites), `convert_geodetic_height` (`h = H + N`). Prefer `aoi_layer` over manual `bbox`.
-- Quote real provenance (`scene_id`, date, orbit/cloud %); call `capture_canvas` after mapping.
+Zero-key EO/STAC:
+- `search_sentinel1_live_scenes` (S1 RTC 2014–now), `search_sentinel2_recent_scenes` (S2 L2A 2015–now), `search_stac`, `load_cog_layer`, `compute_satellite_swath_footprint`, `convert_geodetic_height` (`h=H+N`). Prefer `aoi_layer` over manual `bbox`; quote real provenance.
 
-GEE tools (ONLY when the user specifies GEE/Earth Engine, or when GEE gives a genuinely more accurate cloud-scale result like multi-year cloud-free composites, Dynamic World/WorldCover LULC, Hansen forest loss, CHIRPS/ERA5 climate, time-series, or Drive export — NOT for local DEM/3D/GDAL/single-scene work; GEE mounts 8-bit RGB tiles, never claim they equal local GeoTIFF pixels; Python 3 `ee`, `ee`/`Map` pre-initialized, NO `ee.Initialize()`/`qgis`/JS, `ee.Geometry.Rectangle(Map.getBounds())`, `.And()`/`.Or()`/`.Not()`, `centroid(1)`, S2 NDVI=`['B8','B4']`):
+GEE tools (ONLY when requested or for cloud-scale composites, Dynamic World/WorldCover, Hansen, CHIRPS/ERA5, time-series, Drive export — NOT local DEM/3D/GDAL; Python 3 `ee`, `ee`/`Map` pre-init, NO `ee.Initialize()`/`qgis`/JS):
 - `search_gee_catalog`, `run_gee_script` (mounts live & syncs GEE IDE), `evaluate_gee_expression`, `inspect_gee_pixel`, `export_gee_to_drive`, `manage_gee_tasks`.
 - Pass `clip_layer='<layer>'` ONLY when the user asks to clip a GEE raster (never silently clip; never run `gdal:cliprasterbymasklayer` on a GEE XYZ layer).
 

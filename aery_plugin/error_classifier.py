@@ -89,6 +89,56 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
         "Use the dedicated save_map_theme(theme_name=...), load_map_theme(theme_name=...), and list_map_themes() tools instead of calling QgsMapThemeCollection methods directly.",
     ),
     (
+        "processing_initialize",
+        re.compile(r".*module 'processing' has no attribute 'initialize'.*", re.I),
+        "Processing is already initialized inside QGIS — remove processing.initialize().",
+    ),
+    (
+        "linesymbol_setsize",
+        re.compile(r".*QgsLineSymbol.*has no attribute 'setSize'.*", re.I),
+        "QgsLineSymbol uses setWidth(...), not setSize(...) (or use set_layer_style).",
+    ),
+    (
+        "textformat_setbold",
+        re.compile(r".*QgsTextFormat.*has no attribute 'setBold'.*", re.I),
+        "Set bold on QFont (font.setBold(True); text_format.setFont(font)), not directly on QgsTextFormat.",
+    ),
+    (
+        "pal_setfilter",
+        re.compile(r".*QgsPalLayerSettings.*has no attribute '(?:setFilter|subExpression)'.*", re.I),
+        "QgsPalLayerSettings has no setFilter()/subExpression. Use isExpression=True with fieldName=\"if(\\\"dist_km\\\" > 3.5, \\\"name\\\", '')\", or QgsRuleBasedLabeling.",
+    ),
+    (
+        "writeasvectorformat_v3",
+        re.compile(r".*QgsVectorFileWriter\.writeAsVectorFormat\(\):.*", re.I),
+        "Use QgsVectorFileWriter.writeAsVectorFormatV3(layer, path, QgsProject.instance().transformContext(), opts) with actionOnExistingFile=CreateOrOverwriteLayer to append GPKG tables, or call export_layer(..., append=True).",
+    ),
+    (
+        "qgsstringvector_import",
+        re.compile(r".*cannot import name 'QgsStringVector'.*", re.I),
+        "QgsStringVector does not exist in QGIS 4 / PyQt6; pass a plain Python list[str].",
+    ),
+    (
+        "qgis_core_qvariant_missing",
+        re.compile(r".*module 'qgis\.core' has no attribute 'QVariant'.*", re.I),
+        "QVariant is not in qgis.core in QGIS 4 / PyQt6. Use QMetaType.Type.QString / .Int / .Double (from PyQt6.QtCore import QMetaType).",
+    ),
+    (
+        "layout_label_adjust_size",
+        re.compile(r".*QgsLayoutItemLabel.*has no attribute 'adjustSizeTo(?:Content|Width)'.*", re.I),
+        "Use label.adjustSizeToText() instead of adjustSizeToContent/Width, or call the multi_map_layout tool.",
+    ),
+    (
+        "layout_scalebar_setmap",
+        re.compile(r".*QgsLayoutItemScaleBar.*has no attribute 'setMap'.*", re.I),
+        "Use scalebar.setLinkedMap(map_item) instead of setMap(), or call the multi_map_layout tool.",
+    ),
+    (
+        "layout_scalebar_segment_width",
+        re.compile(r".*QgsLayoutItemScaleBar.*has no attribute 'setSegmentWidth'.*", re.I),
+        "Use scalebar.setUnitsPerSegment(...) instead of setSegmentWidth(), or call the multi_map_layout tool.",
+    ),
+    (
         "attribute_error",
         re.compile(r"^AttributeError:\s+'([^']+)'\s+object\s+has\s+no\s+attribute\s+'([^']+)'"),
         "Object {0} has no attribute '{1}'. If this is a string holding a layer "
