@@ -28,6 +28,15 @@ class PermissionManager:
         # the old session-wide bypassPermissions switch so granting one tool
         # can never silently unlock every other tool.
         self._always_allowed_tools: set[str] = set()
+        # Session-scoped approvals for high-risk code categories and destructive
+        # tools so approving once for the session stops repeat nagging without
+        # persisting dangerous grants to disk.
+        self._session_allowed_risks: set[tuple[str, str]] = set()
+        self._session_allowed_destructive_tools: set[str] = set()
+        # Layer IDs present when the current agent run started (TerraLab parity:
+        # layers created during the current run with no unsaved edits can be
+        # removed without interrupting the user).
+        self._run_initial_layer_ids: Optional[set[str]] = None
         self._persist_path: str = DEFAULT_PERMISSIONS_PATH if persist_path is None else persist_path
         # Pending plan-approval cards (present_plan tool). Separate from tool
         # permission requests so a plan can resolve to approve/revise/deny.
@@ -96,6 +105,32 @@ class PermissionManager:
         with self._lock:
             self._always_allowed_tools.clear()
             self._save_persistent()
+
+    def set_run_initial_layer_ids(self, layer_ids: Optional[set[str]]) -> None:
+        """Record the layer IDs present at the start of an agent run."""
+        with self._lock:
+            self._run_initial_layer_ids = set(layer_ids) if layer_ids is not None else None
+
+    def is_layer_added_this_run(self, layer_id: str) -> bool:
+        """Return True iff ``layer_id`` did not exist when this run began."""
+        with self._lock:
+            return (
+                self._run_initial_layer_ids is not None
+                and bool(layer_id)
+                and layer_id not in self._run_initial_layer_ids
+            )
+
+    def is_risk_session_allowed(self, tool_name: str, categories: list[str]) -> bool:
+        """Return True iff every risk category in ``categories`` was allowed for this session."""
+        with self._lock:
+            return bool(categories) and all(
+                (tool_name, c) in self._session_allowed_risks for c in categories
+            )
+
+    def is_destructive_tool_session_allowed(self, tool_name: str) -> bool:
+        """Return True if a destructive tool was allowed for this session."""
+        with self._lock:
+            return tool_name in self._session_allowed_destructive_tools
 
     def _clear_requests(self) -> None:
         """Deny-and-drop every pending request.
@@ -177,15 +212,24 @@ class PermissionManager:
             self._plan_requests.clear()
             self.always = False
             self.code_approved = False
+            self._session_allowed_risks.clear()
+            self._session_allowed_destructive_tools.clear()
+            self._run_initial_layer_ids = None
 
-    def register_request(self, request_id: str, tool_name: str = "") -> None:
-        """Register a new permission request, remembering which tool it gates."""
+    def register_request(
+        self,
+        request_id: str,
+        tool_name: str = "",
+        risk_categories: Optional[list[str]] = None,
+    ) -> None:
+        """Register a new permission request, remembering which tool and risk categories it gates."""
         with self._lock:
             self._requests[request_id] = {
                 "event": threading.Event(),
                 "approved": False,
                 "always": False,
                 "tool_name": tool_name or "",
+                "risk_categories": [str(c) for c in (risk_categories or []) if c],
             }
 
     def resolve(self, request_id: str, approved: bool, always: bool = False) -> None:
@@ -199,7 +243,13 @@ class PermissionManager:
             if approved and always:
                 self.always = True
                 tool_name = req.get("tool_name", "")
-                if tool_name:
+                risk_cats = req.get("risk_categories") or []
+                if risk_cats:
+                    for cat in risk_cats:
+                        self._session_allowed_risks.add((tool_name, cat))
+                    if tool_name and "destructive_tool" in risk_cats:
+                        self._session_allowed_destructive_tools.add(tool_name)
+                elif tool_name:
                     self._always_allowed_tools.add(tool_name)
                     if tool_name == "run_qgis_code":
                         self.code_approved = True

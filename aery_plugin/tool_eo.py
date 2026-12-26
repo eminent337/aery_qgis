@@ -516,14 +516,15 @@ def register_eo_tools(registry: Any) -> None:
         return json.dumps(res, indent=2)
 
     async def _load_cog_layer(params: dict) -> str:
-        url = params["url"]
+        url = str(params.get("url") or "").strip()
+        urls = params.get("urls")
         layer_name = params.get("layer_name", "Satellite COG")
         probe = params.get("probe", True)
         zoom_to_layer = params.get("zoom_to_layer", True)
         background = params.get("background", False)
         code = f"""
 from aery_plugin.geospatial_tools import load_cog_layer
-res = load_cog_layer({repr(url)}, {repr(layer_name)}, iface=iface, probe={repr(bool(probe))}, zoom_to_layer={repr(bool(zoom_to_layer))}, background={repr(bool(background))})
+res = load_cog_layer({repr(url)}, {repr(layer_name)}, iface=iface, probe={repr(bool(probe))}, zoom_to_layer={repr(bool(zoom_to_layer))}, background={repr(bool(background))}, urls={repr(urls)})
 if res.get("queued"):
     result = f"Queued background QgsTask to load COG '{{res.get('layer_name')}}'."
 elif res.get("success"):
@@ -532,6 +533,8 @@ else:
     result = f"Failed: {{res.get('error')}}"
 if res.get("detail"):
     result += f" — {{res.get('detail')}}"
+if res.get("partial_coverage_warning"):
+    result += f"\\nWARNING: {{res.get('partial_coverage_warning')}}"
 """
         return await registry._execute_qgis_code({"code": code})
 
@@ -570,13 +573,18 @@ if res.get("detail"):
         "parameters": {
             "type": "object",
             "properties": {
-                "url": {"type": "string", "description": "Direct HTTP(S) URL to the COG GeoTIFF file."},
+                "url": {"type": "string", "description": "Direct HTTP(S) URL to a single COG GeoTIFF file."},
+                "urls": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of COG URLs when a study area spans multiple tiles (builds a seamless VRT mosaic covering 100% of the AOI).",
+                },
                 "layer_name": {"type": "string", "description": "Display name for the layer in QGIS", "default": "Satellite COG"},
                 "probe": {"type": "boolean", "description": "Preflight the URL with a 1-byte ranged GET before loading (default true).", "default": True},
                 "zoom_to_layer": {"type": "boolean", "description": "Zoom canvas to the loaded COG layer extent (default true).", "default": True},
                 "background": {"type": "boolean", "description": "Validate and mount via a non-blocking QGIS QgsTask (default false; keep false when chaining immediate GDAL clip).", "default": False},
             },
-            "required": ["url"],
+            "required": [],
         },
         "execute": _load_cog_layer,
     })

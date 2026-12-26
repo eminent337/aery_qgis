@@ -109,6 +109,51 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
         "QgsPalLayerSettings has no setFilter()/subExpression. Use isExpression=True with fieldName=\"if(\\\"dist_km\\\" > 3.5, \\\"name\\\", '')\", or QgsRuleBasedLabeling.",
     ),
     (
+        "pal_settextformat",
+        re.compile(r".*QgsPalLayerSettings.*has no attribute 'setTextFormat'.*", re.I),
+        "QgsPalLayerSettings uses setFormat(text_format), not setTextFormat() (or call set_layer_style with label_field).",
+    ),
+    (
+        "action_on_existing_file",
+        re.compile(r".*ActionOnExistingFile.*has no attribute.*", re.I),
+        "Use QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer to append/update a GPKG table, or call export_layer(..., table_name=..., append=True).",
+    ),
+    (
+        "qgsfeature_items",
+        re.compile(r".*QgsFeature.*has no attribute 'items'.*", re.I),
+        "QgsFeature has no .items() in standard PyQGIS; use {f.name(): feat[f.name()] for f in feat.fields()}.",
+    ),
+    (
+        "colorramp_item_case",
+        re.compile(r".*QgsColorRampShader.*has no attribute 'ColorrampItem'.*", re.I),
+        "In QGIS 4, use QgsColorRampShader.ColorRampItem (capital R), not ColorrampItem.",
+    ),
+    (
+        "unknown_algorithm_param",
+        re.compile(r".*Algorithm '[^']+' has no parameter '[^']+'.*", re.I),
+        "Check valid parameter names in the error message or call get_algorithm_parameters before retrying.",
+    ),
+    (
+        "qgsvectorlayer_already_layer",
+        re.compile(r".*QgsVectorLayer\(\): argument 1 has unexpected type 'QgsVectorLayer'.*", re.I),
+        "processing.run(..., {'OUTPUT': 'memory:...'}) already returns a live QgsVectorLayer object — use it directly instead of wrapping it in QgsVectorLayer(...) or str(...).",
+    ),
+    (
+        "gdal_wkb_module",
+        re.compile(r".*module 'osgeo\.gdal' has no attribute 'wkb.*", re.I),
+        "Geometry type constants like wkbPolygon/wkbPoint/wkbLineString live in osgeo.ogr (e.g. ogr.wkbPolygon), not osgeo.gdal.",
+    ),
+    (
+        "gpkg_provider_uri",
+        re.compile(r".*Unable to load gpkg provider.*", re.I),
+        "Do not pass 'gpkg:/path:layer' URIs as OUTPUT; pass a plain file path '/path/out.gpkg' or use export_layer(..., table_name=..., append=True).",
+    ),
+    (
+        "label_placement_typo",
+        re.compile(r".*LabelPlacement.*has no attribute 'OrderedPositionAroundPoint'.*", re.I),
+        "Use Qgis.LabelPlacement.OrderedPositionsAroundPoint (plural 'Positions').",
+    ),
+    (
         "writeasvectorformat_v3",
         re.compile(r".*QgsVectorFileWriter\.writeAsVectorFormat\(\):.*", re.I),
         "Use QgsVectorFileWriter.writeAsVectorFormatV3(layer, path, QgsProject.instance().transformContext(), opts) with actionOnExistingFile=CreateOrOverwriteLayer to append GPKG tables, or call export_layer(..., append=True).",
@@ -127,6 +172,26 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
         "layout_label_adjust_size",
         re.compile(r".*QgsLayoutItemLabel.*has no attribute 'adjustSizeTo(?:Content|Width)'.*", re.I),
         "Use label.adjustSizeToText() instead of adjustSizeToContent/Width, or call the multi_map_layout tool.",
+    ),
+    (
+        "str_no_featurecount",
+        re.compile(r".*'str' object has no attribute 'featureCount'.*", re.I),
+        "processing.run()['OUTPUT'] returns a file path string when OUTPUT is a file path — wrap it in QgsVectorLayer(path, 'name', 'ogr') or use 'TEMPORARY_OUTPUT'.",
+    ),
+    (
+        "no_module_gdal",
+        re.compile(r".*No module named 'gdal'.*", re.I),
+        "In QGIS Python, import GDAL via 'from osgeo import gdal' (not 'import gdal').",
+    ),
+    (
+        "raster_band_stats_mean",
+        re.compile(r".*QgsRasterBandStats.*has no attribute 'meanValue'.*", re.I),
+        "QgsRasterBandStats uses .mean (not .meanValue), plus .minimumValue, .maximumValue, .stdDev.",
+    ),
+    (
+        "ogr_driver_empty",
+        re.compile(r".*OGR driver for '' not found.*", re.I),
+        "Pass a plain file path '/path/out.gpkg' as OUTPUT plus LAYER_NAME='table' (not 'path.gpkg|layername=...' or 'ogr:dbname=...'), or use export_layer(..., table_name=..., append=True).",
     ),
     (
         "layout_scalebar_setmap",
@@ -341,6 +406,16 @@ _GIS_EXTRA_PATTERNS = [
         "raster_setvisible",
         __import__("re").compile(r".*QgsRasterLayer.*has no attribute 'setVisible'.*", __import__("re").I),
         "QgsRasterLayer has no setVisible() in QGIS 4. Use the layer tree: layerTreeRoot().findLayer(layer.id()).setItemVisibilityChecked(True/False), or use the toggle_layer_visibility tool instead of run_qgis_code.",
+    ),
+    (
+        "layer_tree_node_deleted",
+        __import__("re").compile(r".*wrapped c/c\+\+ object of type qgslayertreelayer has been deleted.*", __import__("re").I),
+        "Never call root.removeChildNode(node) to reorder layers — it deletes the layer permanently. Use the reorder_layers tool instead.",
+    ),
+    (
+        "str_setname_gdal_output",
+        __import__("re").compile(r".*'str' object has no attribute 'setName'.*", __import__("re").I),
+        "gdal:* Processing algorithms return a file path string (not a QgsRasterLayer/QgsVectorLayer object). Load the path with QgsRasterLayer(out, name) or QgsVectorLayer(out, name, 'ogr') instead of calling .setName() on it.",
     ),
     (
         "clip_output_format_invalid",

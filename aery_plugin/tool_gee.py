@@ -26,6 +26,11 @@ def _gee_self_heal_hint(error_text: str) -> str:
             "Python 3 Earth Engine requires .And() / .Or() / .Not() (capitalized) "
             "and def fn(img): (never JS .and() or function())."
         )
+    if "dictionary does not contain key" in err_low:
+        return (
+            "ee.Image.pixelArea() outputs band name 'area' (NOT 'Map' or the input band name). "
+            "Use stats.get('area') or inspect stats.getInfo() keys directly instead of stats.get('Map')."
+        )
     if "imagecollection.fromimages" in err_low or "list<imagecollection>" in err_low:
         return (
             "Each item returned by years.map(...) must be an ee.Image (call .median() / .mosaic() / .sum() "
@@ -210,7 +215,11 @@ result = {{'name': match.name(), 'bbox': bbox, 'geojson': json.loads(union_g.asJ
             elif registry.iface is not None:
                 mount_info = mount_gee_results_in_qgis(mount_payload, iface=registry.iface)
 
-        return json.dumps({
+        has_unevaluated_ee = any(
+            "<ee." in ln or "ComputedObject object at 0x" in ln
+            for ln in console_lines
+        )
+        out_payload: dict[str, Any] = {
             "ok": True,
             "mounted_layers": mount_info.get("mounted_layers") or [],
             "replaced_count": mount_info.get("replaced_count", 0),
@@ -219,7 +228,17 @@ result = {{'name': match.name(), 'bbox': bbox, 'geojson': json.loads(union_g.asJ
             "elapsed_s": res.get("elapsed_s", 0),
             "synced_to_gee_ide": widget is not None,
             **({"clip_layer": matched_clip_name} if matched_clip_name else {}),
-        }, indent=2)
+        }
+        if has_unevaluated_ee:
+            out_payload["unevaluated_ee_objects"] = True
+            out_payload["warning"] = (
+                "Console output contains unevaluated Earth Engine ComputedObject instances instead of numeric values."
+            )
+            out_payload["self_heal_hint"] = (
+                "Call .getInfo() on ee.Number / ee.Dictionary / ee.FeatureCollection values before printing "
+                "(e.g., print(stats.getInfo())) so real km² numbers appear in console output."
+            )
+        return json.dumps(out_payload, indent=2)
 
     async def _evaluate_gee_expression(params: dict) -> str:
         code = str(params.get("code") or "")

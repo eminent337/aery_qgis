@@ -37,13 +37,38 @@ def choose_page_orientation(extent, requested: str = "landscape") -> str:
 
 
 def _humanize_layer_name(name: str) -> str:
-    """Convert snake_case / kebab-case layer names to readable Title Case for legends only."""
+    """Convert snake_case / kebab-case layer names and strip CRS tags for legend display only."""
     raw = str(name or "").strip()
-    if not raw or (" " in raw and "_" not in raw):
+    if not raw:
         return raw
-    words = [w for w in re.split(r"[_-]+", raw) if w]
+    # Strip trailing CRS tags like " (32630)", " (EPSG:32630)", " (4326)", " (UTM 30N)"
+    cleaned = re.sub(
+        r"\s*\((?:EPSG:\s*)?(?:\d{4,6}|UTM\s*\d{1,2}[NS]|WGS\s*84)\)\s*$",
+        "",
+        raw,
+        flags=re.IGNORECASE,
+    ).strip()
+    # Strip CRS tags inside compound parentheticals like "Hospitals (Points, 32630)" -> "Hospitals (Points)"
+    cleaned = re.sub(
+        r"\(([^()]+?)\s*,\s*(?:EPSG:\s*)?(?:\d{4,6}|UTM\s*\d{1,2}[NS]|WGS\s*84)\s*\)\s*$",
+        r"(\1)",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip()
+    # Strip bare trailing CRS tokens like " 32630", "_32630", " EPSG:32630", "_4326", " 3857"
+    cleaned = re.sub(
+        r"[\s_-]+(?:EPSG:\s*\d{4,6}|(?:326\d\d|327\d\d|3857|4326|4269|27700|2154|258\d\d))$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip()
+    if not cleaned:
+        cleaned = raw
+    if " " in cleaned and "_" not in cleaned:
+        return cleaned
+    words = [w for w in re.split(r"[_-]+", cleaned) if w]
     if not words:
-        return raw
+        return cleaned
     acronyms = {"dem", "osm", "sar", "ndvi", "ndwi", "ndbi", "lst", "lulc", "aoi", "crs", "utm", "gps", "gis", "gpkg", "stac", "gee", "l2a", "rtc"}
     out = []
     for w in words:
@@ -52,11 +77,8 @@ def _humanize_layer_name(name: str) -> str:
     return " ".join(out)
 
 
-def _round_ramp_label(text: str) -> str:
-    """Round ugly 6-decimal QGIS default ramp labels like '123.456789' -> '123.5'."""
-    s = str(text or "").strip()
-    if not re.match(r"^-?\d+\.\d{4,}$", s):
-        return s
+def _format_num_label(s: str) -> str:
+    """Format a single numeric label with 3+ decimals cleanly."""
     try:
         v = float(s)
         if abs(v) >= 100:
@@ -65,9 +87,26 @@ def _round_ramp_label(text: str) -> str:
             return f"{v:.1f}"
         if abs(v) >= 1:
             return f"{v:.2f}"
-        return f"{v:.3f}".rstrip("0").rstrip(".") or "0"
+        return f"{v:.2f}".rstrip("0").rstrip(".") or "0"
     except ValueError:
         return s
+
+
+def _round_ramp_label(text: str) -> str:
+    """Round ugly 3+ decimal QGIS ramp/graduated labels (single values or ranges)."""
+    s = str(text or "").strip()
+    if re.match(r"^-?\d+\.\d{3,}$", s):
+        return _format_num_label(s)
+    m_rng = re.match(r"^(-?\d+(?:\.\d+)?)(\s*[-–]\s*)(-?\d+(?:\.\d+)?)$", s)
+    if m_rng:
+        left, sep, right = m_rng.group(1), m_rng.group(2), m_rng.group(3)
+        left_long = bool(re.search(r"\.\d{3,}", left))
+        right_long = bool(re.search(r"\.\d{3,}", right))
+        if left_long or right_long:
+            new_left = _format_num_label(left) if left_long else left
+            new_right = _format_num_label(right) if right_long else right
+            return f"{new_left}{sep}{new_right}"
+    return s
 
 
 def curate_layout_legend(legend, layout, panel_layers: list) -> dict[str, Any]:
@@ -91,28 +130,68 @@ def curate_layout_legend(legend, layout, panel_layers: list) -> dict[str, Any]:
             nice = _humanize_layer_name(lyr.name())
             if nice and nice != lyr.name():
                 child.setCustomProperty("legend/title-label", nice)
+                try:
+                    if hasattr(model, "refreshLayerLegend"):
+                        model.refreshLayerLegend(child)
+                except Exception:
+                    pass
                 renamed += 1
             nodes = model.layerLegendNodes(child)
             total_rows += 1 + len(nodes)
+            keep_indices: list[int] = []
+            node_changed = False
+            # Apply clean numeric rounding (1 decimal, no trailing zeros) to raster ramp/gray renderers
+            try:
+                from qgis.core import (
+                    QgsBasicNumericFormat,
+                    QgsColorRampLegendNodeSettings,
+                    QgsRasterLayer,
+                )
+                if isinstance(lyr, QgsRasterLayer):
+                    ren = lyr.renderer()
+                    if ren is not None and hasattr(ren, "legendSettings") and hasattr(ren, "setLegendSettings"):
+                        prev_ls = ren.legendSettings()
+                        ls = QgsColorRampLegendNodeSettings(prev_ls) if prev_ls is not None else QgsColorRampLegendNodeSettings()
+                        nf = QgsBasicNumericFormat()
+                        nf.setNumberDecimalPlaces(1)
+                        nf.setShowTrailingZeros(False)
+                        ls.setNumericFormat(nf.clone())
+                        ren.setLegendSettings(ls)
+                        rounded += 1
+                        node_changed = True
+            except Exception:
+                pass
             for idx, ln in enumerate(nodes):
                 lbl = ""
                 try:
                     lbl = str(ln.data(0) or "")
                 except Exception:
+                    keep_indices.append(idx)
                     continue
-                if lbl.lower() in ("band 1 (gray)", "band 1 (palette)", "band 1"):
-                    try:
-                        QgsMapLayerLegendUtils.setLegendNodeUserLabel(child, idx, "")
-                    except Exception:
-                        pass
+                if lbl.strip().lower() in ("band 1 (gray)", "band 1 (palette)", "band 1") and len(nodes) > 1:
+                    node_changed = True
                     continue
+                keep_indices.append(idx)
                 new_lbl = _round_ramp_label(lbl)
                 if new_lbl != lbl:
                     try:
                         QgsMapLayerLegendUtils.setLegendNodeUserLabel(child, idx, new_lbl)
                         rounded += 1
+                        node_changed = True
                     except Exception:
                         pass
+            if len(keep_indices) < len(nodes) and keep_indices:
+                try:
+                    QgsMapLayerLegendUtils.setLegendNodeOrder(child, keep_indices)
+                    node_changed = True
+                except Exception:
+                    pass
+            if node_changed:
+                try:
+                    if hasattr(model, "refreshLayerLegend"):
+                        model.refreshLayerLegend(child)
+                except Exception:
+                    pass
 
         # Auto multi-column layout for tall legends
         if total_rows > 26:
@@ -304,8 +383,27 @@ class PixelSizeHold:
         self._saved.clear()
 
 
+def _is_legend_basemap_layer(layer) -> bool:
+    try:
+        from qgis.core import QgsRasterLayer
+        if not isinstance(layer, QgsRasterLayer):
+            return False
+        prov = str(layer.providerType() or "").lower()
+        src = str(layer.source() or "").lower()
+        name = str(layer.name() or "").lower()
+        if "earthengine.googleapis.com" in src or bool(layer.customProperty("aery/gee_layer", False)):
+            return False
+        if prov == "wms" and "type=xyz" in src:
+            return True
+        if any(k in name for k in ("osm", "basemap", "satellite", "carto", "esri", "google", "tile")):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def furniture_check(layout) -> dict[str, Any]:
-    """Verify presence of required map furniture: title, legend, scale bar, north arrow, credits."""
+    """Verify presence of required map furniture plus basemap-in-legend and overlay-overlap checks."""
     from qgis.core import (
         QgsLayoutItemLabel,
         QgsLayoutItemLegend,
@@ -318,14 +416,33 @@ def furniture_check(layout) -> dict[str, Any]:
     has_scalebar = False
     has_north_arrow = False
     has_credits = False
+    basemaps_in_legend: list[str] = []
+    overlays: list[tuple[str, Any]] = []
 
     for it in layout.items():
         if isinstance(it, QgsLayoutItemLegend):
             has_legend = True
+            overlays.append(("legend", it))
+            try:
+                model = it.model()
+                root = model.rootGroup() if model is not None and hasattr(model, "rootGroup") else None
+                if root is not None:
+                    for node in root.findLayers():
+                        if not node.isVisible():
+                            continue
+                        lyr = node.layer()
+                        if lyr is not None and _is_legend_basemap_layer(lyr):
+                            lname = lyr.name()
+                            if lname not in basemaps_in_legend:
+                                basemaps_in_legend.append(lname)
+            except Exception:
+                pass
         elif isinstance(it, QgsLayoutItemScaleBar):
             has_scalebar = True
+            overlays.append(("scale_bar", it))
         elif isinstance(it, QgsLayoutItemPicture):
             has_north_arrow = True
+            overlays.append(("picture", it))
         elif isinstance(it, QgsLayoutItemLabel):
             txt = (it.text() or "").strip()
             tl = txt.lower()
@@ -339,6 +456,42 @@ def furniture_check(layout) -> dict[str, Any]:
                 has_north_arrow = True
             if any(k in tl for k in ("source:", "crs:", "openstreetmap", "copernicus", "sentinel", "date:")):
                 has_credits = True
+            if txt:
+                overlays.append((f"label:{txt[:24]}", it))
+
+    overlay_overlaps: list[dict[str, Any]] = []
+    for i in range(len(overlays)):
+        n1, it1 = overlays[i]
+        try:
+            r1 = it1.sceneBoundingRect()
+        except Exception:
+            continue
+        a1 = max(0.0, float(r1.width()) * float(r1.height()))
+        if a1 <= 0.0:
+            continue
+        for j in range(i + 1, len(overlays)):
+            n2, it2 = overlays[j]
+            try:
+                r2 = it2.sceneBoundingRect()
+            except Exception:
+                continue
+            a2 = max(0.0, float(r2.width()) * float(r2.height()))
+            if a2 <= 0.0:
+                continue
+            inter = r1.intersected(r2)
+            if inter.isEmpty():
+                continue
+            area = max(0.0, float(inter.width()) * float(inter.height()))
+            if area > 0.5:
+                overlay_overlaps.append({
+                    "a": n1,
+                    "b": n2,
+                    "overlap_mm2": round(area, 1),
+                })
+                if len(overlay_overlaps) >= 5:
+                    break
+        if len(overlay_overlaps) >= 5:
+            break
 
     missing = []
     if not has_title:
@@ -354,7 +507,89 @@ def furniture_check(layout) -> dict[str, Any]:
         "complete": len(missing) == 0,
         "missing": missing,
         "has_credits": has_credits,
+        "basemaps_in_legend": basemaps_in_legend,
+        "overlay_overlaps": overlay_overlaps,
     }
+
+
+_AUDIT_STOPWORDS = frozenset({
+    "zone", "area", "total", "layer", "district", "data", "map", "with",
+    "from", "over", "lower", "upper", "impact", "risk", "points", "polygons",
+    "polygon", "line", "lines", "clipped", "merged", "layer", "layers",
+})
+
+
+def audit_layout_notes_numbers(notes: str, layers: list) -> list[str]:
+    """Non-blocking check flagging km² / km claims in layout notes that contradict actual layers."""
+    txt = str(notes or "").strip()
+    if not txt or not layers:
+        return []
+    from aery_plugin.context_utils import compute_layer_ground_metrics
+
+    measured: list[tuple[str, set[str], dict[str, Any]]] = []
+    for lyr in layers:
+        gm = compute_layer_ground_metrics(lyr)
+        if not gm or ("area_km2" not in gm and "length_km" not in gm):
+            continue
+        lname = str(gm.get("layer_name") or "")
+        kws = {
+            t for t in re.split(r"[^a-z0-9]+", lname.lower())
+            if len(t) >= 4 and t not in _AUDIT_STOPWORDS
+        }
+        if kws:
+            measured.append((lname, kws, gm))
+    if not measured:
+        return []
+
+    area_re = re.compile(r"(?<![A-Za-z0-9.])(\d[\d,]*(?:\.\d+)?)\s*(?:km²|km2|sq\.?\s*km|square\s+km)\b", re.IGNORECASE)
+    len_re = re.compile(r"(?<![A-Za-z0-9.])(\d[\d,]*(?:\.\d+)?)\s*km(?![²2])\b", re.IGNORECASE)
+
+    warnings: list[str] = []
+    seen: set[str] = set()
+    for line in re.split(r"(?:\\n|\n|;|•)+", txt):
+        low = line.lower()
+        claims: list[tuple[str, str, float]] = []
+        for m in area_re.finditer(line):
+            try:
+                claims.append(("area_km2", "km²", float(m.group(1).replace(",", ""))))
+            except ValueError:
+                continue
+        for m in len_re.finditer(line):
+            try:
+                claims.append(("length_km", "km", float(m.group(1).replace(",", ""))))
+            except ValueError:
+                continue
+        if not claims:
+            continue
+        for lname, kws, gm in measured:
+            if not any(kw in low for kw in kws):
+                continue
+            # If any claim on this line matches the layer's actual measurement, skip
+            # flagging other context figures (e.g. district total or WorldCover stats)
+            # mentioned on the same bullet/clause.
+            matched_keys = set()
+            for metric_key, _unit, claimed in claims:
+                if metric_key in gm:
+                    actual = float(gm[metric_key])
+                    if actual > 0.0 and abs(claimed - actual) <= max(1.0, 0.25 * actual):
+                        matched_keys.add(metric_key)
+            for metric_key, unit, claimed in claims:
+                if metric_key not in gm or metric_key in matched_keys:
+                    continue
+                actual = float(gm[metric_key])
+                if actual <= 0.0:
+                    continue
+                if abs(claimed - actual) > max(1.0, 0.25 * actual):
+                    msg = (
+                        f"Numeric mismatch in layout notes: claims {claimed:g} {unit}, "
+                        f"but layer '{lname}' measures {actual:g} {unit} — verify before finalizing."
+                    )
+                    if msg not in seen:
+                        seen.add(msg)
+                        warnings.append(msg)
+                        if len(warnings) >= 5:
+                            return warnings
+    return warnings
 
 
 def _crop_qimage(img, crop: Optional[list[float]]):
@@ -436,18 +671,30 @@ def render_look(
                 Qt.TransformationMode.SmoothTransformation,
             )
 
+        from aery_plugin.executor_canvas import compute_dark_background_pct, encode_qimage_under_cap
         from aery_plugin.gis_guards import assess_layout_quality
         lqa = assess_layout_quality(layout, auto_clamp_offpage=False)
+        dark_pct = compute_dark_background_pct(qimg)
+        diag_ly: dict[str, Any] = {
+            "target": "layout",
+            "layout_name": layout.name(),
+            "layout_qa": lqa,
+            "furniture": furniture_check(layout),
+            "dark_background_pct": dark_pct,
+        }
+        if dark_pct >= 60.0:
+            diag_ly["dark_opaque_raster_cover"] = True
+            diag_ly["dark_background_warning"] = (
+                f"Over {dark_pct}% of the layout is near-black. An unstyled high-range grayscale "
+                "DEM/raster is likely covering the basemap — hide the raw DEM or style it with a terrain ramp."
+            )
+        b64, mime_type = encode_qimage_under_cap(qimg, max_bytes=1_500_000, prefer_jpeg=True)
         return {
-            "image_base64": _encode_qimage_png(qimg),
+            "image_base64": b64,
+            "mime_type": mime_type,
             "width": qimg.width(),
             "height": qimg.height(),
-            "diagnostics": {
-                "target": "layout",
-                "layout_name": layout.name(),
-                "layout_qa": lqa,
-                "furniture": furniture_check(layout),
-            },
+            "diagnostics": diag_ly,
         }
 
     if tgt == "file":
@@ -456,6 +703,12 @@ def render_look(
             raise FileNotFoundError(f"File not found: {fp}")
         ext = os.path.splitext(fp.lower())[1]
         if ext == ".pdf":
+            zoom = 1.0
+            if crop and len(crop) == 4:
+                wf = max(0.05, float(crop[2]))
+                hf = max(0.05, float(crop[3]))
+                zoom = min(4.0, max(1.0, 1.0 / max(wf, hf)))
+            dpi = min(600, max(150, int(round(150 * zoom))))
             tmp_prefix = os.path.join(tempfile.gettempdir(), "aery_pdf_look")
             out_png = tmp_prefix + "-1.png"
             try:
@@ -464,7 +717,7 @@ def render_look(
             except OSError:
                 pass
             subprocess.run(
-                ["pdftoppm", "-png", "-r", "150", "-f", "1", "-l", "1", fp, tmp_prefix],
+                ["pdftoppm", "-png", "-r", str(dpi), "-f", "1", "-l", "1", fp, tmp_prefix],
                 check=True,
                 capture_output=True,
                 timeout=30,
@@ -482,11 +735,26 @@ def render_look(
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
+        from aery_plugin.executor_canvas import compute_dark_background_pct, encode_qimage_under_cap
+        dark_pct = compute_dark_background_pct(qimg)
+        diag_file: dict[str, Any] = {
+            "target": "file",
+            "file_path": fp,
+            "dark_background_pct": dark_pct,
+        }
+        if dark_pct >= 60.0:
+            diag_file["dark_opaque_raster_cover"] = True
+            diag_file["dark_background_warning"] = (
+                f"Over {dark_pct}% of the rendered file is near-black. An unstyled high-range grayscale "
+                "DEM/raster is likely covering the basemap — hide the raw DEM or style it with a terrain ramp."
+            )
+        b64, mime_type = encode_qimage_under_cap(qimg, max_bytes=1_500_000, prefer_jpeg=True)
         return {
-            "image_base64": _encode_qimage_png(qimg),
+            "image_base64": b64,
+            "mime_type": mime_type,
             "width": qimg.width(),
             "height": qimg.height(),
-            "diagnostics": {"target": "file", "file_path": fp},
+            "diagnostics": diag_file,
         }
 
     raise ValueError(f"Unsupported render_look target: '{target}'. Use 'canvas', 'layout', or 'file'.")

@@ -7,6 +7,7 @@ import json
 import math
 import time
 import urllib.parse
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Optional
 
@@ -18,6 +19,44 @@ DEFAULT_BOUNDS = [-0.35, 5.45, -0.05, 5.75]
 
 def _timestamp() -> str:
     return datetime.now().strftime("%H:%M:%S")
+
+
+@contextmanager
+def _guard_ee_initialize(ee_mod: Any, console: list[dict[str, str]]):
+    """Prevent bare ee.Initialize() / ee.Authenticate() from wiping Aery's authenticated GCP project."""
+    orig_init = getattr(ee_mod, "Initialize", None)
+    orig_auth = getattr(ee_mod, "Authenticate", None)
+
+    def _safe_init(*args: Any, **kwargs: Any):
+        proj = kwargs.get("project")
+        if isinstance(proj, str) and proj.strip() and callable(orig_init):
+            return orig_init(*args, **kwargs)
+        console.append({
+            "level": "info",
+            "text": "Skipped bare ee.Initialize() — Earth Engine is already initialized with Aery's configured project.",
+            "time": _timestamp(),
+        })
+        return None
+
+    def _safe_auth(*_args: Any, **_kwargs: Any):
+        console.append({
+            "level": "info",
+            "text": "Skipped ee.Authenticate() — already authenticated in Aery.",
+            "time": _timestamp(),
+        })
+        return None
+
+    if callable(orig_init):
+        ee_mod.Initialize = _safe_init
+    if callable(orig_auth):
+        ee_mod.Authenticate = _safe_auth
+    try:
+        yield
+    finally:
+        if callable(orig_init):
+            ee_mod.Initialize = orig_init
+        if callable(orig_auth):
+            ee_mod.Authenticate = orig_auth
 
 
 def _geojson_bbox(geojson: Any) -> Optional[list[float]]:
@@ -270,7 +309,8 @@ class GeeRuntime:
                 ns["roi"] = ee_mod.Geometry(roi_geojson)
 
         try:
-            exec(compile(code, "<aery-gee>", "exec"), ns, ns)
+            with _guard_ee_initialize(ee_mod, console):
+                exec(compile(code, "<aery-gee>", "exec"), ns, ns)
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"
             console.append({"level": "error", "text": err, "time": _timestamp()})
@@ -359,22 +399,23 @@ class GeeRuntime:
                 ns["roi"] = ee_mod.Geometry(roi_geojson)
 
         try:
-            tree = ast.parse(code, "<aery-gee-eval>", "exec")
-            value: Any = None
-            if tree.body and isinstance(tree.body[-1], ast.Expr):
-                body_stmts = tree.body[:-1]
-                last_expr = ast.Expression(tree.body[-1].value)
-                ast.fix_missing_locations(last_expr)
-                if body_stmts:
-                    mod = ast.Module(body=body_stmts, type_ignores=[])
-                    exec(compile(mod, "<aery-gee-eval>", "exec"), ns, ns)
-                value = eval(compile(last_expr, "<aery-gee-eval>", "eval"), ns, ns)
-            else:
-                exec(compile(tree, "<aery-gee-eval>", "exec"), ns, ns)
-                value = ns.get("result")
+            with _guard_ee_initialize(ee_mod, console):
+                tree = ast.parse(code, "<aery-gee-eval>", "exec")
+                value: Any = None
+                if tree.body and isinstance(tree.body[-1], ast.Expr):
+                    body_stmts = tree.body[:-1]
+                    last_expr = ast.Expression(tree.body[-1].value)
+                    ast.fix_missing_locations(last_expr)
+                    if body_stmts:
+                        mod = ast.Module(body=body_stmts, type_ignores=[])
+                        exec(compile(mod, "<aery-gee-eval>", "exec"), ns, ns)
+                    value = eval(compile(last_expr, "<aery-gee-eval>", "eval"), ns, ns)
+                else:
+                    exec(compile(tree, "<aery-gee-eval>", "exec"), ns, ns)
+                    value = ns.get("result")
 
-            if value is not None and hasattr(value, "getInfo") and callable(value.getInfo):
-                value = value.getInfo()
+                if value is not None and hasattr(value, "getInfo") and callable(value.getInfo):
+                    value = value.getInfo()
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"
             console.append({"level": "error", "text": err, "time": _timestamp()})

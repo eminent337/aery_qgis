@@ -4,10 +4,122 @@ from __future__ import annotations
 
 import hashlib
 import re
+import threading
+from collections import deque
 from typing import Any, Optional
 
 _MAX_TOOL_ERROR_CHARS = 240
 _DEFAULT_MAX_OUTPUT_CHARS = 6000
+
+_QGIS_LOG_LOCK = threading.Lock()
+_QGIS_LOG_BUFFER: deque[str] = deque(maxlen=20)
+_QGIS_LOG_INSTALLED = False
+
+
+def record_qgis_log_problem(message: str, tag: str = "", level: Any = None) -> None:
+    """Capture non-Aery QGIS Warning/Critical message-log entries in a bounded ring buffer."""
+    tag_s = str(tag or "").strip()
+    if tag_s.lower() in ("aery", "aeryqgis"):
+        return
+    # Only record Warning / Critical levels (or unknown if explicitly passed None).
+    if level is not None:
+        lvl_name = getattr(level, "name", "") or ""
+        try:
+            lvl_int = int(level)
+        except Exception:
+            lvl_int = -1
+        if lvl_name:
+            if lvl_name.lower() not in ("warning", "critical"):
+                return
+        elif lvl_int not in (1, 2):
+            return
+    first = str(message or "").strip().splitlines()
+    if not first:
+        return
+    line = first[0].strip()[:180]
+    if not line:
+        return
+    entry = f"[{tag_s}] {line}" if tag_s else line
+    with _QGIS_LOG_LOCK:
+        if _QGIS_LOG_BUFFER and _QGIS_LOG_BUFFER[-1] == entry:
+            return
+        _QGIS_LOG_BUFFER.append(entry)
+
+
+def install_qgis_log_watcher() -> bool:
+    """Idempotently subscribe to QGIS's message log for Warning/Critical problems."""
+    global _QGIS_LOG_INSTALLED
+    if _QGIS_LOG_INSTALLED:
+        return True
+    try:
+        from qgis.core import QgsApplication
+        msg_log = QgsApplication.messageLog()
+        if msg_log is None or not hasattr(msg_log, "messageReceived"):
+            return False
+        msg_log.messageReceived.connect(record_qgis_log_problem)
+        _QGIS_LOG_INSTALLED = True
+        return True
+    except Exception:
+        return False
+
+
+def recent_qgis_log_problems(limit: int = 3) -> list[str]:
+    """Return up to the last ``limit`` recorded QGIS Warning/Critical messages."""
+    n = max(1, int(limit or 3))
+    with _QGIS_LOG_LOCK:
+        return list(_QGIS_LOG_BUFFER)[-n:]
+
+
+def compute_layer_ground_metrics(lyr: Any, max_features: int = 2000) -> dict[str, Any]:
+    """Compute true ellipsoidal area_km2 or length_km for a local QgsVectorLayer."""
+    try:
+        from qgis.core import Qgis, QgsDistanceArea, QgsProject, QgsVectorLayer
+
+        if not isinstance(lyr, QgsVectorLayer) or not lyr.isValid():
+            return {}
+        prov = str(lyr.providerType() or "").lower()
+        if prov in ("wfs", "oapif", "arcgisfeatureserver"):
+            return {}
+        cnt = int(lyr.featureCount())
+        if cnt <= 0 or cnt > max_features:
+            return {}
+
+        proj = QgsProject.instance()
+        crs = lyr.crs()
+        out: dict[str, Any] = {
+            "layer_name": lyr.name(),
+            "feature_count": cnt,
+            "crs": crs.authid() if crs is not None and crs.isValid() else "",
+        }
+        gt = lyr.geometryType()
+        if gt not in (Qgis.GeometryType.Polygon, Qgis.GeometryType.Line):
+            return out
+
+        da = QgsDistanceArea()
+        da.setSourceCrs(crs, proj.transformContext())
+        ellip = str(proj.ellipsoid() or "").strip()
+        da.setEllipsoid(ellip if ellip and ellip.upper() != "NONE" else "EPSG:7030")
+
+        total = 0.0
+        for feat in lyr.getFeatures():
+            geom = feat.geometry()
+            if geom is None or geom.isNull() or geom.isEmpty():
+                continue
+            try:
+                if gt == Qgis.GeometryType.Polygon:
+                    total += float(da.measureArea(geom))
+                else:
+                    total += float(da.measureLength(geom))
+            except Exception:
+                continue
+        if total > 0.0:
+            if gt == Qgis.GeometryType.Polygon:
+                out["area_km2"] = round(total / 1e6, 2)
+            else:
+                out["length_km"] = round(total / 1e3, 2)
+        return out
+    except Exception:
+        return {}
 
 
 def canvas_fingerprint(
@@ -36,6 +148,18 @@ def canvas_fingerprint(
     return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
 
 
+def _is_on_gui_thread() -> bool:
+    """Return True when running on the Qt main GUI thread (or headless without Qt)."""
+    try:
+        from PyQt6.QtCore import QCoreApplication, QThread
+        app = QCoreApplication.instance()
+        if app is not None:
+            return QThread.currentThread() == app.thread()
+    except Exception:
+        pass
+    return True
+
+
 def format_compact_viewport(iface: Any) -> Optional[str]:
     """Format a compact ~25-token live viewport summary in WGS84 degrees.
 
@@ -43,7 +167,7 @@ def format_compact_viewport(iface: Any) -> Optional[str]:
     the assistant always receives human- and STAC-ready lat/lon coordinates
     without wasting a screenshot. Returns None when no canvas is mounted.
     """
-    if iface is None:
+    if iface is None or not _is_on_gui_thread():
         return None
     try:
         canvas = iface.mapCanvas()
@@ -261,7 +385,7 @@ def _sample_active_attributes(lyr: Any) -> str:
 
 
 def _canvas_bbox_4326(iface: Any) -> Optional[tuple[float, float, float, float]]:
-    if iface is None:
+    if iface is None or not _is_on_gui_thread():
         return None
     try:
         canvas = iface.mapCanvas()
@@ -282,8 +406,35 @@ def _canvas_bbox_4326(iface: Any) -> Optional[tuple[float, float, float, float]]
         return None
 
 
-def format_compact_layers(max_layers: int = 25, iface: Any = None) -> str:
+def _score_layer_relevance(lyr: Any, query_tokens: set[str], active_id: Optional[str], is_vis: bool) -> int:
+    score = 0
+    try:
+        if active_id is not None and lyr.id() == active_id:
+            score += 4
+        if hasattr(lyr, "selectedFeatureCount") and int(lyr.selectedFeatureCount()) > 0:
+            score += 3
+        name_tokens = {t for t in re.split(r"[^a-z0-9]+", str(lyr.name() or "").lower()) if len(t) >= 3}
+        if name_tokens & query_tokens:
+            score += 3
+        if hasattr(lyr, "fields") and callable(lyr.fields):
+            field_tokens = {
+                t for fn in lyr.fields().names()
+                for t in re.split(r"[^a-z0-9]+", str(fn or "").lower())
+                if len(t) >= 3
+            }
+            if field_tokens & query_tokens:
+                score += 2
+        if is_vis:
+            score += 1
+    except Exception:
+        pass
+    return score
+
+
+def format_compact_layers(max_layers: int = 25, iface: Any = None, query_text: str = "") -> str:
     """Return a compact bullet list of QGIS project layers for diff-gated turns."""
+    if not _is_on_gui_thread():
+        return "(unavailable)"
     try:
         import os
         from qgis.core import QgsProject, QgsVectorLayer, QgsRasterLayer
@@ -305,6 +456,22 @@ def format_compact_layers(max_layers: int = 25, iface: Any = None) -> str:
 
         view_bbox = _canvas_bbox_4326(iface)
         root = project.layerTreeRoot()
+
+        q_tokens = {
+            t for t in re.split(r"[^a-z0-9]+", str(query_text or "").lower()) if len(t) >= 3
+        }
+        if q_tokens:
+            scored = []
+            for idx, lyr in enumerate(layers):
+                try:
+                    node = root.findLayer(lyr.id()) if root is not None else None
+                    is_vis = (node is None or node.isVisible())
+                except Exception:
+                    is_vis = True
+                scored.append((-_score_layer_relevance(lyr, q_tokens, active_id, is_vis), idx, lyr))
+            scored.sort(key=lambda item: (item[0], item[1]))
+            layers = [item[2] for item in scored]
+
         lines: list[str] = [header] if header else []
         for lyr in layers[:max_layers]:
             try:
@@ -332,9 +499,33 @@ def format_compact_layers(max_layers: int = 25, iface: Any = None) -> str:
                 if isinstance(lyr, QgsVectorLayer):
                     geom = lyr.geometryType().name if hasattr(lyr.geometryType(), "name") else str(lyr.geometryType())
                     count = lyr.featureCount()
+                    extra_tags: list[str] = []
+                    lcrs = lyr.crs()
+                    if lcrs is not None and lcrs.isValid() and lcrs.authid():
+                        extra_tags.append(f"crs={lcrs.authid()}")
+                    gm = compute_layer_ground_metrics(lyr)
+                    if gm.get("area_km2", 0.0) > 0.0:
+                        extra_tags.append(f"area={gm['area_km2']}km2")
+                    elif gm.get("length_km", 0.0) > 0.0:
+                        extra_tags.append(f"len={gm['length_km']}km")
+                    try:
+                        sel_cnt = int(lyr.selectedFeatureCount())
+                        if sel_cnt > 0:
+                            extra_tags.append(f"selected={sel_cnt}")
+                    except Exception:
+                        pass
+                    try:
+                        fnames = [fn for fn in lyr.fields().names() if fn and not fn.startswith("_")]
+                        if fnames:
+                            shown = fnames[:6]
+                            more = f"+{len(fnames) - 6}" if len(fnames) > 6 else ""
+                            extra_tags.append(f"fields=[{','.join(shown)}{more}]")
+                    except Exception:
+                        pass
+                    extra_s = (", " + ", ".join(extra_tags)) if extra_tags else ""
                     lines.append(
                         f"- {name} (vector/{geom}, {count} features, {vis}"
-                        f"{hidden_tag}{view_tag}{deg_tag}{style_tag}{active_tag}{sample_tag})"
+                        f"{hidden_tag}{view_tag}{deg_tag}{extra_s}{style_tag}{active_tag}{sample_tag})"
                     )
                 elif isinstance(lyr, QgsRasterLayer):
                     lines.append(
@@ -518,3 +709,118 @@ def compact_project_context(
         out["processing_providers_truncated"] = True
 
     return out
+
+
+_FERMENT_TOOL_GROUPS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        "Boundary & Basemap",
+        (),
+        ("fetch_place_boundary", "load_basemap", "draw_polygon_layer", "geocode_place"),
+    ),
+    (
+        "DEM, Imagery & STAC",
+        ("dem", "elevation", "terrain", "hillshade", "slope", "flood", "sentinel", "stac", "cog", "satellite", "imagery"),
+        ("search_stac", "load_cog_layer", "search_sentinel1_live_scenes", "search_sentinel2_recent_scenes", "create_hillshade_layer"),
+    ),
+    (
+        "Google Earth Engine (cloud)",
+        ("gee", "earth engine", "worldcover", "dynamic world", "surface water", "jrc", "ndvi", "ndwi", "land cover", "landcover", "chirps", "era5", "hansen", "landsat"),
+        ("run_gee_script", "search_gee_catalog", "evaluate_gee_expression", "inspect_gee_pixel", "export_gee_to_drive"),
+    ),
+    (
+        "OSM, Open Data & OGC",
+        ("osm", "road", "river", "settlement", "building", "hospital", "school", "amenity", "poi", "overture", "wms", "wfs", "wcs", "open data"),
+        ("fetch_osm_features", "search_open_data", "load_ogc_layer", "load_layer"),
+    ),
+    (
+        "Spatial Analysis & Processing",
+        ("buffer", "clip", "intersect", "union", "dissolve", "reproject", "flood", "hydrolog", "watershed", "stream", "isochrone", "network", "route", "hotspot", "moran", "stat", "terrain", "query", "area", "length", "reclass"),
+        ("run_processing_algorithm", "chain_processing_algorithms", "analyze_hydrology", "analyze_network_access", "analyze_spatial_stats", "analyze_terrain_advanced", "query_features", "run_qgis_code"),
+    ),
+    (
+        "Cartography, Visual QA & Deliverables",
+        (),
+        ("set_layer_style", "reorder_layers", "toggle_layer_visibility", "capture_canvas", "project_hygiene", "export_layer", "export_webmap", "multi_map_layout", "create_report_artifact"),
+    ),
+)
+
+
+def build_ferment_scope_brief(
+    user_message: str,
+    available_tools: list[str] | set[str],
+    layers_summary: str = "",
+    gee_ready: bool = False,
+    processing_providers: Optional[list[str]] = None,
+) -> str:
+    """Build a Ferment-style pre-planning scope brief from live tools and the request."""
+    avail = set(available_tools or ())
+    low = str(user_message or "").lower()
+
+    scoped_lines: list[str] = []
+    for group_name, keywords, candidates in _FERMENT_TOOL_GROUPS:
+        if keywords and not any(kw in low for kw in keywords):
+            continue
+        present = [t for t in candidates if t in avail]
+        if present:
+            scoped_lines.append(f"- {group_name}: {', '.join(f'`{t}`' for t in present)}")
+
+    strategy: list[str] = [
+        "Use a metric projected CRS (e.g., local UTM zone) for all distance, buffer, and area calculations.",
+    ]
+    wants_gee = any(
+        kw in low for kw in ("gee", "earth engine", "worldcover", "dynamic world", "jrc", "surface water", "land cover", "landcover")
+    )
+    wants_local_vec = any(
+        kw in low for kw in ("gpkg", "geopackage", "polygon", "intersect", "osm", "road", "settlement", "clip", "qgis")
+    )
+    if wants_gee:
+        gee_state = "ready" if gee_ready else "available (auto-initializes on first call)"
+        strategy.append(
+            f"GEE vs local split (GEE {gee_state}): run cloud composites, WorldCover, JRC Surface Water, "
+            "and GEE area stats directly in `run_gee_script(..., clip_layer=...)` — do NOT call bare "
+            "`ee.Initialize()`. Use local STAC/COG only when local GDAL/GPKG/vectorization or vector intersection is required."
+        )
+    if any(kw in low for kw in ("dem", "elevation", "hillshade", "flood", "terrain")):
+        strategy.append(
+            "DEM coverage: if `search_stac` returns `requires_mosaic=true`, pass ALL `mosaic_urls` "
+            "together to `load_cog_layer(urls=[...])` in one call before clipping or running hillshade/analysis."
+        )
+    if wants_local_vec:
+        strategy.append(
+            "GPKG exports: use `export_layer(..., table_name=..., append=True)` so multiple tables never overwrite each other."
+        )
+    strategy.append(
+        "Verification: check canvas coverage/styling via Visual QA at major milestones and before exporting PDFs/webmaps; "
+        "compute every numeric claim from tools before putting it in layout notes or the final summary."
+    )
+
+    existing_block = ""
+    ls = str(layers_summary or "").strip()
+    if ls and ls not in ("(none)", "(unavailable)"):
+        existing_block = f"\nExisting project layers to consider reusing:\n{ls[:700]}\n"
+
+    providers_line = ""
+    provs = [str(p).strip() for p in (processing_providers or []) if str(p).strip()]
+    if provs:
+        providers_line = f"Installed QGIS Processing providers: {', '.join(provs)}\n"
+
+    tools_block = "\n".join(scoped_lines) if scoped_lines else "- (all registered tools available)"
+    strat_block = "\n".join(f"- {s}" for s in strategy)
+
+    return (
+        "\n\n[Ferment Scoping & Planning Phase — Read-Only Discovery First]\n"
+        f"{providers_line}"
+        f"Scoped available tools:\n{tools_block}\n"
+        f"Key procedure & CRS strategy:\n{strat_block}"
+        f"{existing_block}\n"
+        "Phase A (Scope — read-only tools ONLY, max 3 turns): Before drawing the plan, inspect what exists and what tools/processes are available:\n"
+        "- Call `get_project_context` / `get_layer_schema` if existing layers need inspection.\n"
+        "- Call `discover_qgis_algorithms` / `get_algorithm_parameters` to verify exact Processing algorithm IDs and parameters you intend to use.\n"
+        "- Call `search_gee_catalog` (for GEE datasets) or `search_stac` (for DEM/imagery tile coverage) when relevant.\n"
+        "- Mutating tools are BLOCKED during this phase (do not load, modify, or export anything yet).\n\n"
+        "Phase B (Propose Plan): Once scoped, present a concise structured plan grounded in your discovered tools & processes:\n"
+        "1. Scope & Strategy (existing layers to reuse, verified CRS, and GEE vs local QGIS split)\n"
+        "2. Phased Procedure (numbered phases naming the exact verified tools/algorithm IDs and per-phase verification check)\n"
+        "3. Deliverables Checklist (every layer, table, webmap, or PDF requested)\n"
+        "Then ask the user to approve (\"go\", \"yes\", or \"proceed\") before executing."
+    )

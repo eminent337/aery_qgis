@@ -140,26 +140,39 @@ def _apply_blend_mode(layer, blend_mode: str) -> None:
         pass
 
 
-def _build_vector_symbol(geom_type, color: str, outline_only: bool, outline_color: str, outline_width: float):
+def _build_vector_symbol(
+    geom_type,
+    color: str,
+    outline_only: bool,
+    outline_color: str,
+    outline_width: float,
+    marker_size: Optional[float] = None,
+):
     from qgis.core import Qgis, QgsFillSymbol, QgsLineSymbol, QgsMarkerSymbol
 
     if geom_type == Qgis.GeometryType.Point:
-        return QgsMarkerSymbol.createSimple({
+        props = {
             "color": color,
             "outline_color": outline_color,
             "outline_width": str(outline_width),
-        })
+        }
+        if marker_size is not None:
+            props["size"] = str(max(0.5, float(marker_size)))
+        return QgsMarkerSymbol.createSimple(props)
     if geom_type == Qgis.GeometryType.Line:
         return QgsLineSymbol.createSimple({
-            "color": outline_color if outline_only else color,
+            "color": outline_color or color,
             "width": str(outline_width),
         })
     fill = "0,0,0,0" if outline_only else color
-    return QgsFillSymbol.createSimple({
+    props = {
         "color": fill,
         "outline_color": outline_color,
         "outline_width": str(outline_width),
-    })
+    }
+    if outline_only:
+        props["style"] = "no"
+    return QgsFillSymbol.createSimple(props)
 
 
 def apply_pro_layer_style(
@@ -180,6 +193,7 @@ def apply_pro_layer_style(
     opacity: Optional[float] = None,
     blend_mode: str = "",
     label_field: str = "",
+    marker_size: Optional[float] = None,
     # Optional extra kwargs for Wave 1 cartography features
     null_class_color: str = "",
     null_class_label: str = "No data",
@@ -188,6 +202,7 @@ def apply_pro_layer_style(
     """Apply professional symbology to both vector and raster layers in QGIS 4."""
     from PyQt6.QtGui import QColor, QFont
     from qgis.core import (
+        Qgis,
         QgsCategorizedSymbolRenderer,
         QgsClassificationEqualInterval,
         QgsClassificationQuantile,
@@ -332,9 +347,27 @@ def apply_pro_layer_style(
         }
 
     if isinstance(layer, QgsVectorLayer):
-        eff_outline = outline_color or ("#dc2626" if outline_only else "#0f172a")
-        eff_width = float(outline_width if outline_width is not None else 0.8)
         gt = layer.geometryType()
+        if (
+            gt == Qgis.GeometryType.Polygon
+            and not bool(outline_only)
+            and opacity is not None
+            and float(opacity) <= 0.01
+            and (bool(outline_color) or outline_width is not None)
+        ):
+            outline_only = True
+            opacity = 1.0
+            notes.append(
+                "opacity=0 with outline_color/outline_width on a polygon auto-enabled outline_only=True "
+                "(transparent fill, layer opacity 1.0) so the boundary stays visible."
+            )
+        if gt == Qgis.GeometryType.Line:
+            eff_outline = outline_color or color or "#0f172a"
+        elif gt == Qgis.GeometryType.Polygon and outline_only:
+            eff_outline = outline_color or color or "#dc2626"
+        else:
+            eff_outline = outline_color or "#0f172a"
+        eff_width = float(outline_width if outline_width is not None else 0.8)
         applied_mode = "single"
 
         if req_mode == "keep":
@@ -374,7 +407,7 @@ def apply_pro_layer_style(
             if choice.get("categorical_hint"):
                 notes.append(choice["categorical_hint"])
             renderer = QgsGraduatedSymbolRenderer(field)
-            base_sym = _build_vector_symbol(gt, color, False, eff_outline, max(0.3, eff_width * 0.6))
+            base_sym = _build_vector_symbol(gt, color, False, eff_outline, max(0.3, eff_width * 0.6), marker_size=marker_size)
             renderer.setSourceSymbol(base_sym)
 
             # Perceptual OKLab ramp (auto-diverging zero-centered when data spans zero)
@@ -433,16 +466,36 @@ def apply_pro_layer_style(
             palette = generate_oklab_categorical_palette(len(vals))
             cats = []
             for idx, v in enumerate(vals):
-                sym = _build_vector_symbol(gt, palette[idx % len(palette)], outline_only, eff_outline, eff_width)
+                sym = _build_vector_symbol(gt, palette[idx % len(palette)], outline_only, eff_outline, eff_width, marker_size=marker_size)
                 cats.append(QgsRendererCategory(v, sym, str(v)))
             renderer = QgsCategorizedSymbolRenderer(field, cats)
             layer.setRenderer(renderer)
             style_qa = assess_vector_style_qa(layer, renderer, field=field)
             applied_mode = f"categorized:{field} ({len(cats)} categories)"
         else:
-            sym = _build_vector_symbol(gt, color, bool(outline_only), eff_outline, eff_width)
+            sym = _build_vector_symbol(gt, color, bool(outline_only), eff_outline, eff_width, marker_size=marker_size)
             layer.setRenderer(QgsSingleSymbolRenderer(sym))
             applied_mode = "outline_only" if outline_only else f"single:{color}"
+
+        if marker_size is not None and gt == Qgis.GeometryType.Point:
+            eff_sz = max(0.5, float(marker_size))
+            ren = layer.renderer()
+            if isinstance(ren, QgsCategorizedSymbolRenderer):
+                for idx, cat in enumerate(ren.categories()):
+                    c_sym = cat.symbol()
+                    if c_sym is not None:
+                        c_copy = c_sym.clone()
+                        c_copy.setSize(eff_sz)
+                        ren.updateCategorySymbol(idx, c_copy)
+            elif isinstance(ren, QgsGraduatedSymbolRenderer):
+                for idx, rng in enumerate(ren.ranges()):
+                    r_sym = rng.symbol()
+                    if r_sym is not None:
+                        r_copy = r_sym.clone()
+                        r_copy.setSize(eff_sz)
+                        ren.updateRangeSymbol(idx, r_copy)
+            elif ren is not None and hasattr(ren, "symbol") and ren.symbol() is not None:
+                ren.symbol().setSize(eff_sz)
 
         eff_opacity = None
         if opacity is not None:
@@ -463,6 +516,7 @@ def apply_pro_layer_style(
             if _lbl_warn:
                 notes.append(_lbl_warn)
 
+        layer.setCustomProperty("aery/styled", True)
         layer.triggerRepaint()
         if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
             iface.mapCanvas().refresh()
@@ -1593,7 +1647,7 @@ def create_hillshade_layer(
     altitude: float = 45.0,
     z_factor: float = 1.0,
     output_path: str = "",
-    opacity: float = 0.6,
+    opacity: float = 0.35,
     blend_mode: str = "multiply",
     background: bool = False,
     iface=None,
@@ -1681,6 +1735,32 @@ def create_hillshade_layer(
             blend_mode=blend_mode,
             iface=iface,
         )
+        source_dem_hidden = False
+        try:
+            src_ren = layer.renderer()
+            src_type = str(src_ren.type() or "").lower() if src_ren is not None else ""
+            if src_type == "singlebandgray":
+                root = proj.layerTreeRoot()
+                has_visible_basemap = False
+                for node in root.findLayers():
+                    if not node.isVisible():
+                        continue
+                    lyr_n = node.layer()
+                    if lyr_n is None or lyr_n.id() == layer.id() or lyr_n.id() == hs.id():
+                        continue
+                    if isinstance(lyr_n, QgsRasterLayer):
+                        prov_l = str(lyr_n.providerType() or "").lower()
+                        src_l = str(lyr_n.source() or "").lower()
+                        if prov_l in ("wms", "xyz", "wmts") or "type=xyz" in src_l:
+                            has_visible_basemap = True
+                            break
+                if has_visible_basemap:
+                    src_node = root.findLayer(layer.id())
+                    if src_node is not None and src_node.isVisible():
+                        src_node.setItemVisibilityChecked(False)
+                        source_dem_hidden = True
+        except Exception:
+            pass
         try:
             auto_order_layers(iface=None)
         except Exception:
@@ -1699,6 +1779,7 @@ def create_hillshade_layer(
             "z_factor": float(z_factor),
             "opacity": float(opacity),
             "blend_mode": str(blend_mode),
+            **({"source_dem_hidden": True} if source_dem_hidden else {}),
         }
 
     if background:

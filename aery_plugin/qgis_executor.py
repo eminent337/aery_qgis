@@ -163,6 +163,26 @@ def _sanitize_code(code: str) -> str:
             "export_processing_model tool to generate a valid QGIS .model3 file."
         )
     return code
+def _ensure_system_proj_paths() -> None:
+    """Restore system PROJ search paths if a wheel-bundled proj.db (e.g. rasterio/fiona) leaked in."""
+    if not os.path.isfile("/usr/share/proj/proj.db"):
+        return
+    bad_markers = ("rasterio/proj_data", "fiona/proj_data")
+    for var in ("PROJ_DATA", "PROJ_LIB"):
+        val = os.environ.get(var, "")
+        if val and any(m in val for m in bad_markers):
+            os.environ[var] = "/usr/share/proj"
+    try:
+        import sys as _sys
+        osr_mod = _sys.modules.get("osgeo.osr")
+        if osr_mod is not None and hasattr(osr_mod, "GetPROJSearchPaths") and hasattr(osr_mod, "SetPROJSearchPaths"):
+            cur_paths = list(osr_mod.GetPROJSearchPaths() or [])
+            if any(any(m in str(p) for m in bad_markers) for p in cur_paths):
+                osr_mod.SetPROJSearchPaths(["/usr/share/proj"])
+    except Exception:
+        pass
+
+
 def _build_globals() -> dict[str, Any]:
     """Import every useful QGIS/PyQt6/geo class once and cache."""
     global _GLOBALS_CACHE
@@ -185,41 +205,17 @@ def _build_globals() -> dict[str, Any]:
         "itertools": _it,
     })
 
-    # ── QGIS Core — dynamically import every class to avoid version conflicts ──
+    # ── QGIS Core — auto-export Qgis and all Qgs* symbols to avoid NameError ──
     try:
         import qgis.core as qc
-        core_classes = [
-            "Qgis", "QgsApplication", "QgsCoordinateReferenceSystem", "QgsCoordinateTransform",
-            "QgsCoordinateTransformContext", "QgsDataSourceUri", "QgsDistanceArea", "QgsExpression",
-            "QgsExpressionContext", "QgsExpressionContextUtils", "QgsFeature", "QgsFeatureRequest",
-            "QgsField", "QgsFields", "QgsGeometry", "QgsLayerTreeGroup", "QgsLayerTreeLayer",
-            "QgsMapLayer", "QgsMapLayerType", "QgsMapSettings", "QgsMapThemeCollection",
-            "QgsMarkerSymbol", "QgsMessageLog", "QgsPainting", "QgsPalLayerSettings", "QgsPoint", "QgsPointCloudLayer",
-            "QgsPointXY", "QgsProcessing", "QgsProcessingContext", "QgsProcessingException",
-            "QgsProcessingFeedback", "QgsProcessingParameterRasterDestination", "QgsProcessingUtils",
-            "QgsProject", "QgsRasterBandStats", "QgsRasterLayer",
-            "QgsRectangle", "QgsRendererRange", "QgsSingleSymbolRenderer", "QgsSpatialIndex",
-            "QgsSymbol", "QgsSymbolLayer", "QgsTextFormat", "QgsVectorDataProvider", "QgsVectorFileWriter",
-            "QgsVectorLayer", "QgsVectorLayerUtils", "QgsWkbTypes",
-            # Layout classes
-            # Layout and Cartography classes
-            "QgsLayout", "QgsLayoutItemLabel", "QgsLayoutItemLegend", "QgsLayoutItemMap",
-            "QgsLayoutItemMapGrid", "QgsLayoutItemMapOverview", "QgsLayoutItemNorthArrow",
-            "QgsLayoutItemPage", "QgsLayoutItemPicture", "QgsLayoutItemScaleBar",
-            "QgsLayoutItemPolygon", "QgsLayoutItemPolyline", "QgsLayoutItemHtml",
-            "QgsLayoutItemAttributeTable", "QgsLayoutMeasurement", "QgsLayoutObject",
-            "QgsLayoutPoint", "QgsLayoutSize", "QgsLayoutUnit", "QgsLayoutItem",
-            "QgsLayoutUnits", "QgsPageLayout", "QgsPrintLayout", "QgsLayoutExporter",
-            # Pseudocolor/renderer & Symbology
-            "QgsFillSymbol", "QgsLineSymbol", "QgsSimpleFillSymbolLayer", "QgsSimpleLineSymbolLayer",
-            "QgsSimpleMarkerSymbolLayer", "QgsCategorizedSymbolRenderer", "QgsRendererCategory",
-            "QgsColorRampShader", "QgsRasterShader", "QgsSingleBandPseudoColorRenderer",
-            "QgsSingleBandGrayRenderer", "QgsGraduatedSymbolRenderer", "QgsClassificationQuantile",
-            "QgsVectorLayerSimpleLabeling"
-        ]
-        for name in core_classes:
-            if hasattr(qc, name):
-                g[name] = getattr(qc, name)
+        for name in dir(qc):
+            if name == "Qgis" or name.startswith("Qgs"):
+                try:
+                    g[name] = getattr(qc, name)
+                except Exception:
+                    continue
+        if hasattr(qc, "QgsVectorLayerSimpleLabeling"):
+            g.setdefault("QgsVectorLayerLabeling", qc.QgsVectorLayerSimpleLabeling)
     except ImportError:
         pass
 
@@ -273,17 +269,54 @@ def _build_globals() -> dict[str, Any]:
     except ImportError:
         g["processing"] = None
 
-    # ── Optional scientific stack ──
+    # ── QGIS 4 compatibility shims for common LLM hallucinations ──
+    try:
+        from qgis.core import (
+            Qgis,
+            QgsColorRampShader,
+            QgsCoordinateReferenceSystem,
+            QgsFeature,
+            QgsPalLayerSettings,
+            QgsVectorFileWriter,
+        )
+        if not hasattr(QgsCoordinateReferenceSystem, "authId") and hasattr(QgsCoordinateReferenceSystem, "authid"):
+            def _aery_crs_auth_id(self):
+                return self.authid()
+            QgsCoordinateReferenceSystem.authId = _aery_crs_auth_id
+        if not hasattr(QgsPalLayerSettings, "setTextFormat") and hasattr(QgsPalLayerSettings, "setFormat"):
+            def _aery_pal_set_text_format(self, fmt):
+                return self.setFormat(fmt)
+            QgsPalLayerSettings.setTextFormat = _aery_pal_set_text_format
+        if not hasattr(QgsColorRampShader, "ColorrampItem") and hasattr(QgsColorRampShader, "ColorRampItem"):
+            QgsColorRampShader.ColorrampItem = QgsColorRampShader.ColorRampItem
+        _lp = getattr(Qgis, "LabelPlacement", None)
+        if _lp is not None and not hasattr(_lp, "OrderedPositionAroundPoint") and hasattr(_lp, "OrderedPositionsAroundPoint"):
+            _lp.OrderedPositionAroundPoint = _lp.OrderedPositionsAroundPoint
+        if not hasattr(QgsFeature, "items"):
+            def _aery_feature_items(self):
+                return [(fld.name(), self[fld.name()]) for fld in self.fields()]
+            QgsFeature.items = _aery_feature_items
+        _aoef = getattr(QgsVectorFileWriter, "ActionOnExistingFile", None)
+        if _aoef is not None and hasattr(_aoef, "CreateOrOverwriteLayer"):
+            if not hasattr(_aoef, "CreateOrAppendLayer"):
+                _aoef.CreateOrAppendLayer = _aoef.CreateOrOverwriteLayer
+            if not hasattr(_aoef, "CreateOrAppend"):
+                _aoef.CreateOrAppend = _aoef.CreateOrOverwriteLayer
+    except Exception:
+        pass
+
+    # ── Optional scientific stack (skip rasterio/fiona to avoid stale bundled proj.db) ──
     for mod_name, alias in [
         ("numpy", "np"), ("pandas", "pd"), ("matplotlib.pyplot", "plt"),
         ("scipy", "scipy"), ("sklearn", "sklearn"), ("shapely.geometry", "shapely_geom"),
-        ("geopandas", "gpd"), ("rasterio", "rasterio"), ("fiona", "fiona"),
+        ("geopandas", "gpd"),
         ("pyproj", "pyproj"), ("networkx", "nx"),
     ]:
         try:
             g[alias] = __import__(mod_name, fromlist=[""])
         except ImportError:
             pass
+    _ensure_system_proj_paths()
 
     # Import _build_leaflet_html from geospatial_tools (single source of truth)
     try:
@@ -362,6 +395,50 @@ def _build_globals() -> dict[str, Any]:
         g.update(make_code_helpers())
     except Exception:
         pass
+
+    try:
+        from qgis.core import (
+            Qgis,
+            QgsCoordinateReferenceSystem,
+            QgsCoordinateTransform,
+            QgsDistanceArea,
+            QgsFeature,
+            QgsFeatureRequest,
+            QgsField,
+            QgsFields,
+            QgsGeometry,
+            QgsPointXY,
+            QgsProject,
+            QgsRasterLayer,
+            QgsRectangle,
+            QgsSpatialIndex,
+            QgsVectorLayer,
+        )
+        g.update({
+            "Qgis": Qgis,
+            "QgsProject": QgsProject,
+            "QgsVectorLayer": QgsVectorLayer,
+            "QgsRasterLayer": QgsRasterLayer,
+            "QgsGeometry": QgsGeometry,
+            "QgsFeature": QgsFeature,
+            "QgsField": QgsField,
+            "QgsFields": QgsFields,
+            "QgsPointXY": QgsPointXY,
+            "QgsRectangle": QgsRectangle,
+            "QgsSpatialIndex": QgsSpatialIndex,
+            "QgsDistanceArea": QgsDistanceArea,
+            "QgsCoordinateReferenceSystem": QgsCoordinateReferenceSystem,
+            "QgsCoordinateTransform": QgsCoordinateTransform,
+            "QgsFeatureRequest": QgsFeatureRequest,
+        })
+    except Exception:
+        pass
+    if "processing" not in g:
+        try:
+            import processing as _proc_mod
+            g["processing"] = _proc_mod
+        except Exception:
+            pass
 
     _GLOBALS_CACHE = g
     return g
@@ -590,6 +667,7 @@ def _prepare_gdal_processing_params(algorithm: str, alg, parameters: dict, ctx, 
         QgsApplication,
         QgsProcessingException,
         QgsProcessingParameterRasterDestination,
+        QgsProcessingParameterVectorDestination,
         QgsProject,
         QgsRasterLayer,
         QgsVectorLayer,
@@ -670,6 +748,10 @@ def _prepare_gdal_processing_params(algorithm: str, alg, parameters: dict, ctx, 
 
     # 2) Auto-reproject mismatched MASK vector CRS for gdal:cliprasterbymasklayer.
     if alg_id.lower() == "gdal:cliprasterbymasklayer":
+        if "ALPHA" in params:
+            _alpha_val = params.pop("ALPHA")
+            if params.get("ALPHA_BAND") in (None, ""):
+                params["ALPHA_BAND"] = _alpha_val
         if params.get("NODATA") in (None, ""):
             _nd = None
             if isinstance(inp, QgsRasterLayer) and inp.isValid():
@@ -806,15 +888,44 @@ def _prepare_gdal_processing_params(algorithm: str, alg, parameters: dict, ctx, 
             if parent_dir:
                 os.makedirs(parent_dir, exist_ok=True)
             params["OUTPUT"] = out_str
-    elif isinstance(params.get("OUTPUT"), str):
-        out_str = params["OUTPUT"].strip()
-        if out_str and out_str.upper() != "TEMPORARY_OUTPUT" and not out_str.lower().startswith("memory:"):
-            parent_dir = os.path.dirname(os.path.abspath(out_str))
-            if parent_dir:
-                try:
+    else:
+        is_gdal_vector_out = alg_low in ("gdal:polygonize", "gdal:contour", "gdal:contour_polygon")
+        if not is_gdal_vector_out and alg is not None:
+            try:
+                out_def = alg.parameterDefinition("OUTPUT")
+                if isinstance(out_def, QgsProcessingParameterVectorDestination):
+                    is_gdal_vector_out = True
+            except Exception:
+                pass
+        if is_gdal_vector_out:
+            out_val = params.get("OUTPUT")
+            out_str = str(out_val).strip() if out_val is not None else ""
+            bad_vec_out = (
+                not out_str
+                or out_str.upper() == "TEMPORARY_OUTPUT"
+                or out_str.lower().startswith("memory:")
+                or not out_str.lower().endswith((".gpkg", ".shp", ".geojson", ".fgb", ".sqlite"))
+            )
+            if bad_vec_out:
+                proj_file = proj.fileName()
+                out_dir = os.path.join(os.path.dirname(proj_file), "outputs") if proj_file else _tempfile.gettempdir()
+                os.makedirs(out_dir, exist_ok=True)
+                slug = _re.sub(r"[^a-zA-Z0-9_-]+", "_", alg_id.split(":")[-1]).strip("_") or "gdal_vec"
+                params["OUTPUT"] = os.path.join(out_dir, f"{slug}_{int(_time.time() * 1000)}.gpkg")
+            else:
+                parent_dir = os.path.dirname(os.path.abspath(out_str))
+                if parent_dir:
                     os.makedirs(parent_dir, exist_ok=True)
-                except Exception:
-                    pass
+                params["OUTPUT"] = out_str
+        elif isinstance(params.get("OUTPUT"), str):
+            out_str = params["OUTPUT"].strip()
+            if out_str and out_str.upper() != "TEMPORARY_OUTPUT" and not out_str.lower().startswith("memory:"):
+                parent_dir = os.path.dirname(os.path.abspath(out_str))
+                if parent_dir:
+                    try:
+                        os.makedirs(parent_dir, exist_ok=True)
+                    except Exception:
+                        pass
 
     return params
 
@@ -904,6 +1015,7 @@ class QGISCodeExecutor(QObject):
         self.audit_dir = audit_dir
         self.run_id = str(uuid.uuid4())
         self._user_vars: dict[str, Any] = {}
+        self._dropped_vars: dict[str, str] = {}
         # Dual-queue: priority deque for interactive / blocking requests;
         # normal queue for fire-and-forget run_code calls.
         self._priority_queue: deque = deque()
@@ -957,6 +1069,15 @@ class QGISCodeExecutor(QObject):
         self._timer = QTimer()
         self._timer.timeout.connect(self._process_queue)
         self._timer.start(100)  # 100ms — less CPU waste when idle
+
+    def get_kept_var_names(self) -> list[str]:
+        """Return up to the 20 most recent persisted user/agent variable names."""
+        return list(self._user_vars.keys())[-20:]
+
+    def clear_user_vars(self) -> None:
+        """Clear persisted REPL variables and dropped-variable hints."""
+        self._user_vars.clear()
+        self._dropped_vars.clear()
 
     def _process_queue(self):
         from qgis.core import QgsProject
@@ -1052,6 +1173,8 @@ class QGISCodeExecutor(QObject):
                         # in the thread pool + event pumping) so heavy algorithms don't
                         # freeze the UI or block the event loop. Restored in the finally.
                         _orig_processing_run = None
+                        _qgis_proc_mod = None
+                        _orig_qgis_processing_run = None
                         if g.get("processing") is not None:
                             _orig_processing_run = g["processing"].run
 
@@ -1080,6 +1203,155 @@ class QGISCodeExecutor(QObject):
                                 )
 
                             g["processing"].run = _aery_async_processing_run
+                            try:
+                                _qgis_proc_mod = _sys_mod.modules.get("qgis.processing")
+                                if _qgis_proc_mod is None:
+                                    import qgis.processing as _qgis_proc_mod
+                                if _qgis_proc_mod is not None and hasattr(_qgis_proc_mod, "run"):
+                                    _orig_qgis_processing_run = _qgis_proc_mod.run
+                                    _qgis_proc_mod.run = _aery_async_processing_run
+                            except Exception:
+                                _qgis_proc_mod = None
+                                _orig_qgis_processing_run = None
+                        _orig_write_vec = None
+                        _orig_write_vec_v3 = None
+                        _vfw_cls = None
+                        try:
+                            from qgis.core import QgsVectorFileWriter as _vfw_cls
+                            _orig_write_vec = getattr(_vfw_cls, "writeAsVectorFormat", None)
+                            _orig_write_vec_v3 = getattr(_vfw_cls, "writeAsVectorFormatV3", None)
+                        except Exception:
+                            _vfw_cls = None
+                            _orig_write_vec = None
+                            _orig_write_vec_v3 = None
+                        if _vfw_cls is not None and callable(_orig_write_vec_v3):
+                            def _aery_safe_write_as_vector_format_v3(layer, file_name, transform_ctx, options, *rest, **kwargs):
+                                if (
+                                    isinstance(file_name, str)
+                                    and file_name.lower().endswith(".gpkg")
+                                    and isinstance(options, _vfw_cls.SaveVectorOptions)
+                                ):
+                                    os.makedirs(os.path.dirname(os.path.abspath(file_name)), exist_ok=True)
+                                    if os.path.isfile(file_name) and os.path.getsize(file_name) == 0:
+                                        try:
+                                            os.remove(file_name)
+                                        except OSError:
+                                            pass
+                                    layer_nm = str(getattr(options, "layerName", "") or "").strip()
+                                    if (
+                                        not os.path.isfile(file_name)
+                                        and options.actionOnExistingFile == _vfw_cls.ActionOnExistingFile.CreateOrOverwriteLayer
+                                    ):
+                                        options.actionOnExistingFile = _vfw_cls.ActionOnExistingFile.CreateOrOverwriteFile
+                                    elif (
+                                        layer_nm
+                                        and os.path.isfile(file_name)
+                                        and options.actionOnExistingFile == _vfw_cls.ActionOnExistingFile.CreateOrOverwriteFile
+                                    ):
+                                        options.actionOnExistingFile = _vfw_cls.ActionOnExistingFile.CreateOrOverwriteLayer
+                                    if not getattr(options, "attributes", None) and hasattr(layer, "fields"):
+                                        _keep_idx = [i for i, f in enumerate(layer.fields()) if f.name().lower() != "fid"]
+                                        if len(_keep_idx) < len(layer.fields()):
+                                            options.attributes = _keep_idx
+                                    if hasattr(layer, "source") and hasattr(layer, "materialize"):
+                                        try:
+                                            _src_path = str(layer.source() or "").split("|", 1)[0].strip()
+                                            if (
+                                                _src_path
+                                                and not _src_path.lower().startswith(("/vsi", "http://", "https://", "memory:"))
+                                                and os.path.realpath(_src_path) == os.path.realpath(file_name)
+                                            ):
+                                                from qgis.core import QgsFeatureRequest
+                                                layer = layer.materialize(QgsFeatureRequest())
+                                        except Exception:
+                                            pass
+                                return _orig_write_vec_v3(layer, file_name, transform_ctx, options, *rest, **kwargs)
+                            try:
+                                _vfw_cls.writeAsVectorFormatV3 = staticmethod(_aery_safe_write_as_vector_format_v3)
+                            except Exception:
+                                _orig_write_vec_v3 = None
+                        if _vfw_cls is not None and callable(_orig_write_vec):
+                            def _aery_safe_write_as_vector_format(*args, **kwargs):
+                                third_arg = args[2] if len(args) >= 3 else kwargs.get("fileEncoding")
+                                if len(args) >= 2 and not isinstance(third_arg, _vfw_cls.SaveVectorOptions):
+                                    layer = args[0]
+                                    file_str = str(args[1] or "")
+                                    file_enc = args[2] if len(args) >= 3 else kwargs.get("fileEncoding", "UTF-8")
+                                    dest_or_ct = args[3] if len(args) >= 4 else kwargs.get("destCRS", kwargs.get("ct"))
+                                    driver_name = args[4] if len(args) >= 5 else kwargs.get("driverName", "")
+                                    only_selected = args[5] if len(args) >= 6 else kwargs.get("onlySelected", False)
+                                    ds_options = args[6] if len(args) >= 7 else kwargs.get("datasourceOptions")
+                                    layer_options = args[7] if len(args) >= 8 else (
+                                        kwargs.get("layerOptions")
+                                        if kwargs.get("layerOptions") is not None
+                                        else kwargs.get("options")
+                                    )
+                                    explicit_layer_name = str(kwargs.get("layerName") or "").strip()
+                                    skip_attrs = args[8] if len(args) >= 9 else kwargs.get("skipAttributeCreation", False)
+                                    attributes = args[16] if len(args) >= 17 else kwargs.get("attributes")
+
+                                    drv = str(driver_name or "").strip().lower()
+                                    is_gpkg = drv in ("gpkg", "geopackage") or (not drv and file_str.lower().endswith(".gpkg"))
+                                    lopts = [str(o) for o in (layer_options or []) if o is not None]
+                                    layer_nm = explicit_layer_name
+                                    non_name_lopts = []
+                                    for _opt in lopts:
+                                        _opt_up = _opt.upper()
+                                        if _opt_up.startswith("LAYER_NAME=") or _opt_up.startswith("LAYERNAME="):
+                                            if not layer_nm:
+                                                layer_nm = _opt.split("=", 1)[1].strip()
+                                        else:
+                                            non_name_lopts.append(_opt)
+                                    if is_gpkg and layer_nm:
+                                        from qgis.core import QgsCoordinateTransform
+                                        os.makedirs(os.path.dirname(os.path.abspath(file_str)), exist_ok=True)
+                                        opts = _vfw_cls.SaveVectorOptions()
+                                        opts.driverName = "GPKG"
+                                        opts.fileEncoding = str(file_enc or "UTF-8")
+                                        opts.layerName = layer_nm
+                                        if os.path.isfile(file_str):
+                                            opts.actionOnExistingFile = _vfw_cls.ActionOnExistingFile.CreateOrOverwriteLayer
+                                        else:
+                                            opts.actionOnExistingFile = _vfw_cls.ActionOnExistingFile.CreateOrOverwriteFile
+                                        if ds_options:
+                                            opts.datasourceOptions = [str(o) for o in ds_options if o is not None]
+                                        if non_name_lopts:
+                                            opts.layerOptions = non_name_lopts
+                                        opts.onlySelectedFeatures = bool(only_selected) and (
+                                            not hasattr(layer, "selectedFeatureCount")
+                                            or layer.selectedFeatureCount() > 0
+                                        )
+                                        opts.skipAttributeCreation = bool(skip_attrs)
+                                        if isinstance(dest_or_ct, QgsCoordinateTransform):
+                                            opts.ct = dest_or_ct
+                                        elif (
+                                            dest_or_ct is not None
+                                            and hasattr(dest_or_ct, "isValid")
+                                            and dest_or_ct.isValid()
+                                            and hasattr(layer, "crs")
+                                            and dest_or_ct != layer.crs()
+                                        ):
+                                            opts.ct = QgsCoordinateTransform(
+                                                layer.crs(), dest_or_ct, QgsProject.instance().transformContext()
+                                            )
+                                        if attributes is not None:
+                                            opts.attributes = list(attributes)
+                                        elif hasattr(layer, "fields"):
+                                            _keep_idx = [i for i, f in enumerate(layer.fields()) if f.name().lower() != "fid"]
+                                            if len(_keep_idx) < len(layer.fields()):
+                                                opts.attributes = _keep_idx
+                                        _v3_fn = _orig_write_vec_v3 or _vfw_cls.writeAsVectorFormatV3
+                                        res_v3 = _v3_fn(
+                                            layer, file_str, QgsProject.instance().transformContext(), opts
+                                        )
+                                        if isinstance(res_v3, tuple) and len(res_v3) >= 2:
+                                            return (res_v3[0], res_v3[1])
+                                        return (res_v3, "")
+                                return _orig_write_vec(*args, **kwargs)
+                            try:
+                                _vfw_cls.writeAsVectorFormat = staticmethod(_aery_safe_write_as_vector_format)
+                            except Exception:
+                                _orig_write_vec = None
                         try:
                             # DEFENSIVE: Clear any stale canvas background on GUI thread before executing tool code
                             # This prevents "magic static image" from previous runs persisting
@@ -1101,12 +1373,42 @@ class QGISCodeExecutor(QObject):
                             exec_ns: dict[str, Any] = dict(g)
                             for _uv_k in list(self._user_vars.keys()):
                                 _uv_v = self._user_vars[_uv_k]
-                                if _is_deleted_sip(_uv_v):
+                                if (
+                                    isinstance(_uv_v, tuple)
+                                    and len(_uv_v) == 3
+                                    and _uv_v[0] == "__aery_layer_ref__"
+                                ):
+                                    _live_lyr = QgsProject.instance().mapLayer(_uv_v[1])
+                                    if _live_lyr is not None and not _is_deleted_sip(_live_lyr):
+                                        exec_ns[_uv_k] = _live_lyr
+                                    else:
+                                        self._user_vars.pop(_uv_k, None)
+                                        self._dropped_vars[_uv_k] = (
+                                            f"layer '{_uv_v[2]}' (id={_uv_v[1]}) was removed from the project"
+                                        )
+                                elif _is_deleted_sip(_uv_v):
                                     self._user_vars.pop(_uv_k, None)
+                                    self._dropped_vars[_uv_k] = "its underlying Qt/QGIS object was deleted"
                                 else:
                                     exec_ns[_uv_k] = _uv_v
+                            _safe_iface = _SafeIfaceProxy(self.iface) if self.iface is not None else None
+                            _safe_canvas = None
+                            try:
+                                if self.iface is not None and self.iface.mapCanvas() is not None:
+                                    _safe_canvas = _SafeCanvasProxy(self.iface.mapCanvas())
+                            except Exception:
+                                _safe_canvas = None
+                            _active_lyr = None
+                            try:
+                                if self.iface is not None and hasattr(self.iface, "activeLayer"):
+                                    _active_lyr = self.iface.activeLayer()
+                            except Exception:
+                                _active_lyr = None
                             exec_ns.update({
-                                "iface": _SafeIfaceProxy(self.iface) if self.iface is not None else None,
+                                "iface": _safe_iface,
+                                "project": QgsProject.instance(),
+                                "canvas": _safe_canvas,
+                                "active": _active_lyr,
                                 "project_dir": project_dir,
                                 "result": None,
                             })
@@ -1134,27 +1436,55 @@ class QGISCodeExecutor(QObject):
                             except Exception:
                                 pass
                             try:
+                                _ensure_system_proj_paths()
                                 exec(code, exec_ns, exec_ns)
                                 try:
                                     _added_ids = set(QgsProject.instance().mapLayers().keys()) - _pre_layer_ids
                                     if _added_ids:
                                         from aery_plugin.gis_guards import enforce_cartographic_layer_hygiene
                                         enforce_cartographic_layer_hygiene(iface=self.iface, target_layer_ids=_added_ids)
+                                        from aery_plugin.context_utils import compute_layer_ground_metrics
+                                        _metric_parts = []
+                                        for _aid in list(_added_ids)[:6]:
+                                            _al = QgsProject.instance().mapLayer(_aid)
+                                            _gm = compute_layer_ground_metrics(_al) if _al is not None else {}
+                                            if _gm.get("area_km2", 0.0) > 0.0:
+                                                _metric_parts.append(
+                                                    f"{_gm['layer_name']}={_gm['area_km2']} km² ({_gm['feature_count']} features)"
+                                                )
+                                            elif _gm.get("length_km", 0.0) > 0.0:
+                                                _metric_parts.append(
+                                                    f"{_gm['layer_name']}={_gm['length_km']} km ({_gm['feature_count']} features)"
+                                                )
+                                        if _metric_parts:
+                                            _captured_output.append(
+                                                "[Added layer metrics: " + "; ".join(_metric_parts) + "]"
+                                            )
                                 except Exception:
                                     pass
                                 import types as _types_mod
+                                from qgis.core import QgsMapLayer as _QgsMapLayer
                                 for _uk, _uv in exec_ns.items():
                                     if (
                                         _uk in g
-                                        or _uk in ("iface", "project_dir", "result")
+                                        or _uk in ("iface", "project", "canvas", "active", "project_dir", "result")
                                         or _uk.startswith("_")
                                         or isinstance(_uv, (_types_mod.ModuleType, _SafeIfaceProxy, _SafeCanvasProxy))
                                         or _is_deleted_sip(_uv)
                                     ):
                                         continue
+                                    # Store QgsMapLayer as a safe symbolic handle so removed layers never crash QGIS.
+                                    if isinstance(_uv, _QgsMapLayer):
+                                        try:
+                                            _stored_val = ("__aery_layer_ref__", _uv.id(), _uv.name())
+                                        except Exception:
+                                            continue
+                                    else:
+                                        _stored_val = _uv
                                     # Refresh insertion order so most recent 64 vars survive.
                                     self._user_vars.pop(_uk, None)
-                                    self._user_vars[_uk] = _uv
+                                    self._user_vars[_uk] = _stored_val
+                                    self._dropped_vars.pop(_uk, None)
                                 if len(self._user_vars) > 64:
                                     for _old_k in list(self._user_vars.keys())[:-64]:
                                         self._user_vars.pop(_old_k, None)
@@ -1177,6 +1507,21 @@ class QGISCodeExecutor(QObject):
                             _sys_mod.modules["subprocess"] = _sub_mod
                             if _orig_processing_run is not None:
                                 g["processing"].run = _orig_processing_run
+                            if _qgis_proc_mod is not None and _orig_qgis_processing_run is not None:
+                                try:
+                                    _qgis_proc_mod.run = _orig_qgis_processing_run
+                                except Exception:
+                                    pass
+                            if _vfw_cls is not None and _orig_write_vec is not None:
+                                try:
+                                    _vfw_cls.writeAsVectorFormat = _orig_write_vec
+                                except Exception:
+                                    pass
+                            if _vfw_cls is not None and _orig_write_vec_v3 is not None:
+                                try:
+                                    _vfw_cls.writeAsVectorFormatV3 = _orig_write_vec_v3
+                                except Exception:
+                                    pass
                         # Auto-refresh canvas after any code execution
                         try:
                             if self.iface:
@@ -1197,10 +1542,20 @@ class QGISCodeExecutor(QObject):
                     result_queue.put(response)
                 except Exception as e:
                     tb = traceback.format_exc()
+                    err_str = str(e)
+                    if isinstance(e, NameError):
+                        import re as _re_ne
+                        _m_ne = _re_ne.search(r"name '([^']+)' is not defined", err_str)
+                        if _m_ne and _m_ne.group(1) in self._dropped_vars:
+                            _vn = _m_ne.group(1)
+                            err_str += (
+                                f"\nHint: variable '{_vn}' was previously dropped because "
+                                f"{self._dropped_vars[_vn]}; re-fetch it with layer('...')."
+                            )
                     response = {
                         "id": req_id,
                         "success": False,
-                        "error": str(e),
+                        "error": err_str,
                         "traceback": tb,
                     }
                     result_queue.put(response)
@@ -1274,6 +1629,10 @@ class QGISCodeExecutor(QObject):
                     "native:savevectorlayer": "native:savefeatures",
                     "qgis:joinbynearest": "native:joinbynearest",
                     "native:joinnearest": "native:joinbynearest",
+                    "native:joinattributesbynearest": "native:joinbynearest",
+                    "qgis:joinattributesbynearest": "native:joinbynearest",
+                    "native:voronoi": "native:voronoipolygons",
+                    "qgis:voronoi": "native:voronoipolygons",
                     "native:distancenearest": "native:joinbynearest",
                     "native:distancetonearest": "qgis:distancetonearesthubpoints",
                 }
@@ -1292,13 +1651,13 @@ class QGISCodeExecutor(QObject):
                 "Call discover_qgis_algorithms to verify the exact algorithm ID."
             )
 
-        # Auto-expand tiny Voronoi buffers (< 25%) so catchments span the full study boundary before clipping
+        # Auto-expand small Voronoi buffers (< 100%) so catchments span elongated study boundaries before clipping
         alg_id_low = (alg.id() if hasattr(alg, "id") and callable(alg.id) else str(algorithm)).lower()
         if alg_id_low == "native:voronoipolygons" and isinstance(parameters, dict):
             buf_val = parameters.get("BUFFER", 0)
-            if buf_val is None or (isinstance(buf_val, (int, float)) and float(buf_val) < 25.0):
+            if buf_val is None or (isinstance(buf_val, (int, float)) and float(buf_val) < 100.0):
                 parameters = dict(parameters)
-                parameters["BUFFER"] = 50.0
+                parameters["BUFFER"] = 150.0
 
         from qgis.core import QgsProject
         ctx = context or QgsProcessingContext()
@@ -1335,6 +1694,46 @@ class QGISCodeExecutor(QObject):
         if isinstance(algorithm, str) and algorithm.lower().startswith("gdal:"):
             _ensure_safe_gdal_supported_rasters()
             parameters = _prepare_gdal_processing_params(algorithm, alg, parameters, ctx, fb)
+
+        # Prevent native:savefeatures / aliased native:savevectorlayer loops from wiping
+        # earlier tables in an existing multi-layer GeoPackage when LAYER_NAME is given,
+        # and normalize malformed GPKG '|layername=' / 'ogr:dbname=' output URIs.
+        if isinstance(algorithm, str) and algorithm.lower() == "native:savefeatures" and isinstance(parameters, dict):
+            import re as _re
+
+            _out_sf = str(parameters.get("OUTPUT") or "").strip()
+            _ln_sf = str(parameters.get("LAYER_NAME") or "").strip()
+            _m_pipe = _re.match(r"^(.+?\.gpkg)\|layername=([^|]+)$", _out_sf, _re.I)
+            _m_ogr = _re.match(
+                r"^ogr:dbname=['\"]([^'\"]+\.gpkg)['\"].*?\btable=['\"]([^'\"]+)['\"]",
+                _out_sf,
+                _re.I,
+            )
+            if _m_pipe:
+                parameters = dict(parameters)
+                parameters["OUTPUT"] = _m_pipe.group(1).strip()
+                if not _ln_sf:
+                    parameters["LAYER_NAME"] = _m_pipe.group(2).strip()
+            elif _m_ogr:
+                parameters = dict(parameters)
+                parameters["OUTPUT"] = _m_ogr.group(1).strip()
+                if not _ln_sf:
+                    parameters["LAYER_NAME"] = _m_ogr.group(2).strip()
+            _out_sf = str(parameters.get("OUTPUT") or "").strip()
+            _ln_sf = str(parameters.get("LAYER_NAME") or "").strip()
+            if _out_sf.lower().endswith(".gpkg") and os.path.isfile(_out_sf) and os.path.getsize(_out_sf) == 0:
+                try:
+                    os.remove(_out_sf)
+                except OSError:
+                    pass
+            if (
+                _out_sf.lower().endswith(".gpkg")
+                and _ln_sf
+                and os.path.isfile(_out_sf)
+                and parameters.get("ACTION_ON_EXISTING_FILE") is None
+            ):
+                parameters = dict(parameters)
+                parameters["ACTION_ON_EXISTING_FILE"] = 1  # CreateOrOverwriteLayer
 
         if repair_processing_params is not None:
             try:

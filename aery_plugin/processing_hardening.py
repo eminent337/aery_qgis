@@ -75,6 +75,93 @@ def restore_datum_prompt_after_crash() -> None:
         pass
 
 
+@contextmanager
+def skip_invalid_geometries():
+    """Temporarily skip invalid input geometries during Processing and restore afterwards."""
+    cfg_cls = None
+    prev_val = None
+    entered = False
+    try:
+        from processing.core.ProcessingConfig import ProcessingConfig
+        from qgis.core import QgsFeatureRequest
+
+        cfg_cls = ProcessingConfig
+        prev_val = cfg_cls.getSetting(cfg_cls.FILTER_INVALID_GEOMETRIES)
+        skip_val = int(QgsFeatureRequest.InvalidGeometryCheck.GeometrySkipInvalid)
+        cfg_cls.setSettingValue(cfg_cls.FILTER_INVALID_GEOMETRIES, skip_val)
+        entered = True
+    except Exception:
+        pass
+    try:
+        yield
+    finally:
+        if entered and cfg_cls is not None:
+            try:
+                cfg_cls.setSettingValue(cfg_cls.FILTER_INVALID_GEOMETRIES, prev_val)
+            except Exception:
+                pass
+
+
+_NODATA_GUARD_ALGS = {
+    "gdal:cliprasterbymasklayer": "NODATA",
+    "gdal:cliprasterbyextent": "NODATA",
+    "gdal:warpreproject": "NODATA",
+    "gdal:translate": "NODATA",
+    "gdal:rastercalculator": "NO_DATA",
+}
+
+
+def ensure_raster_nodata_sentinel(
+    algorithm_id: str,
+    parameters: dict,
+) -> tuple[dict, list[str]]:
+    """Populate a safe NoData sentinel on GDAL raster algorithms to prevent silent 0-fill."""
+    params = dict(parameters or {})
+    alg_low = str(algorithm_id or "").strip().lower()
+    key = _NODATA_GUARD_ALGS.get(alg_low)
+    if not key:
+        return params, []
+    existing = params.get(key)
+    if existing is not None and str(existing).strip() != "":
+        try:
+            float(existing)
+            return params, []
+        except (TypeError, ValueError):
+            pass
+
+    inp = _resolve_layer(params.get("INPUT") or params.get("INPUT_A"))
+    if inp is None or not _is_local_gdal_raster(inp):
+        return params, []
+    try:
+        import math as _math
+        from qgis.core import Qgis
+
+        prov = inp.dataProvider()
+        if prov is None:
+            return params, []
+        if prov.sourceHasNoDataValue(1):
+            nd = float(prov.sourceNoDataValue(1))
+            if _math.isfinite(nd):
+                params[key] = nd
+                return params, [f"Preserved declared NoData={nd:g} on '{inp.name()}' ({key})."]
+        dt = prov.dataType(1)
+        signed_types = (
+            Qgis.DataType.Int8,
+            Qgis.DataType.Int16,
+            Qgis.DataType.Int32,
+            Qgis.DataType.Float32,
+            Qgis.DataType.Float64,
+        )
+        if dt in signed_types:
+            params[key] = -9999.0
+            return params, [
+                f"Applied NoData sentinel -9999.0 on '{inp.name()}' ({key}) to prevent silent 0-fill."
+            ]
+    except Exception:
+        return params, []
+    return params, []
+
+
 def configure_ellipsoidal_context(ctx) -> bool:
     """Ensure ``QgsProcessingContext`` uses WGS84 when project ellipsoid is empty/NONE."""
     if ctx is None:
@@ -137,10 +224,65 @@ def _is_local_gdal_raster(layer) -> bool:
         return False
 
 
+def _rewrite_c_ternary(formula: str) -> Optional[str]:
+    """Rewrite a top-level C-style ``cond ? a : b`` expression to ``where((cond), a, b)``."""
+    depth = 0
+    in_quote: Optional[str] = None
+    escaped = False
+    q_idx = -1
+    c_idx = -1
+    nested = 0
+    for i, ch in enumerate(formula):
+        if escaped:
+            escaped = False
+            continue
+        if in_quote is not None:
+            if ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            if ch == "?":
+                if q_idx == -1:
+                    q_idx = i
+                else:
+                    nested += 1
+            elif ch == ":" and q_idx != -1:
+                if nested == 0:
+                    c_idx = i
+                    break
+                nested -= 1
+    if q_idx <= 0 or c_idx <= q_idx + 1 or c_idx >= len(formula) - 1:
+        return None
+    cond = formula[:q_idx].strip()
+    t_expr = formula[q_idx + 1 : c_idx].strip()
+    f_expr = formula[c_idx + 1 :].strip()
+    if not cond or not t_expr or not f_expr:
+        return None
+    candidate = f"where(({cond}), {t_expr}, {f_expr})"
+    try:
+        ast.parse(candidate, mode="eval")
+        return candidate
+    except Exception:
+        return None
+
+
 def _gdal_calc_formula_repair(formula: str) -> Optional[str]:
-    """Normalize operator spacing for gdal:rastercalculator formulas lacking spaces."""
+    """Repair C-style ternaries and normalize operator spacing for gdal:rastercalculator."""
     if not isinstance(formula, str):
         return None
+    if "?" in formula and ":" in formula:
+        rewritten = _rewrite_c_ternary(formula)
+        if rewritten:
+            return rewritten
     if not any(op in formula for op in ("<", ">", "|", "&", "^")):
         return None
     if " " in formula:

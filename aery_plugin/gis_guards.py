@@ -974,6 +974,24 @@ def verify_processing_postconditions(
                 checks["no_overlap"] = True
                 warnings.append("no_overlap: input and overlay/mask extents do not intersect.")
 
+        # 2b) Partial raster-vs-mask coverage check for cliprasterbymasklayer
+        if alg_id_low == "gdal:cliprasterbymasklayer" and isinstance(inp_lyr, QgsRasterLayer):
+            ov_lyr = _resolve_layer(params.get("MASK"))
+            e1 = layer_extent_wgs84(inp_lyr)
+            e2 = layer_extent_wgs84(ov_lyr)
+            if e1 is not None and e2 is not None and e1.intersects(e2):
+                inter = e1.intersect(e2)
+                mask_area = max(0.0, float(e2.width()) * float(e2.height()))
+                if mask_area > 0.0:
+                    cov_pct = min(100.0, max(0.0, 100.0 * max(0.0, float(inter.width()) * float(inter.height())) / mask_area))
+                    checks["raster_mask_coverage_pct"] = round(cov_pct, 1)
+                    if cov_pct < 95.0:
+                        warnings.append(
+                            f"PARTIAL_RASTER_COVERAGE: Input raster covers only {round(cov_pct, 1)}% of mask "
+                            f"'{ov_lyr.name()}'. Study area likely spans multiple DEM/STAC tiles — load & mosaic "
+                            "all intersecting tiles with load_cog_layer(urls=[...]) before clipping."
+                        )
+
         # 3) Unexpected CRS drift
         crs_in = inp_lyr.crs().authid() if inp_lyr is not None and inp_lyr.crs().isValid() else ""
         crs_out = out_lyr.crs().authid() if out_lyr is not None and out_lyr.crs().isValid() else ""
@@ -1398,15 +1416,71 @@ _CATCHMENT_WORDS = (
 )
 
 
+def ensure_label_halos(layers: list) -> int:
+    """Apply a crisp 0.8 mm white halo to any labeled vector layer lacking a text buffer."""
+    updated = 0
+    try:
+        from PyQt6.QtGui import QColor
+        from qgis.core import QgsVectorLayer, QgsVectorLayerSimpleLabeling
+
+        for lyr in layers or []:
+            if not isinstance(lyr, QgsVectorLayer) or not lyr.isValid():
+                continue
+            try:
+                if not lyr.labelsEnabled():
+                    continue
+                labeling = lyr.labeling()
+                if not isinstance(labeling, QgsVectorLayerSimpleLabeling):
+                    continue
+                settings = labeling.settings()
+                fmt = settings.format()
+                buf = fmt.buffer()
+                if buf.enabled():
+                    continue
+                buf.setEnabled(True)
+                buf.setSize(0.8)
+                buf.setColor(QColor(255, 255, 255))
+                buf.setOpacity(0.85)
+                fmt.setBuffer(buf)
+                settings.setFormat(fmt)
+                lyr.setLabeling(QgsVectorLayerSimpleLabeling(settings))
+                lyr.triggerRepaint()
+                updated += 1
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return updated
+
+
 def enforce_cartographic_layer_hygiene(
     iface=None,
     target_layer_ids: Optional[set[str]] = None,
 ) -> dict[str, Any]:
-    """Outline solid boundary polygons, fade opaque catchments/Voronoi, and enforce layer order."""
+    """Outline solid boundary polygons, fade opaque catchments/Voronoi, hide raw gray DEMs under hillshade, and enforce layer order."""
     outlined: list[str] = []
     translucented: list[str] = []
+    hidden_raw_dems: list[str] = []
+    blended_hillshades: list[str] = []
+    hidden_duplicate_polygons: list[str] = []
     order: list[str] = []
     try:
+        from PyQt6.QtCore import QCoreApplication, QThread
+        app = QCoreApplication.instance()
+        if app is not None and QThread.currentThread() != app.thread():
+            return {
+                "outlined": outlined,
+                "translucented": translucented,
+                "hidden_raw_dems": hidden_raw_dems,
+                "blended_hillshades": blended_hillshades,
+                "hidden_duplicate_polygons": hidden_duplicate_polygons,
+                "order": order,
+                "skipped": "off_main_thread",
+            }
+    except Exception:
+        pass
+    try:
+        from PyQt6.QtGui import QPainter
         from qgis.core import (
             Qgis,
             QgsFillSymbol,
@@ -1429,6 +1503,80 @@ def enforce_cartographic_layer_hygiene(
             or isinstance(l, QgsRasterLayer)
             for l in visible_layers
         )
+
+        # Hide unstyled raw/clipped singlebandgray DEM rasters when BOTH a visible basemap and hillshade exist
+        has_visible_basemap = False
+        has_visible_hillshade = False
+        for lyr in visible_layers:
+            if not isinstance(lyr, QgsRasterLayer):
+                continue
+            prov_l = str(lyr.providerType() or "").lower()
+            src_l = str(lyr.source() or "").lower()
+            nm_l = str(lyr.name() or "").lower()
+            if prov_l in ("wms", "xyz", "wmts") or "type=xyz" in src_l:
+                has_visible_basemap = True
+            if lyr.customProperty("aery/hillshade_source") or "hillshade" in nm_l:
+                has_visible_hillshade = True
+        if has_visible_basemap and has_visible_hillshade and root is not None:
+            for lyr in visible_layers:
+                if not isinstance(lyr, QgsRasterLayer):
+                    continue
+                nm_l = str(lyr.name() or "").lower()
+                if lyr.customProperty("aery/hillshade_source") or "hillshade" in nm_l:
+                    continue
+                if not any(k in nm_l for k in ("dem", "elev", "clipraster")):
+                    continue
+                ren = lyr.renderer()
+                if ren is not None and str(ren.type() or "").lower() == "singlebandgray":
+                    node = root.findLayer(lyr.id())
+                    if node is not None and node.isVisible():
+                        node.setItemVisibilityChecked(False)
+                        hidden_raw_dems.append(lyr.name())
+
+        # Auto-blend opaque grayscale hillshades so they enhance basemap/land cover instead of covering it
+        for lyr in visible_layers:
+            if not isinstance(lyr, QgsRasterLayer):
+                continue
+            nm_l = str(lyr.name() or "").lower()
+            if not (lyr.customProperty("aery/hillshade_source") or "hillshade" in nm_l):
+                continue
+            try:
+                if (
+                    float(lyr.opacity()) >= 0.85
+                    and lyr.blendMode() == QPainter.CompositionMode.CompositionMode_SourceOver
+                ):
+                    lyr.setBlendMode(QPainter.CompositionMode.CompositionMode_Multiply)
+                    lyr.setOpacity(0.35)
+                    lyr.triggerRepaint()
+                    blended_hillshades.append(lyr.name())
+            except Exception:
+                continue
+
+        # Auto-hide unstyled duplicate "*(Polygons)" when a matching "*(Points)" sibling is visible
+        if root is not None:
+            point_prefixes: set[str] = set()
+            for lyr in visible_layers:
+                if isinstance(lyr, QgsVectorLayer) and lyr.geometryType() == Qgis.GeometryType.Point:
+                    nm = str(lyr.name() or "")
+                    if nm.lower().endswith(" (points)"):
+                        point_prefixes.add(nm[:-9].strip().lower())
+            if point_prefixes:
+                for lyr in visible_layers:
+                    if not isinstance(lyr, QgsVectorLayer) or lyr.geometryType() != Qgis.GeometryType.Polygon:
+                        continue
+                    nm = str(lyr.name() or "")
+                    if not nm.lower().endswith(" (polygons)"):
+                        continue
+                    prefix = nm[:-11].strip().lower()
+                    if (
+                        prefix in point_prefixes
+                        and not lyr.customProperty("aery/styled")
+                        and not bool(lyr.labelsEnabled())
+                    ):
+                        node = root.findLayer(lyr.id())
+                        if node is not None and node.isVisible():
+                            node.setItemVisibilityChecked(False)
+                            hidden_duplicate_polygons.append(lyr.name())
 
         for lyr in visible_layers:
             if target_layer_ids is not None and lyr.id() not in target_layer_ids:
@@ -1481,5 +1629,8 @@ def enforce_cartographic_layer_hygiene(
     return {
         "outlined": outlined,
         "translucented": translucented,
+        "hidden_raw_dems": hidden_raw_dems,
+        "blended_hillshades": blended_hillshades,
+        "hidden_duplicate_polygons": hidden_duplicate_polygons,
         "order": order,
     }

@@ -872,11 +872,14 @@ def test_run_qgis_code_always_allow_persists_across_runs_and_resets(tmp_path):
     perms.resolve("r1", approved=True, always=True)
     assert perm_file.exists()
 
-    # Subsequent normal and layer-removing QGIS code auto-allow
+    # Subsequent normal QGIS code auto-allows; destructive deletions still prompt
     assert reg.check_permission("run_qgis_code", {}, "x = 2")["behavior"] == "allow"
     assert reg.check_permission(
         "run_qgis_code", {}, "QgsProject.instance().removeMapLayer(lid)"
-    )["behavior"] == "allow"
+    )["behavior"] == "ask"
+    assert reg.check_permission(
+        "run_qgis_code", {}, "root.removeChildNode(node)"
+    )["behavior"] == "ask"
 
     # Survives per-turn reset AND Clear Chat (reset_session)
     perms.reset()
@@ -884,7 +887,7 @@ def test_run_qgis_code_always_allow_persists_across_runs_and_resets(tmp_path):
     perms.reset_session()
     assert reg.check_permission(
         "run_qgis_code", {}, "QgsProject.instance().removeMapLayer(lid)"
-    )["behavior"] == "allow"
+    )["behavior"] == "ask"
 
     # Survives QGIS restart (fresh PermissionManager loading from disk)
     perms2 = PermissionManager(persist_path=str(perm_file))
@@ -1041,7 +1044,7 @@ def test_viewport_wgs84_transform_active_layer_and_main_thread_snapshot(qgis_app
     layers_txt = format_compact_layers(iface=iface)
     assert "Project: gbawe.qgz" in layers_txt
     assert "Gbawe boundary" in layers_txt and ", ACTIVE)" in layers_txt
-    assert "Accra roads" in layers_txt and "Accra roads (vector/Line, 0 features, visible)" in layers_txt
+    assert "Accra roads" in layers_txt and "Accra roads (vector/Line, 0 features, visible, crs=EPSG:4326)" in layers_txt
 
     # Main-thread snapshot captured in start() and consumed without re-touching iface
     agent = Agent(executor=MagicMock(), iface=iface)
@@ -4733,6 +4736,7 @@ def test_aoi_layer_stac_resolution_and_zero_overlap_mount_guard(qgis_app):
         proj.clear()
 
 
+
 def test_project4_kumasi_gpkg_append_voronoi_order_osm_and_multipanel_pdf(qgis_app, tmp_path):
     """Regression test for Project 4 (Kumasi): clean settlements preset, multi-layer GPKG append, opaque-polygon reorder guard, Voronoi rank, classifier hints, and 2-panel PDF."""
     import asyncio
@@ -4996,6 +5000,7 @@ def test_gis_guards_engine1_preflight(qgis_app, tmp_path):
         proj.clear()
 
 
+
 def test_gis_guards_engine2_postconditions(qgis_app, tmp_path):
     """Engine 2: empty/no-overlap, unit_factor physics, index bounds, invalid geom, EPSG:3857 terrain distortion."""
     import numpy as np
@@ -5106,6 +5111,7 @@ def test_gis_guards_engine2_postconditions(qgis_app, tmp_path):
         assert any("Terrain CRS distortion" in w for w in t_chk.get("warnings", []))
     finally:
         proj.clear()
+
 
 
 def test_gis_guards_engine3_fill_order_cover_and_auto_outline(qgis_app, tmp_path):
@@ -5220,6 +5226,7 @@ def test_gis_guards_engine3_fill_order_cover_and_auto_outline(qgis_app, tmp_path
         assert layer_paints_fill(choro) is True
     finally:
         proj.clear()
+
 
 
 def test_gis_guards_engine4_style_and_layout_qa(qgis_app, tmp_path):
@@ -5444,6 +5451,7 @@ def test_wave1_processing_hardening(qgis_app, tmp_path):
         proj.clear()
 
 
+
 def test_wave1_data_hardening_and_osm_holes(qgis_app, tmp_path):
     """Wave 1B: smart CSV sniffer + projected guard, zipped shp loader, basemap CRS keep, OSM multipolygon holes."""
     import asyncio
@@ -5565,6 +5573,7 @@ def test_wave1_data_hardening_and_osm_holes(qgis_app, tmp_path):
         proj.clear()
 
 
+
 def test_wave1_cartography_oklab_diverging_and_labels(qgis_app, tmp_path):
     """Wave 2A: OKLab ramps & palettes, diverging zero-center, discrete paletted rasters, cartographic labels."""
     import numpy as np
@@ -5644,6 +5653,7 @@ def test_wave1_cartography_oklab_diverging_and_labels(qgis_app, tmp_path):
         assert pg.labeling().settings().centroidInside is True
     finally:
         proj.clear()
+
 
 
 def test_wave1_layout_v3_and_visual_lookback(qgis_app, tmp_path):
@@ -5834,6 +5844,7 @@ def test_wave2_rich_context_and_project_hygiene(qgis_app, tmp_path):
         proj.clear()
 
 
+
 def test_wave2_open_data_search_parsers():
     """Wave 2: CKAN/HDX, OpenDataSoft, ArcGIS Hub, Socrata JSON normalization."""
     from aery_plugin.tool_project_ops import (
@@ -5904,6 +5915,7 @@ def test_wave2_pure_python_hydrology(qgis_app, tmp_path):
         proj.clear()
 
 
+
 def test_wave2_network_isochrone_and_elevation_profile(qgis_app, tmp_path):
     """Wave 2: Dijkstra isochrones on grid network in auto-UTM + bilinear DEM elevation profile PNG."""
     import os
@@ -5962,6 +5974,7 @@ def test_wave2_network_isochrone_and_elevation_profile(qgis_app, tmp_path):
         proj.clear()
 
 
+
 def test_wave2_spatial_stats_and_topology_check(qgis_app):
     """Wave 2: Gi* hotspots, Global/Local Moran's I LISA, SDE ellipse, and 6-rule topology check."""
     from PyQt6.QtCore import QMetaType
@@ -6018,6 +6031,7 @@ def test_wave2_spatial_stats_and_topology_check(qgis_app):
         assert "validity" in tc["errors"] and "duplicates" in tc["errors"] and "overlaps" in tc["errors"]
     finally:
         proj.clear()
+
 
 
 def test_wave2_terrain_adv_and_reports(qgis_app, tmp_path):
@@ -6111,6 +6125,7 @@ def test_wave2_terrain_adv_and_reports(qgis_app, tmp_path):
         proj.clear()
 
 
+
 def test_wave3_auto_checkpoint_and_auto_persist_hooks(qgis_app, tmp_path):
     """Verify Agent automatically saves a pre-run checkpoint and persists memory layers on mutation."""
     import asyncio
@@ -6191,6 +6206,7 @@ def test_wave3_auto_checkpoint_and_auto_persist_hooks(qgis_app, tmp_path):
         proj.clear()
 
 
+
 def test_wave3_overture_and_microsoft_buildings(qgis_app, monkeypatch):
     """Verify quadkeys, NDJSON bbox filtering, Overture STAC parsing, and QGIS layer mounting."""
     import json
@@ -6250,6 +6266,7 @@ def test_wave3_overture_and_microsoft_buildings(qgis_app, monkeypatch):
         proj.clear()
 
 
+
 def test_wave3_batch_geocoder_mojibake_and_not_found(qgis_app):
     """Verify mojibake repair, query relaxation, and (Geocoded) + (Not Found) layer creation."""
     from PyQt6.QtCore import QMetaType
@@ -6305,6 +6322,7 @@ def test_wave3_batch_geocoder_mojibake_and_not_found(qgis_app):
         assert len(proj.mapLayersByName("Branches (Not Found)")) == 1
     finally:
         proj.clear()
+
 
 
 def test_wave3_hardened_ogc_hits_wcs_and_gl_style(qgis_app, monkeypatch):
@@ -6423,6 +6441,7 @@ def test_wave3_spatialite_sql_cartesian_guard_and_identify(qgis_app, tmp_path):
         assert "ID DEM" in hit_names
     finally:
         proj.clear()
+
 
 
 def test_ui_markdown_tables_and_artifact_source_extraction():
@@ -6554,9 +6573,9 @@ def test_ui_result_tray_files_layout_layers_and_sources(qgis_app, tmp_path):
         pdf_row.leaveEvent(QEvent(QEvent.Type.Leave))
         assert pdf_row._actions.isHidden() is True
 
-        # Layout quick row
+        # Layout quick row (no redundant 'Map view' button when already in map view)
         assert len(tray.layout_rows) == 1
-        assert tray.layout_rows[0].findChild(QPushButton, "AeryMapViewBtn") is not None
+        assert tray.layout_rows[0].findChild(QPushButton, "AeryMapViewBtn") is None
         assert tray.layout_rows[0].findChild(QPushButton, "AeryPrintLayoutBtn") is not None
 
         # Layer chips: max 3 visible initially, '+2 more' expands to 5 with 'Show less'
@@ -6769,6 +6788,133 @@ def test_gpkg_copy_of_project_layers_filtered_in_result_tray(qgis_app, tmp_path)
     finally:
         tray.close()
         QgsProject.instance().removeMapLayer(vor.id())
+
+
+def test_open_reveal_and_export_gpkg_append_default(tmp_path, monkeypatch):
+    import asyncio
+    from aery_plugin import hud_widgets
+    from aery_plugin.tools import ToolRegistry
+
+    # Missing file returns False cleanly
+    assert hud_widgets.open_file_externally(str(tmp_path / "missing.pdf")) is False
+    assert hud_widgets.reveal_in_folder(str(tmp_path / "missing.pdf")) is False
+
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+
+    launched = []
+    monkeypatch.setattr(hud_widgets.sys, "platform", "linux")
+    monkeypatch.setattr(hud_widgets, "_linux_desktop_handler_works", lambda _m: False)
+    monkeypatch.setattr(
+        hud_widgets.shutil,
+        "which",
+        lambda cmd: f"/usr/bin/{cmd}" if cmd in ("chromium", "nautilus") else None,
+    )
+    monkeypatch.setattr(hud_widgets.subprocess, "Popen", lambda args, **kw: launched.append((args, kw)))
+
+    assert hud_widgets.open_file_externally(str(pdf)) is True
+    assert launched[-1][0] == ["/usr/bin/chromium", str(pdf)]
+    assert launched[-1][1].get("start_new_session") is True
+
+    assert hud_widgets.reveal_in_folder(str(pdf)) is True
+    assert launched[-1][0] == ["/usr/bin/nautilus", "--new-window", "--select", str(pdf)]
+    assert launched[-1][1].get("start_new_session") is True
+
+    # export_layer defaults to append=True when table_name is given on a GPKG
+    captured = {}
+
+    async def _fake_exec(p):
+        captured["code"] = p["code"]
+        return "ok"
+
+    reg = ToolRegistry(executor=None, iface=None)
+    monkeypatch.setattr(reg, "_execute_qgis_code", _fake_exec)
+    asyncio.run(reg._execute_export_layer({
+        "layer_name": "Hospitals",
+        "output_path": str(tmp_path / "out.gpkg"),
+        "table_name": "hospitals",
+    }))
+    assert "if _ogr_driver == \"GPKG\" and True and os.path.isfile(out_path):" in captured["code"]
+
+    # Explicit append=False still overwrites the whole file
+    asyncio.run(reg._execute_export_layer({
+        "layer_name": "Hospitals",
+        "output_path": str(tmp_path / "out.gpkg"),
+        "table_name": "hospitals",
+        "append": False,
+    }))
+    assert "if _ogr_driver == \"GPKG\" and False and os.path.isfile(out_path):" in captured["code"]
+
+
+def test_agent_mutation_hooks_dispatch_to_main_thread_executor(qgis_app):
+    """Ensure worker-thread Agent never calls setDataSource/write/hygiene off the QGIS main thread."""
+    import threading
+    from aery_plugin.agent import Agent
+    from aery_plugin.gis_guards import enforce_cartographic_layer_hygiene
+    from aery_plugin.context_utils import format_compact_layers, format_compact_viewport
+    from aery_plugin.tool_project_ops import _checkpoint_save, _make_layers_permanent
+
+    dispatched = []
+
+    class _FakeExecutor:
+        def execute(self, code, timeout=30, priority=True):
+            dispatched.append(code)
+            if "_checkpoint_save" in code:
+                return {"success": True, "result": {"id": "ck-main", "success": True}}
+            if "_make_layers_permanent" in code:
+                return {"success": True, "result": {"success": True, "gpkg": "/tmp/x.gpkg", "count": 1, "persisted": []}}
+            if "format_compact_layers" in code:
+                return {"success": True, "result": "- Hospitals (vector/Point, 24 features, visible)"}
+            if "format_compact_viewport" in code:
+                return {"success": True, "result": "EPSG:4326 [-1.7, 6.6, -1.5, 6.8]"}
+            if "_init_ids" in code:
+                return {"success": True, "result": "Hospitals"}
+            return {"success": True, "result": {"outlined": [], "translucented": [], "order": []}}
+
+    agent = Agent(executor=_FakeExecutor(), iface=None, auto_checkpoint=True, auto_persist_memory=True)
+    events = []
+    errors = []
+    direct_results = {}
+
+    def _worker():
+        try:
+            agent._maybe_auto_checkpoint("test task")
+            agent._maybe_enforce_cartographic_hygiene()
+            agent._maybe_auto_persist_memory(on_event=events.append)
+            direct_results["layers_ctx"] = agent._capture_compact_layers()
+            direct_results["viewport_ctx"] = agent._capture_compact_viewport()
+            direct_results["added_ctx"] = agent._session_added_layers()
+            # Defensive direct-call guards must refuse off-thread execution instead of segfaulting
+            direct_results["persist"] = _make_layers_permanent()
+            direct_results["ckpt"] = _checkpoint_save("bad")
+            direct_results["hygiene"] = enforce_cartographic_layer_hygiene()
+            direct_results["direct_layers"] = format_compact_layers(iface=None)
+            direct_results["direct_viewport"] = format_compact_viewport(iface=object())
+        except Exception as exc:
+            errors.append(exc)
+
+    t = threading.Thread(target=_worker)
+    t.start()
+    t.join(timeout=5)
+
+    assert not errors
+    assert len(dispatched) == 6
+    assert any("_checkpoint_save" in c for c in dispatched)
+    assert any("enforce_cartographic_layer_hygiene" in c for c in dispatched)
+    assert any("_make_layers_permanent" in c for c in dispatched)
+    assert any("format_compact_layers" in c for c in dispatched)
+    assert any("format_compact_viewport" in c for c in dispatched)
+    assert any("_init_ids" in c for c in dispatched)
+    assert direct_results["layers_ctx"] == "- Hospitals (vector/Point, 24 features, visible)"
+    assert direct_results["viewport_ctx"] == "EPSG:4326 [-1.7, 6.6, -1.5, 6.8]"
+    assert direct_results["added_ctx"] == "Hospitals"
+    assert agent._last_auto_checkpoint_id == "ck-main"
+    assert any(e.get("type") == "auto_persist" and e.get("count") == 1 for e in events)
+    assert direct_results["persist"]["success"] is False
+    assert direct_results["ckpt"]["success"] is False
+    assert direct_results["hygiene"].get("skipped") == "off_main_thread"
+    assert direct_results["direct_layers"] == "(unavailable)"
+    assert direct_results["direct_viewport"] is None
 
 
 def test_ui_map_history_popup_new_chat_and_wide_toggle(qgis_app, tmp_path, monkeypatch):
@@ -7120,3 +7266,3036 @@ def test_ui_model_switcher_dropdown_and_wider_pill(qgis_app, tmp_path, monkeypat
         assert "gemini-3-flash" in hud._provider_btn.text()
     finally:
         hud.close()
+
+
+def test_layout_title_legend_hygiene_gpkg_guard_and_auto_save(qgis_app, tmp_path):
+    """Verify multi_map_layout banner title, legend CRS/rounding cleanup, raw writeAsVectorFormat GPKG guard, and project auto-save."""
+    import sqlite3
+    from PyQt6.QtCore import QMetaType
+    from qgis.core import (
+        QgsFeature,
+        QgsField,
+        QgsGeometry,
+        QgsLayoutItemLabel,
+        QgsProject,
+        QgsVectorLayer,
+    )
+    from aery_plugin.agent import Agent
+    from aery_plugin.geospatial_tools import multi_map_layout
+    from aery_plugin.layout_engine import _humanize_layer_name, _round_ramp_label
+    from aery_plugin.qgis_executor import QGISCodeExecutor
+
+    # 1) Legend CRS tag stripping & 3-decimal range rounding (including mixed-precision bounds)
+    assert _humanize_layer_name("Hospitals (32630)") == "Hospitals"
+    assert _humanize_layer_name("Kumasi Boundary (EPSG:32630)") == "Kumasi Boundary"
+    assert _humanize_layer_name("kumasi_hospitals_dem") == "Kumasi Hospitals DEM"
+    assert _round_ramp_label("0.088 - 0.888") == "0.09 - 0.89"
+    assert _round_ramp_label("0.08 - 0.888") == "0.08 - 0.89"
+    assert _round_ramp_label("3.312 - 4.12") == "3.31 - 4.12"
+    assert _round_ramp_label("1.696 - 2.504") == "1.70 - 2.50"
+    assert _round_ramp_label("2.504 – 3.312") == "2.50 – 3.31"
+
+    proj = QgsProject.instance()
+    proj.clear()
+    qgz_path = str(tmp_path / "kumasi_check.qgz")
+    proj.setFileName(qgz_path)
+    assert proj.write()
+
+    try:
+        vl1 = QgsVectorLayer("Point?crs=EPSG:32630", "Hospitals (32630)", "memory")
+        vl1.dataProvider().addAttributes([QgsField("name", QMetaType.Type.QString)])
+        vl1.updateFields()
+        f1 = QgsFeature(vl1.fields())
+        f1.setAttributes(["KATH"])
+        f1.setGeometry(QgsGeometry.fromWkt("POINT(650000 740000)"))
+        vl1.dataProvider().addFeatures([f1])
+        vl1.updateExtents()
+        proj.addMapLayer(vl1)
+
+        vl2 = QgsVectorLayer("Point?crs=EPSG:32630", "Schools (32630)", "memory")
+        vl2.dataProvider().addAttributes([QgsField("name", QMetaType.Type.QString)])
+        vl2.updateFields()
+        f2 = QgsFeature(vl2.fields())
+        f2.setAttributes(["Prempeh"])
+        f2.setGeometry(QgsGeometry.fromWkt("POINT(651000 741000)"))
+        vl2.dataProvider().addFeatures([f2])
+        vl2.updateExtents()
+        proj.addMapLayer(vl2)
+
+        # 2) multi_map_layout uses `title` for header banner, NOT `layout_name`, and unescapes literal `\n` in notes
+        pdf_path = str(tmp_path / "title_fix.pdf")
+        res = multi_map_layout(
+            layout_name="kumasi_health_access_report",
+            title="Kumasi Health Access Assessment",
+            output_path=pdf_path,
+            paper_format="A4",
+            notes="KEY FINDINGS:\\n- Amanfrom (4.12 km)\\n- Ohwim (3.09 km)",
+        )
+        assert res["success"] is True
+        ly = proj.layoutManager().layoutByName("kumasi_health_access_report")
+        assert ly is not None
+        texts = [it.text() for it in ly.items() if isinstance(it, QgsLayoutItemLabel)]
+        assert "Kumasi Health Access Assessment" in texts
+        assert "kumasi_health_access_report" not in texts
+        assert all("\\n" not in t for t in texts)
+        assert any("KEY FINDINGS:\n- Amanfrom" in t for t in texts)
+
+        # 3) Raw writeAsVectorFormat GPKG loop executed through QGISCodeExecutor keeps BOTH tables
+        out_gpkg = str(tmp_path / "loop_export.gpkg")
+        ex = QGISCodeExecutor(iface=None)
+        code = (
+            "from qgis.core import QgsProject, QgsVectorFileWriter\n"
+            f"out = {repr(out_gpkg)}\n"
+            "errs = []\n"
+            "for lyr, tbl in [(QgsProject.instance().mapLayersByName('Hospitals (32630)')[0], 'hospitals_32630'), "
+            "(QgsProject.instance().mapLayersByName('Schools (32630)')[0], 'schools_32630')]:\n"
+            "    err, msg = QgsVectorFileWriter.writeAsVectorFormat(lyr, out, 'UTF-8', lyr.crs(), 'GPKG', False, layerOptions=[f'LAYER_NAME={tbl}'])\n"
+            "    assert err == QgsVectorFileWriter.WriterError.NoError, (err, msg)\n"
+            "    errs.append((int(err), msg))\n"
+            "result = errs\n"
+        )
+        from queue import Queue
+        rq = Queue()
+        ex._priority_queue.append(("gpkg-test", code, rq, {}))
+        ex._process_queue()
+        resp = rq.get(timeout=5)
+        assert resp["success"] is True, resp
+        conn = sqlite3.connect(out_gpkg)
+        try:
+            tables = {r[0] for r in conn.execute("SELECT table_name FROM gpkg_contents").fetchall()}
+        finally:
+            conn.close()
+        assert tables == {"hospitals_32630", "schools_32630"}
+
+        # 4) _maybe_auto_persist_memory persists memory layers AND saves the .qgz project
+        agent = Agent(executor=None, iface=None, auto_persist_memory=True)
+        p_res = agent._maybe_auto_persist_memory()
+        assert p_res is not None
+        assert p_res["count"] == 2
+        assert p_res["project_saved"] is True
+        import zipfile
+        with zipfile.ZipFile(qgz_path) as zf:
+            qgs_name = [n for n in zf.namelist() if n.endswith(".qgs")][0]
+            xml_txt = zf.read(qgs_name).decode("utf-8", errors="ignore")
+        assert "Hospitals (32630)" in xml_txt
+        assert "Schools (32630)" in xml_txt
+    finally:
+        proj.clear()
+
+
+
+def test_qgis4_pal_gpkg_shims_classifier_marker_resize_and_legend_crs(qgis_app):
+    """Verify shims for setTextFormat/CreateOrAppendLayer, code normalization, classifier rules, categorized marker resizing, and bare CRS legend cleanup."""
+    from PyQt6.QtCore import QMetaType
+    from qgis.core import (
+        QgsCategorizedSymbolRenderer,
+        QgsFeature,
+        QgsField,
+        QgsGeometry,
+        QgsMarkerSymbol,
+        QgsPalLayerSettings,
+        QgsProject,
+        QgsRendererCategory,
+        QgsSingleSymbolRenderer,
+        QgsTextFormat,
+        QgsVectorFileWriter,
+        QgsVectorLayer,
+    )
+    from aery_plugin.error_classifier import classify
+    from aery_plugin.layout_engine import _humanize_layer_name
+    from aery_plugin.qgis_executor import _build_globals
+    from aery_plugin.tool_pro_gis import apply_pro_layer_style
+    from aery_plugin.tools import ToolRegistry
+
+    # 1) _build_globals() installs QGIS 4 compatibility shims
+    _build_globals()
+    pal = QgsPalLayerSettings()
+    tf = QgsTextFormat()
+    tf.setSize(7.5)
+    pal.setTextFormat(tf)
+    assert pal.format().size() == pytest.approx(7.5)
+    assert (
+        QgsVectorFileWriter.ActionOnExistingFile.CreateOrAppendLayer
+        == QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+    )
+
+    # 2) Code normalizer rewrites ActionOnExistingFile.CreateOrAppend(Layer) without touching label.setTextFormat
+    raw_code = (
+        "opts.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrAppendLayer\n"
+        "opts2.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrAppend\n"
+        "label.setTextFormat(tf)\n"
+    )
+    norm = ToolRegistry._normalize_qgis4_code(raw_code)
+    assert "CreateOrAppend" not in norm
+    assert norm.count("ActionOnExistingFile.CreateOrOverwriteLayer") == 2
+    assert "label.setTextFormat(tf)" in norm
+
+    # 3) Error classifier rules
+    assert classify(AttributeError("'QgsPalLayerSettings' object has no attribute 'setTextFormat'"))["category"] == "pal_settextformat"
+    assert classify(AttributeError("type object 'ActionOnExistingFile' has no attribute 'CreateOrAppendLayer'"))["category"] == "action_on_existing_file"
+
+    # 4) apply_pro_layer_style(mode='keep', marker_size=2.5) actually commits resized category & single symbols
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        vl = QgsVectorLayer("Point?crs=EPSG:32630", "Access Tiers", "memory")
+        vl.dataProvider().addAttributes([QgsField("tier", QMetaType.Type.QString)])
+        vl.updateFields()
+        for idx, tier in enumerate(("< 2 km", "2–5 km")):
+            f = QgsFeature(vl.fields())
+            f.setAttributes([tier])
+            f.setGeometry(QgsGeometry.fromWkt(f"POINT({650000 + idx * 100} 740000)"))
+            vl.dataProvider().addFeatures([f])
+        vl.updateExtents()
+        cats = [
+            QgsRendererCategory("< 2 km", QgsMarkerSymbol.createSimple({"color": "#1a9641", "size": "6.0"}), "< 2 km"),
+            QgsRendererCategory("2–5 km", QgsMarkerSymbol.createSimple({"color": "#fdae61", "size": "6.0"}), "2–5 km"),
+        ]
+        vl.setRenderer(QgsCategorizedSymbolRenderer("tier", cats))
+        proj.addMapLayer(vl)
+
+        res_cat = apply_pro_layer_style("Access Tiers", mode="keep", marker_size=2.5)
+        assert res_cat["success"] is True
+        ren = vl.renderer()
+        assert isinstance(ren, QgsCategorizedSymbolRenderer)
+        for cat in ren.categories():
+            assert cat.symbol().size() == pytest.approx(2.5)
+
+        vl.setRenderer(QgsSingleSymbolRenderer(QgsMarkerSymbol.createSimple({"color": "#0ea5e9", "size": "7.0"})))
+        res_single = apply_pro_layer_style("Access Tiers", mode="keep", marker_size=2.5)
+        assert res_single["success"] is True
+        assert vl.renderer().symbol().size() == pytest.approx(2.5)
+    finally:
+        proj.clear()
+
+
+    # 5) Bare trailing CRS cleanup preserves years like 2026 & cleans compound parentheticals
+    assert _humanize_layer_name("Kumasi Boundary 32630") == "Kumasi Boundary"
+    assert _humanize_layer_name("roads_4326") == "Roads"
+    assert _humanize_layer_name("Sentinel 2026") == "Sentinel 2026"
+    assert _humanize_layer_name("Hospitals (Points, 32630)") == "Hospitals (Points)"
+    assert _humanize_layer_name("Neighborhoods (Polygons, EPSG:32630)") == "Neighborhoods (Polygons)"
+
+
+def test_qgis4_globals_feature_items_colorramp_placement_and_gpkg_options_alias(qgis_app, tmp_path):
+    """Verify pre-imported labeling/style classes, ColorrampItem/OrderedPosition/Feature.items shims, normalizer, classifier, and options=['LAYERNAME=...'] GPKG guard."""
+    import sqlite3
+    from queue import Queue
+    from PyQt6.QtCore import QMetaType
+    from qgis.core import (
+        QgsColorRampShader,
+        QgsFeature,
+        QgsField,
+        QgsGeometry,
+        QgsPalLayerSettings,
+        QgsProject,
+        QgsVectorLayer,
+    )
+    from aery_plugin import qgis_executor as qe
+    from aery_plugin.error_classifier import classify
+    from aery_plugin.tools import ToolRegistry
+
+    # Reset globals cache so newly added classes/shims are freshly populated
+    qe._GLOBALS_CACHE = None
+    g = qe._build_globals()
+    for sym in (
+        "Qgis",
+        "QgsTextBufferSettings",
+        "QgsRuleBasedLabeling",
+        "QgsVectorLayerLabeling",
+        "QgsClassificationEqualInterval",
+        "QgsStyle",
+    ):
+        assert sym in g
+
+    run_desc = ToolRegistry(None, None)._tools["run_qgis_code"]["description"]
+    assert "export_layer" in run_desc
+    assert "set_layer_style" in run_desc
+
+    assert QgsColorRampShader.ColorrampItem is QgsColorRampShader.ColorRampItem
+    assert (
+        QgsPalLayerSettings.Placement.OrderedPositionAroundPoint
+        == QgsPalLayerSettings.Placement.OrderedPositionsAroundPoint
+    )
+
+    # Code normalizer rewrites common typos
+    norm = ToolRegistry._normalize_qgis4_code(
+        "x = QgsColorRampShader.ColorrampItem(0, QgsColor('#fff'), 'a')\n"
+        "p = QgsPalLayerSettings.Placement.OrderedPositionAroundPoint\n"
+    )
+    assert "QgsColorRampShader.ColorRampItem" in norm
+    assert "QColor('#fff')" in norm
+    assert "OrderedPositionsAroundPoint" in norm
+
+    # Error classifier rules
+    assert classify(AttributeError("'QgsFeature' object has no attribute 'items'"))["category"] == "qgsfeature_items"
+    assert classify(AttributeError("type object 'QgsColorRampShader' has no attribute 'ColorrampItem'"))["category"] == "colorramp_item_case"
+    assert classify(AttributeError("type object 'LabelPlacement' has no attribute 'OrderedPositionAroundPoint'"))["category"] == "label_placement_typo"
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        vl1 = QgsVectorLayer("Point?crs=EPSG:32630", "Layer One", "memory")
+        vl1.dataProvider().addAttributes([QgsField("name", QMetaType.Type.QString)])
+        vl1.updateFields()
+        f1 = QgsFeature(vl1.fields())
+        f1.setAttributes(["Amanfrom"])
+        f1.setGeometry(QgsGeometry.fromWkt("POINT(650000 740000)"))
+        assert dict(f1.items()) == {"name": "Amanfrom"}
+        vl1.dataProvider().addFeatures([f1])
+        vl1.updateExtents()
+        proj.addMapLayer(vl1)
+
+        vl2 = QgsVectorLayer("Point?crs=EPSG:32630", "Layer Two", "memory")
+        vl2.dataProvider().addAttributes([QgsField("name", QMetaType.Type.QString)])
+        vl2.updateFields()
+        f2 = QgsFeature(vl2.fields())
+        f2.setAttributes(["Ohwim"])
+        f2.setGeometry(QgsGeometry.fromWkt("POINT(651000 741000)"))
+        vl2.dataProvider().addFeatures([f2])
+        vl2.updateExtents()
+        proj.addMapLayer(vl2)
+
+        out_gpkg = str(tmp_path / "options_alias.gpkg")
+        ex = qe.QGISCodeExecutor(iface=None)
+        code = (
+            "from qgis.core import QgsProject, QgsVectorFileWriter\n"
+            f"out = {repr(out_gpkg)}\n"
+            "for i, (nm, tbl) in enumerate([('Layer One', 'layer_one'), ('Layer Two', 'layer_two')]):\n"
+            "    lyr = QgsProject.instance().mapLayersByName(nm)[0]\n"
+            "    err, msg = QgsVectorFileWriter.writeAsVectorFormat(lyr, out, 'UTF-8', lyr.crs(), 'GPKG', (i > 0), options=[f'LAYERNAME={tbl}'])\n"
+            "    assert err == QgsVectorFileWriter.WriterError.NoError, (err, msg)\n"
+            "result = 'ok'\n"
+        )
+        rq = Queue()
+        ex._priority_queue.append(("opts-alias-test", code, rq, {}))
+        ex._process_queue()
+        resp = rq.get(timeout=5)
+        assert resp["success"] is True, resp
+
+        conn = sqlite3.connect(out_gpkg)
+        try:
+            tables = {r[0] for r in conn.execute("SELECT table_name FROM gpkg_contents").fetchall()}
+            assert tables == {"layer_one", "layer_two"}
+            assert conn.execute("SELECT COUNT(*) FROM layer_one").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM layer_two").fetchone()[0] == 1
+        finally:
+            conn.close()
+    finally:
+        proj.clear()
+
+
+
+def test_project5_gdal_calc_ternary_vector_dest_proj_clean_and_classifier(qgis_app, tmp_path, monkeypatch):
+    """Verify C-ternary rewrite for gdal:rastercalculator, no eager rasterio/fiona PROJ leak, GDAL vector OUTPUT path rewrite, ALPHA alias, and classifier priority."""
+    import os
+    from aery_plugin import qgis_executor as qe
+    from aery_plugin.error_classifier import classify
+    from aery_plugin.processing_hardening import _gdal_calc_formula_repair
+
+    # 1) C-ternary formula repair & spacing normalization
+    assert _gdal_calc_formula_repair("A < 15 ? 1 : 0") == "where((A < 15), 1, 0)"
+    assert (
+        _gdal_calc_formula_repair("logical_and(A >= 0, A < 15) ? 1 : 0")
+        == "where((logical_and(A >= 0, A < 15)), 1, 0)"
+    )
+    assert _gdal_calc_formula_repair("A<15") == "A < 15"
+
+    # 2) No eager rasterio/fiona import in _build_globals() & PROJ path restoration
+    qe._GLOBALS_CACHE = None
+    g = qe._build_globals()
+    assert "rasterio" not in g
+    assert "fiona" not in g
+    if os.path.isfile("/usr/share/proj/proj.db"):
+        monkeypatch.setenv("PROJ_DATA", "/home/aryee/.local/lib/python3.14/site-packages/rasterio/proj_data")
+        qe._ensure_system_proj_paths()
+        assert os.environ["PROJ_DATA"] == "/usr/share/proj"
+
+    # 3) GDAL vector destination rewrite & gdal:cliprasterbymasklayer ALPHA -> ALPHA_BAND alias
+    poly_params = qe._prepare_gdal_processing_params(
+        "gdal:polygonize", None, {"INPUT": "x.tif", "OUTPUT": "memory:flood_polys.gpkg"}, None, None
+    )
+    assert not str(poly_params["OUTPUT"]).startswith("memory:")
+    assert str(poly_params["OUTPUT"]).endswith(".gpkg")
+
+    clip_params = qe._prepare_gdal_processing_params(
+        "gdal:cliprasterbymasklayer", None, {"INPUT": "x.tif", "ALPHA": True, "OUTPUT": "TEMPORARY_OUTPUT"}, None, None
+    )
+    assert "ALPHA" not in clip_params
+    assert clip_params["ALPHA_BAND"] is True
+
+    # 4) Classifier rules match unknown param before raster_nodata and hint on QgsVectorLayer wrapping
+    assert (
+        classify(
+            "Algorithm 'gdal:cliprasterbymasklayer' has no parameter 'ALPHA'. Valid parameters: INPUT, NODATA, ALPHA_BAND"
+        )["category"]
+        == "unknown_algorithm_param"
+    )
+    assert (
+        classify(TypeError("QgsVectorLayer(): argument 1 has unexpected type 'QgsVectorLayer'"))["category"]
+        == "qgsvectorlayer_already_layer"
+    )
+
+
+def test_qgis_processing_patch_authid_shim_max_turns_and_classifier(qgis_app):
+    """Verify qgis.processing.run patching & restoration, authId() shim, MAX_TURNS >= 60, normalizer, and classifier hints."""
+    from queue import Queue
+    from qgis.core import QgsCoordinateReferenceSystem
+    from aery_plugin import qgis_executor as qe
+    from aery_plugin.agent import Agent
+    from aery_plugin.error_classifier import classify
+    from aery_plugin.tools import ToolRegistry
+
+    # 1) authId() shim
+    qe._GLOBALS_CACHE = None
+    qe._build_globals()
+    assert QgsCoordinateReferenceSystem("EPSG:32631").authId() == "EPSG:32631"
+
+    # 2) Normalizer rewrites `from qgis import processing` preserving indentation
+    assert ToolRegistry._normalize_qgis4_code("    from qgis import processing\n") == "    import processing"
+
+    # 3) MAX_TURNS >= 60
+    assert Agent.MAX_TURNS >= 60
+
+    # 4) qgis.processing.run is patched to _aery_async_processing_run during exec & restored afterward
+    import qgis.processing as qp
+    orig_qp_run = qp.run
+    ex = qe.QGISCodeExecutor(iface=None)
+    code = (
+        "from qgis import processing as _qp_local\n"
+        "result = getattr(_qp_local.run, '__name__', '')\n"
+    )
+    rq = Queue()
+    ex._priority_queue.append(("qp-patch-test", code, rq, {}))
+    ex._process_queue()
+    resp = rq.get(timeout=5)
+    assert resp["success"] is True, resp
+    assert resp["result"] == "_aery_async_processing_run"
+    assert qp.run is orig_qp_run
+
+    # 5) Classifier hints
+    assert classify(AttributeError("module 'osgeo.gdal' has no attribute 'wkbPolygon'"))["category"] == "gdal_wkb_module"
+    assert classify(RuntimeError("Unable to load gpkg provider"))["category"] == "gpkg_provider_uri"
+
+
+def test_visual_qa_gate_layout_extent_guard_and_webmap_artifacts(qgis_app, tmp_path):
+    """Verify smart vector-area framing in multi_map_layout, hidden export_webmap data/ artifacts, and Agent visual QA gates."""
+    import asyncio
+    import json
+    import numpy as np
+    from osgeo import gdal, osr
+    from qgis.core import (
+        QgsFeature,
+        QgsGeometry,
+        QgsLayoutItemMap,
+        QgsProject,
+        QgsRasterLayer,
+        QgsVectorLayer,
+    )
+    from aery_plugin.agent import Agent
+    from aery_plugin.artifacts import extract_artifacts
+    from aery_plugin.geospatial_tools import multi_map_layout
+
+    # 1) export_webmap hides internal data/ files from the HUD result tray
+    wm_arts = extract_artifacts(
+        "export_webmap",
+        {},
+        {
+            "format": "leaflet",
+            "output_dir": "/tmp/wm",
+            "index_html": "/tmp/wm/index.html",
+            "files": [
+                {"name": "Hillshade", "file": "data/Hillshade.tif"},
+                {"name": "Flood", "file": "data/flood.geojson"},
+            ],
+        },
+    )
+    wm_paths = [str(a.get("path") or "") for a in wm_arts]
+    assert "/tmp/wm/index.html" in wm_paths
+    assert not any("Hillshade.tif" in p or "flood.geojson" in p for p in wm_paths)
+
+    # 2) Smart extent guard: unclipped 1°x1° raster must NOT zoom out a 0.2°x0.2° study-area layout
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        tif_path = str(tmp_path / "big_tile.tif")
+        drv = gdal.GetDriverByName("GTiff")
+        ds = drv.Create(tif_path, 20, 20, 1, gdal.GDT_Float32)
+        ds.SetGeoTransform((0.0, 0.05, 0.0, 6.5, 0.0, -0.05))  # 0.0..1.0 E, 5.5..6.5 N
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(4326)
+        ds.SetProjection(srs.ExportToWkt())
+        ds.GetRasterBand(1).WriteArray(np.full((20, 20), 10.0, dtype=np.float32))
+        ds = None
+        rl = QgsRasterLayer(tif_path, "Big Raw Tile")
+        assert rl.isValid()
+        proj.addMapLayer(rl)
+
+        # Raster-only layout still fits full 1°x1° raster extent
+        r_pdf = str(tmp_path / "raster_only.pdf")
+        r_res = multi_map_layout(layout_name="Raster Only QA", output_path=r_pdf, paper_format="A4")
+        assert r_res["success"] is True
+        r_ly = proj.layoutManager().layoutByName("Raster Only QA")
+        r_map = next(it for it in r_ly.items() if isinstance(it, QgsLayoutItemMap))
+        assert r_map.extent().width() >= 1.0
+
+        # Add small 0.2°x0.2° study-area polygon -> layout must frame tightly around vector study area
+        vl = QgsVectorLayer("Polygon?crs=EPSG:4326", "South Tongu Study", "memory")
+        f = QgsFeature()
+        f.setGeometry(QgsGeometry.fromWkt("POLYGON((0.5 5.9, 0.7 5.9, 0.7 6.1, 0.5 6.1, 0.5 5.9))"))
+        vl.dataProvider().addFeatures([f])
+        vl.updateExtents()
+        proj.addMapLayer(vl)
+
+        v_pdf = str(tmp_path / "vector_framed.pdf")
+        v_res = multi_map_layout(layout_name="Vector Framed QA", output_path=v_pdf, paper_format="A4")
+        assert v_res["success"] is True
+        v_ly = proj.layoutManager().layoutByName("Vector Framed QA")
+        v_map = next(it for it in v_ly.items() if isinstance(it, QgsLayoutItemMap))
+        assert v_map.extent().width() < 0.5
+
+        # 3) Automatic Visual QA attaches multimodal layout image to multi_map_layout tool result
+        agent_layout = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=True)
+        calls_a = {"n": 0}
+
+        class _LayoutClient:
+            async def chat_stream(self, **kwargs):
+                calls_a["n"] += 1
+                if calls_a["n"] == 1:
+                    yield {
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "tc-ly",
+                                    "function": {"name": "multi_map_layout", "arguments": "{}"},
+                                }]
+                            }
+                        }]
+                    }
+                else:
+                    yield {"choices": [{"delta": {"content": "Layout visually verified."}}]}
+
+            def filter_tool_calls(self, tcs):
+                return tcs
+
+            def format_message_pair(self, tc, result):
+                return [
+                    {"role": "assistant", "tool_calls": [tc]},
+                    {"role": "tool", "tool_call_id": tc.get("id", ""), "content": str(result)},
+                ]
+
+        async def _exec_layout(tool_calls, on_event=None):
+            return [(tool_calls[0], "multi_map_layout", json.dumps({"success": True, "layout_name": "Vector Framed QA"}), False)], False
+
+        agent_layout._client = _LayoutClient()
+        agent_layout.dispatcher.execute_all = _exec_layout
+        agent_layout._model = "stub"
+        agent_layout._provider_id = "stub"
+        ev_layout = []
+        reply_layout = asyncio.run(agent_layout.run("export layout", on_event=ev_layout.append))
+        assert reply_layout == "Layout visually verified."
+        assert any(e.get("type") == "visual_qa" and e.get("target") == "layout" for e in ev_layout)
+        tool_msg = next(m for m in agent_layout._messages if m.get("role") == "tool")
+        assert isinstance(tool_msg["content"], list)
+        assert any(
+            p.get("type") == "image_url"
+            and str((p.get("image_url") or {}).get("url", "")).startswith(("data:image/jpeg;base64,", "data:image/png;base64,"))
+            for p in tool_msg["content"]
+        )
+
+        # 4) Safety-net Visual QA triggers before finishing a mutating run with no visual check
+        agent_gate = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=True)
+        fake_png_uri = "data:image/png;base64," + ("A" * 120)
+        agent_gate._capture_visual_qa_canvas = lambda: fake_png_uri
+        calls_b = {"n": 0}
+
+        class _GateClient:
+            async def chat_stream(self, **kwargs):
+                calls_b["n"] += 1
+                if calls_b["n"] == 1:
+                    yield {
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "tc-mut",
+                                    "function": {"name": "set_layer_style", "arguments": "{}"},
+                                }]
+                            }
+                        }]
+                    }
+                elif calls_b["n"] == 2:
+                    yield {"choices": [{"delta": {"content": "Initial draft done."}}]}
+                else:
+                    yield {"choices": [{"delta": {"content": "Canvas checked and clean."}}]}
+
+            def filter_tool_calls(self, tcs):
+                return tcs
+
+            def format_message_pair(self, tc, result):
+                return [
+                    {"role": "assistant", "tool_calls": [tc]},
+                    {"role": "tool", "tool_call_id": tc.get("id", ""), "content": str(result)},
+                ]
+
+        async def _exec_mut(tool_calls, on_event=None):
+            return [(tool_calls[0], "set_layer_style", '{"success": true}', False)], False
+
+        agent_gate._client = _GateClient()
+        agent_gate.dispatcher.execute_all = _exec_mut
+        agent_gate._model = "stub"
+        agent_gate._provider_id = "stub"
+        ev_gate = []
+        reply_gate = asyncio.run(agent_gate.run("style layer", on_event=ev_gate.append))
+        assert reply_gate == "Canvas checked and clean."
+        assert calls_b["n"] == 3
+        assert any(e.get("type") == "visual_qa" and e.get("target") == "canvas" for e in ev_gate)
+        assert any(
+            m.get("role") == "user"
+            and isinstance(m.get("content"), list)
+            and any(p.get("type") == "image_url" for p in m["content"])
+            for m in agent_gate._messages
+        )
+    finally:
+        proj.clear()
+
+
+def test_terralab_parity_visual_inspection_and_multimodal_unpack(qgis_app, tmp_path):
+    """TerraLab visual-inspection parity: JPEG cap, occlusion/unchanged diagnostics, legend/overlap QA, multimodal unpack."""
+    import asyncio
+    import base64
+    import json
+    from unittest.mock import MagicMock
+
+    from PyQt6.QtCore import QPointF, QRectF, Qt
+    from PyQt6.QtGui import QColor, QImage
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsFeature,
+        QgsFillSymbol,
+        QgsGeometry,
+        QgsLayoutItemLabel,
+        QgsLayoutItemLegend,
+        QgsLayoutPoint,
+        QgsLayoutSize,
+        QgsMapSettings,
+        QgsPointXY,
+        QgsPrintLayout,
+        QgsProject,
+        QgsRasterLayer,
+        QgsRectangle,
+        QgsSingleSymbolRenderer,
+        QgsUnitTypes,
+        QgsVectorLayer,
+    )
+
+    from aery_plugin import executor_canvas
+    from aery_plugin.agent import Agent
+    from aery_plugin.executor_canvas import CanvasCapture, encode_qimage_under_cap
+    from aery_plugin.layout_engine import furniture_check
+    from aery_plugin.llm_client import AnthropicClient, OpenAIClient, parse_render_look_payload
+
+    # 1) parse_render_look_payload unpacks JPEG and PNG payloads cleanly
+    img = QImage(120, 80, QImage.Format.Format_RGB32)
+    img.fill(QColor(40, 120, 200))
+    jpg_b64, jpg_mime = encode_qimage_under_cap(img, max_bytes=1_500_000, prefer_jpeg=True)
+    assert jpg_mime == "image/jpeg"
+    assert len(base64.b64decode(jpg_b64)) <= 1_500_000
+    payload_json = json.dumps({
+        "image_base64": jpg_b64,
+        "mime_type": jpg_mime,
+        "width": 120,
+        "height": 80,
+        "diagnostics": {"target": "canvas", "drawn_pct": 88.2, "occluded_layers": []},
+    })
+    parsed = parse_render_look_payload(payload_json + "\n\n[Updated layers:\nfoo]")
+    assert parsed is not None
+    uri, meta = parsed
+    assert uri.startswith("data:image/jpeg;base64,")
+    assert meta["drawn_pct"] == 88.2
+    assert meta["width"] == 120
+
+    # PNG auto-detection when mime_type omitted
+    png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64).decode("ascii")
+    png_uri, png_meta = parse_render_look_payload({"image_base64": png_b64, "diagnostics": {"target": "layout"}})
+    assert png_uri.startswith("data:image/png;base64,")
+    assert png_meta["target"] == "layout"
+
+    # 2) OpenAIClient & AnthropicClient format_message_pair + Anthropic _build_payload
+    tc = {"id": "tc-vis", "type": "function", "function": {"name": "capture_canvas", "arguments": "{}"}}
+    oa = OpenAIClient(api_key="test", base_url="http://localhost")
+    oa_pair = oa.format_message_pair(tc, payload_json)
+    assert isinstance(oa_pair[1]["content"], list)
+    assert oa_pair[1]["content"][0]["type"] == "text"
+    assert jpg_b64 not in oa_pair[1]["content"][0]["text"]
+    assert "88.2" in oa_pair[1]["content"][0]["text"]
+    assert oa_pair[1]["content"][1]["type"] == "image_url"
+    assert oa_pair[1]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,")
+
+    anth = AnthropicClient(api_key="test", base_url="http://localhost")
+    anth_pair = anth.format_message_pair(tc, payload_json)
+    tr_blocks = anth_pair[1]["content"][0]["content"]
+    assert tr_blocks[0]["type"] == "text"
+    assert jpg_b64 not in tr_blocks[0]["text"]
+    assert tr_blocks[1]["type"] == "image"
+    assert tr_blocks[1]["source"]["media_type"] == "image/jpeg"
+    assert tr_blocks[1]["source"]["data"] == jpg_b64
+
+    user_img_msg = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "check this"},
+            {"type": "image_url", "image_url": {"url": uri}},
+        ],
+    }
+    anth_payload = anth._build_payload([{"role": "system", "content": "sys"}, user_img_msg], model="claude-test")
+    converted = anth_payload["messages"][0]["content"]
+    assert converted[1]["type"] == "image"
+    assert converted[1]["source"]["media_type"] == "image/jpeg"
+    assert user_img_msg["content"][1]["type"] == "image_url"  # caller message not mutated
+
+    # 3) CanvasCapture diagnostics: occluded_layers (opaque vs hollow) & unchanged fingerprint
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        crs = QgsCoordinateReferenceSystem("EPSG:4326")
+        proj.setCrs(crs)
+
+        cover = QgsVectorLayer("Polygon?crs=EPSG:4326", "Opaque Cover", "memory")
+        fc = QgsFeature()
+        fc.setGeometry(QgsGeometry.fromWkt("POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))"))
+        cover.dataProvider().addFeatures([fc])
+        cover.updateExtents()
+        cover.setRenderer(QgsSingleSymbolRenderer(QgsFillSymbol.createSimple({"color": "200,50,50,255", "style": "solid"})))
+
+        pts = QgsVectorLayer("Point?crs=EPSG:4326", "Hidden Points", "memory")
+        fp = QgsFeature()
+        fp.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(1.0, 1.0)))
+        pts.dataProvider().addFeatures([fp])
+        pts.updateExtents()
+
+        # Draw order: QGIS addMapLayer prepends at index 0 (top), so add pts first, cover second
+        proj.addMapLayer(pts)
+        proj.addMapLayer(cover)
+
+        ms = QgsMapSettings()
+        ms.setDestinationCrs(crs)
+        ms.setExtent(QgsRectangle(-0.5, -0.5, 2.5, 2.5))
+        fake_canvas = MagicMock()
+        fake_canvas.width.return_value = 320
+        fake_canvas.height.return_value = 240
+        fake_canvas.mapSettings.return_value = ms
+        fake_canvas.extent.return_value = QgsRectangle(-0.5, -0.5, 2.5, 2.5)
+        fake_canvas.scale.return_value = 50000.0
+        fake_iface = MagicMock()
+        fake_iface.mapCanvas.return_value = fake_canvas
+
+        executor_canvas._LAST_RENDER_FP = ("", 0.0)
+        cap = CanvasCapture(fake_iface)
+        r1 = cap.capture_with_diagnostics(max_dim=320)
+        assert r1["mime_type"] == "image/jpeg"
+        assert r1["diagnostics"]["unchanged"] is False
+        assert any(
+            o["covered"] == "Hidden Points" and o["covered_by"] == "Opaque Cover"
+            for o in r1["diagnostics"]["occluded_layers"]
+        )
+
+        # Identical repeat capture -> unchanged=True
+        r2 = cap.capture_with_diagnostics(max_dim=320)
+        assert r2["diagnostics"]["unchanged"] is True
+
+        # Hollow outline polygon must NOT flag occlusion
+        cover.setRenderer(QgsSingleSymbolRenderer(QgsFillSymbol.createSimple({"color": "200,50,50,255", "style": "no", "outline_color": "0,0,0,255"})))
+        r3 = cap.capture_with_diagnostics(max_dim=320)
+        assert r3["diagnostics"]["unchanged"] is False
+        assert r3["diagnostics"]["occluded_layers"] == []
+
+        # 4) furniture_check detects XYZ basemap in legend & overlapping overlays
+        osm_mock = QgsRasterLayer("type=xyz&url=https://tile.openstreetmap.org/{z}/{x}/{y}.png", "OSM Standard Basemap", "wms")
+        proj.addMapLayer(osm_mock)
+        ly = QgsPrintLayout(proj)
+        ly.initializeDefaults()
+        leg = QgsLayoutItemLegend(ly)
+        leg.setAutoUpdateModel(True)
+        leg.attemptMove(QgsLayoutPoint(10, 10, QgsUnitTypes.LayoutUnit.LayoutMillimeters))
+        leg.attemptResize(QgsLayoutSize(60, 40, QgsUnitTypes.LayoutUnit.LayoutMillimeters))
+        ly.addLayoutItem(leg)
+
+        lbl1 = QgsLayoutItemLabel(ly)
+        lbl1.setText("Map Title Alpha")
+        lbl1.attemptMove(QgsLayoutPoint(20, 20, QgsUnitTypes.LayoutUnit.LayoutMillimeters))
+        lbl1.attemptResize(QgsLayoutSize(50, 12, QgsUnitTypes.LayoutUnit.LayoutMillimeters))
+        ly.addLayoutItem(lbl1)
+
+        fc_res = furniture_check(ly)
+        assert "OSM Standard Basemap" in fc_res["basemaps_in_legend"]
+        assert len(fc_res["overlay_overlaps"]) >= 1
+
+        # 5) Agent.run Visual QA Gate works with Anthropic shape & strips base64 from persisted session
+        persisted = []
+        agent_anth = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=True)
+        agent_anth._persist_message = persisted.append
+        agent_anth._capture_visual_qa_layout = lambda _ln: (uri, {"target": "layout", "drawn_pct": 77.5})
+        calls_c = {"n": 0}
+
+        class _AnthStub:
+            async def chat_stream(self, **kwargs):
+                calls_c["n"] += 1
+                if calls_c["n"] == 1:
+                    yield {
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "tc-anth-ly",
+                                    "function": {"name": "multi_map_layout", "arguments": "{}"},
+                                }]
+                            }
+                        }]
+                    }
+                else:
+                    yield {"choices": [{"delta": {"content": "Anthropic QA ok."}}]}
+
+            def filter_tool_calls(self, tcs):
+                return tcs
+
+            def format_message_pair(self, tc_in, res_in):
+                return anth.format_message_pair(tc_in, res_in)
+
+        async def _exec_anth(tool_calls, on_event=None):
+            return [(tool_calls[0], "multi_map_layout", json.dumps({"success": True, "layout_name": "L"}), False)], False
+
+        agent_anth._client = _AnthStub()
+        agent_anth.dispatcher.execute_all = _exec_anth
+        agent_anth._model = "claude-stub"
+        agent_anth._provider_id = "anthropic"
+        out = asyncio.run(agent_anth.run("build layout"))
+        assert out == "Anthropic QA ok."
+        # Tool result inside Anthropic user message has image + diagnostics text
+        anth_user = next(m for m in agent_anth._messages if m.get("role") == "user" and isinstance(m.get("content"), list))
+        tr_c = anth_user["content"][0]["content"]
+        assert any(isinstance(b, dict) and b.get("type") == "image" for b in tr_c)
+        assert any(isinstance(b, dict) and b.get("type") == "text" and "77.5" in b.get("text", "") for b in tr_c)
+
+        # Persisted capture_canvas tool result omits raw image_base64
+        persisted_cc = []
+        agent_cc = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=False)
+        agent_cc._persist_message = persisted_cc.append
+        calls_d = {"n": 0}
+
+        class _CCStub:
+            async def chat_stream(self, **kwargs):
+                calls_d["n"] += 1
+                if calls_d["n"] == 1:
+                    yield {
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "tc-cc",
+                                    "function": {"name": "capture_canvas", "arguments": "{}"},
+                                }]
+                            }
+                        }]
+                    }
+                else:
+                    yield {"choices": [{"delta": {"content": "Seen."}}]}
+
+            def filter_tool_calls(self, tcs):
+                return tcs
+
+            def format_message_pair(self, tc_in, res_in):
+                return oa.format_message_pair(tc_in, res_in)
+
+        async def _exec_cc(tool_calls, on_event=None):
+            return [(tool_calls[0], "capture_canvas", payload_json, False)], False
+
+        agent_cc._client = _CCStub()
+        agent_cc.dispatcher.execute_all = _exec_cc
+        agent_cc._model = "oa-stub"
+        agent_cc._provider_id = "openai"
+        assert asyncio.run(agent_cc.run("look")) == "Seen."
+        tool_persisted = [m for m in persisted_cc if m.get("role") == "tool"]
+        assert len(tool_persisted) == 1
+        assert jpg_b64 not in tool_persisted[0]["content"]
+        assert '"image": "[omitted]"' in tool_persisted[0]["content"]
+        assert "88.2" in tool_persisted[0]["content"]
+
+        # 6) Pre-finish Visual QA Gate merges _capture_structural_audit warnings into diagnostics
+        agent_audit = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=True)
+        agent_audit._capture_visual_qa_canvas = lambda: (uri, {"target": "canvas", "drawn_pct": 55.0})
+        agent_audit._capture_structural_audit = lambda: ["Layer 'Flood Zone' has 0 features."]
+        calls_e = {"n": 0}
+
+        class _AuditStub:
+            async def chat_stream(self, **kwargs):
+                calls_e["n"] += 1
+                if calls_e["n"] == 1:
+                    yield {
+                        "choices": [{
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "tc-aud",
+                                    "function": {"name": "set_layer_style", "arguments": "{}"},
+                                }]
+                            }
+                        }]
+                    }
+                elif calls_e["n"] == 2:
+                    yield {"choices": [{"delta": {"content": "Draft done."}}]}
+                else:
+                    yield {"choices": [{"delta": {"content": "Audit reviewed."}}]}
+
+            def filter_tool_calls(self, tcs):
+                return tcs
+
+            def format_message_pair(self, tc_in, res_in):
+                return oa.format_message_pair(tc_in, res_in)
+
+        async def _exec_aud(tool_calls, on_event=None):
+            return [(tool_calls[0], "set_layer_style", '{"success": true}', False)], False
+
+        agent_audit._client = _AuditStub()
+        agent_audit.dispatcher.execute_all = _exec_aud
+        agent_audit._model = "oa-stub"
+        agent_audit._provider_id = "openai"
+        ev_aud = []
+        assert asyncio.run(agent_audit.run("style", on_event=ev_aud.append)) == "Audit reviewed."
+        qa_user = next(
+            m for m in agent_audit._messages
+            if m.get("role") == "user"
+            and isinstance(m.get("content"), list)
+            and any(isinstance(b, dict) and b.get("type") == "text" and "structural_warnings" in b.get("text", "") for b in m["content"])
+        )
+        assert any("Flood Zone" in b.get("text", "") for b in qa_user["content"] if isinstance(b, dict) and b.get("type") == "text")
+        assert any(
+            e.get("type") == "visual_qa"
+            and "Layer 'Flood Zone' has 0 features." in (e.get("diagnostics") or {}).get("structural_warnings", [])
+            for e in ev_aud
+        )
+    finally:
+        proj.clear()
+
+
+def test_p5_audit_fixes_deletion_guard_multitile_hud_and_legend(qgis_app, tmp_path):
+    """Verify all Project 5 audit fixes: deletion guard, STAC mosaic, partial-clip warning, legend/title QA, GeminiClient multimodal, HUD visual_qa."""
+    import io
+    import json
+    from unittest.mock import MagicMock, patch
+
+    import numpy as np
+    from osgeo import gdal, osr
+    from qgis.core import (
+        Qgis,
+        QgsCoordinateReferenceSystem,
+        QgsFeature,
+        QgsGeometry,
+        QgsLayoutItemLegend,
+        QgsPrintLayout,
+        QgsProject,
+        QgsRasterLayer,
+        QgsVectorLayer,
+    )
+
+    from aery_plugin.agent_permissions import PermissionManager
+    from aery_plugin.error_classifier import classify_from_string
+    from aery_plugin.geospatial_tools import load_cog_layer, multi_map_layout, search_stac
+    from aery_plugin.gis_guards import verify_processing_postconditions
+    from aery_plugin.layout_engine import curate_layout_legend, furniture_check
+    from aery_plugin.llm_client import GeminiClient
+    from aery_plugin.risk_rules import classify_code_risks
+    from aery_plugin.tool_policy import evaluate_tool_permission
+
+    # 1) Deletion guard catches removeChildNode / takeChild / removeLayer / project.clear
+    for snippet in (
+        "root.removeChildNode(node)",
+        "root.removeChildren(0, 1)",
+        "root.removeLayer(lyr)",
+        "root.takeChild(0)",
+        "QgsProject.instance().clear()",
+    ):
+        risks = classify_code_risks(snippet)
+        assert any(r["category"] == "destructive_project_change" for r in risks), f"missed: {snippet}"
+
+    perms = PermissionManager(persist_path=str(tmp_path / "p5_perms.json"))
+    perms.register_request("rq", tool_name="run_qgis_code")
+    perms.resolve("rq", approved=True, always=True)
+    dec = evaluate_tool_permission(
+        tool_name="run_qgis_code",
+        params={},
+        mode="default",
+        permissions=perms,
+        code="root.removeChildNode(node)",
+    )
+    assert dec["behavior"] == "ask"
+    assert "reorder_layers" in (classify_from_string("wrapped C/C++ object of type QgsLayerTreeLayer has been deleted") or {}).get("hint", "")
+
+    # 2) search_stac flags requires_mosaic + mosaic_urls when best single tile < 95%
+    fake_stac = {
+        "features": [
+            {
+                "id": "Copernicus_DSM_COG_10_N05_00_E000_00_DEM",
+                "bbox": [0.0, 5.0, 1.0, 6.0],
+                "properties": {"datetime": "2021-04-22T00:00:00Z"},
+                "assets": {"data": {"href": "https://example.com/n05.tif", "type": "image/tiff; application=geotiff"}},
+            },
+            {
+                "id": "Copernicus_DSM_COG_10_N06_00_E000_00_DEM",
+                "bbox": [0.0, 6.0, 1.0, 7.0],
+                "properties": {"datetime": "2021-04-22T00:00:00Z"},
+                "assets": {"data": {"href": "https://example.com/n06.tif", "type": "image/tiff; application=geotiff"}},
+            },
+        ]
+    }
+
+    class _FakeResp:
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def read(self):
+            return json.dumps(fake_stac).encode("utf-8")
+
+    with patch("urllib.request.urlopen", return_value=_FakeResp()):
+        stac_res = search_stac(
+            collection="cop-dem-glo-30",
+            bbox=[0.48, 5.77, 0.79, 6.16],
+            max_items=2,
+            endpoint="https://example.com/stac",
+        )
+    assert stac_res["requires_mosaic"] is True
+    assert stac_res["best_single_tile_coverage_pct"] < 95.0
+    assert set(stac_res["mosaic_urls"]) == {"https://example.com/n05.tif", "https://example.com/n06.tif"}
+    assert "PARTIAL TILE COVERAGE" in stac_res["warning"]
+
+    # 3) load_cog_layer(urls=[tif1, tif2]) builds a seamless VRT mosaic covering both tiles
+    def _write_tif(path, xmin, ymax, val):
+        drv = gdal.GetDriverByName("GTiff")
+        ds = drv.Create(str(path), 10, 10, 1, gdal.GDT_Float32)
+        ds.SetGeoTransform((xmin, 0.1, 0.0, ymax, 0.0, -0.1))
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(4326)
+        ds.SetProjection(srs.ExportToWkt())
+        ds.GetRasterBand(1).WriteArray(np.full((10, 10), val, dtype=np.float32))
+        ds.FlushCache()
+        ds = None
+
+    t1 = tmp_path / "n05.tif"
+    t2 = tmp_path / "n06.tif"
+    _write_tif(t1, 0.0, 6.0, 10.0)
+    _write_tif(t2, 0.0, 7.0, 20.0)
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        proj.setCrs(QgsCoordinateReferenceSystem("EPSG:4326"))
+        mres = load_cog_layer(urls=[str(t1), str(t2)], layer_name="Mosaic DEM", probe=False, zoom_to_layer=False)
+        assert mres["success"] is True
+        m_lyr = proj.mapLayersByName("Mosaic DEM")[0]
+        assert m_lyr.extent().yMinimum() <= 5.01
+        assert m_lyr.extent().yMaximum() >= 6.99
+
+        # 4) verify_processing_postconditions warns on partial raster coverage of mask
+        half_r = QgsRasterLayer(str(t1), "Half DEM", "gdal")
+        mask_v = QgsVectorLayer("Polygon?crs=EPSG:4326", "Full District", "memory")
+        fm = QgsFeature()
+        fm.setGeometry(QgsGeometry.fromWkt("POLYGON((0.4 5.7, 0.8 5.7, 0.8 6.3, 0.4 6.3, 0.4 5.7))"))
+        mask_v.dataProvider().addFeatures([fm])
+        mask_v.updateExtents()
+        proj.addMapLayer(half_r)
+        proj.addMapLayer(mask_v)
+
+        post = verify_processing_postconditions(
+            "gdal:cliprasterbymasklayer",
+            {"INPUT": half_r.id(), "MASK": mask_v.id()},
+            {},
+        )
+        assert post is not None
+        assert post["raster_mask_coverage_pct"] < 95.0
+        assert any("PARTIAL_RASTER_COVERAGE" in w for w in post.get("warnings", []))
+
+        # 5) furniture_check ignores vector OSM layers; multi_map_layout has no title/subtitle overlap; legend strips CRS
+        osm_roads = QgsVectorLayer("LineString?crs=EPSG:32631", "OSM Roads", "memory")
+        dist_epsg = QgsVectorLayer("Polygon?crs=EPSG:32631", "South Tongu District (EPSG:32631)", "memory")
+        proj.clear()
+        proj.setCrs(QgsCoordinateReferenceSystem("EPSG:32631"))
+        proj.addMapLayer(osm_roads)
+        proj.addMapLayer(dist_epsg)
+
+        pdf_out = str(tmp_path / "p5_clean.pdf")
+        ly_res = multi_map_layout(
+            layout_name="P5 Clean Layout",
+            output_path=pdf_out,
+            title="SOUTH TONGU DISTRICT FLOOD RISK ASSESSMENT",
+            subtitle="Lower Volta Flood Risk & Land-Cover Impact Assessment",
+            layout_style="full_map",
+            paper_format="A3",
+            orientation="landscape",
+        )
+        assert ly_res["success"] is True
+        furn = ly_res["layout_qa"]["furniture"]
+        assert "OSM Roads" not in furn["basemaps_in_legend"]
+        assert furn["overlay_overlaps"] == []
+
+        ly_obj = proj.layoutManager().layoutByName("P5 Clean Layout")
+        leg_item = next(it for it in ly_obj.items() if isinstance(it, QgsLayoutItemLegend))
+        names_in_leg = [
+            str(c.customProperty("legend/title-label") or c.name())
+            for c in leg_item.model().rootGroup().children()
+        ]
+        assert "South Tongu District" in names_in_leg
+        assert all("EPSG:32631" not in n for n in names_in_leg)
+        assert proj.mapLayersByName("South Tongu District (EPSG:32631)")  # live layer untouched
+
+        # 6) GeminiClient._build_payload converts image_url blocks in tool & user messages to inlineData
+        gc = GeminiClient(api_key="AIzaTestKey")
+        fake_uri = "data:image/jpeg;base64," + ("/9j/" + "A" * 80)
+        g_payload = gc._build_payload(
+            [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": [{"type": "text", "text": "inspect"}, {"type": "image_url", "image_url": {"url": fake_uri}}]},
+                {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "capture_canvas", "arguments": "{}"}}]},
+                {"role": "tool", "tool_name": "capture_canvas", "tool_call_id": "c1", "content": [{"type": "text", "text": "ok"}, {"type": "image_url", "image_url": {"url": fake_uri}}]},
+            ],
+            model="gemini-2.5-flash",
+        )
+        user_parts = g_payload["contents"][0]["parts"]
+        assert any("inlineData" in p for p in user_parts)
+        assert any("inlineData" in p for c in g_payload["contents"][2:] for p in c["parts"])
+
+        # 7) HUD handles visual_qa events cleanly (note + preview)
+        from aery_plugin.hud_capsule import AeryFloatingHud
+        stub_hud = MagicMock()
+        stub_hud._set_running = MagicMock()
+        stub_hud._append_system_note = MagicMock()
+        stub_hud._append_image_preview = MagicMock()
+        AeryFloatingHud._on_agent_event(
+            stub_hud,
+            {"type": "visual_qa", "message": "Inspecting layout...", "b64_data": fake_uri},
+        )
+        stub_hud._append_system_note.assert_called_once()
+        stub_hud._append_image_preview.assert_called_once_with(fake_uri)
+    finally:
+        proj.clear()
+
+
+def test_p5_run2_fixes_visual_qa_card_dark_dem_outline_and_gee(qgis_app, tmp_path):
+    """Verify Project 5 Run 2 fixes: dark_background_pct, PDF-backed Visual QA + HUD card, outline auto-conversion, DEM auto-hide, raster legend cleanup, GEE ComputedObject warning."""
+    import asyncio
+    import json
+    from unittest.mock import MagicMock, patch
+
+    import numpy as np
+    from osgeo import gdal, osr
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QColor, QImage
+    from PyQt6.QtWidgets import QFrame, QLabel
+    from qgis.core import (
+        Qgis,
+        QgsCoordinateReferenceSystem,
+        QgsFeature,
+        QgsGeometry,
+        QgsLayoutItemLegend,
+        QgsPrintLayout,
+        QgsProject,
+        QgsRasterLayer,
+        QgsVectorLayer,
+    )
+
+    from aery_plugin.agent import Agent
+    from aery_plugin.executor_canvas import compute_dark_background_pct, encode_qimage_under_cap
+    from aery_plugin.hud_capsule import AeryFloatingHud
+    from aery_plugin.layout_engine import curate_layout_legend, render_look
+    from aery_plugin.session import create_session, load_session
+    from aery_plugin.tool_gee import register_gee_tools
+    from aery_plugin.tool_pro_gis import apply_pro_layer_style, create_hillshade_layer
+    from aery_plugin.tools import ToolRegistry
+
+    # 1) Dark-background detector + render_look(target='file')
+    black_img = QImage(160, 120, QImage.Format.Format_RGB32)
+    black_img.fill(QColor(5, 5, 8))
+    black_png = tmp_path / "black_map.png"
+    black_img.save(str(black_png), "PNG")
+    assert compute_dark_background_pct(black_img) >= 99.0
+    rl_black = render_look(iface=None, target="file", file_path=str(black_png), max_dim=320)
+    assert rl_black["diagnostics"]["dark_opaque_raster_cover"] is True
+    assert rl_black["diagnostics"]["dark_background_pct"] >= 60.0
+
+    light_img = QImage(160, 120, QImage.Format.Format_RGB32)
+    light_img.fill(QColor(240, 244, 248))
+    light_png = tmp_path / "light_map.png"
+    light_img.save(str(light_png), "PNG")
+    assert compute_dark_background_pct(light_img) == 0.0
+    rl_light = render_look(iface=None, target="file", file_path=str(light_png), max_dim=320)
+    assert not rl_light["diagnostics"].get("dark_opaque_raster_cover")
+
+    # 2) Agent.run on multi_map_layout with exported file uses _capture_visual_qa_pdf, flags defect, persists meta marker filtered by load_session
+    sdir = str(tmp_path / "proj_sess")
+    agent = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=True)
+    sid = agent.start_session(sdir)
+    # Create a tiny valid file path so os.path.isfile passes; monkeypatch render_look target='file' via _capture_visual_qa_pdf
+    fake_pdf = tmp_path / "out.pdf"
+    fake_pdf.write_bytes(b"%PDF-1.4\n")
+    b64_b, mime_b = encode_qimage_under_cap(black_img, prefer_jpeg=True)
+    dark_uri = f"data:{mime_b};base64,{b64_b}"
+    pdf_called = {"path": ""}
+
+    def _fake_pdf_qa(path, layout_qa=None):
+        pdf_called["path"] = path
+        return (dark_uri, {"target": "file", "dark_background_pct": 95.0, "dark_opaque_raster_cover": True, "layout_qa": layout_qa or {}})
+
+    agent._capture_visual_qa_pdf = _fake_pdf_qa
+    calls = {"n": 0}
+
+    class _Client:
+        async def chat_stream(self, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "tc-1", "function": {"name": "multi_map_layout", "arguments": "{}"}}]}}]}
+            else:
+                yield {"choices": [{"delta": {"content": "Fixed dark DEM."}}]}
+
+        def filter_tool_calls(self, tcs):
+            return tcs
+
+        def format_message_pair(self, tc, res):
+            return [{"role": "assistant", "tool_calls": [tc]}, {"role": "tool", "tool_call_id": tc["id"], "content": str(res)}]
+
+    async def _exec(tool_calls, on_event=None):
+        return [(tool_calls[0], "multi_map_layout", json.dumps({"success": True, "layout_name": "L", "output_path": str(fake_pdf), "layout_qa": {"status": "ok"}}), False)], False
+
+    agent._client = _Client()
+    agent.dispatcher.execute_all = _exec
+    agent._model = "stub"
+    agent._provider_id = "openai"
+    events = []
+    assert asyncio.run(agent.run("export pdf", on_event=events.append)) == "Fixed dark DEM."
+    assert pdf_called["path"] == str(fake_pdf)
+    tool_msg = next(m for m in agent._messages if m.get("role") == "tool")
+    assert any("VISUAL QA DEFECTS DETECTED" in b.get("text", "") for b in tool_msg["content"] if isinstance(b, dict))
+    assert any(e.get("type") == "visual_qa" and e.get("b64_data") == dark_uri for e in events)
+    reloaded = load_session(sdir, sid)
+    assert all(m.get("event") != "visual_qa" for m in reloaded)
+
+    # 3) Real AeryFloatingHud inserts bordered Visual QA card with header + defect badge + thumbnail
+    hud = AeryFloatingHud(iface=None, agent=None)
+    hud.expand()
+    before_cnt = hud._feed_layout.count()
+    hud._on_agent_event({
+        "type": "visual_qa",
+        "target": "layout",
+        "message": "Visually inspecting exported print layout...",
+        "b64_data": dark_uri,
+        "diagnostics": {"target": "layout", "dark_opaque_raster_cover": True, "dark_background_pct": 92.4},
+    })
+    assert hud._feed_layout.count() == before_cnt + 1
+    card = hud._feed_layout.itemAt(before_cnt - 1).widget()
+    assert isinstance(card, QFrame)
+    texts = [lbl.text() for lbl in card.findChildren(QLabel)]
+    assert any("Visual QA" in t for t in texts)
+    assert any("near-black" in t for t in texts)
+    assert any(lbl.pixmap() is not None and not lbl.pixmap().isNull() for lbl in card.findChildren(QLabel))
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        # 4) apply_pro_layer_style auto-converts polygon opacity=0 + outline params to outline_only (opacity 1.0)
+        poly = QgsVectorLayer("Polygon?crs=EPSG:4326", "South Tongu Boundary", "memory")
+        f = QgsFeature()
+        f.setGeometry(QgsGeometry.fromWkt("POLYGON((0 0, 1 0, 1 1, 0 1, 0 0))"))
+        poly.dataProvider().addFeatures([f])
+        poly.updateExtents()
+        proj.addMapLayer(poly)
+        s_res = apply_pro_layer_style(
+            "South Tongu Boundary",
+            mode="single",
+            color="#bdbdbd",
+            outline_color="#252525",
+            outline_width=1.5,
+            opacity=0.0,
+        )
+        assert s_res["success"] is True
+        assert s_res["applied_mode"] == "outline_only"
+        assert poly.opacity() == 1.0
+        sl0 = poly.renderer().symbol().symbolLayer(0)
+        assert sl0.brushStyle() == Qt.BrushStyle.NoBrush
+
+        # 5) create_hillshade_layer hides unstyled singlebandgray DEM when a visible basemap is present
+        dem_path = tmp_path / "dem_test.tif"
+        drv = gdal.GetDriverByName("GTiff")
+        ds = drv.Create(str(dem_path), 20, 20, 1, gdal.GDT_Float32)
+        ds.SetGeoTransform((0.0, 0.01, 0.0, 6.0, 0.0, -0.01))
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(4326)
+        ds.SetProjection(srs.ExportToWkt())
+        arr = np.linspace(0.0, 608.743408, 400, dtype=np.float32).reshape((20, 20))
+        ds.GetRasterBand(1).WriteArray(arr)
+        ds.FlushCache()
+        ds = None
+
+        basemap = QgsRasterLayer("type=xyz&url=https://tile.openstreetmap.org/{z}/{x}/{y}.png", "OpenStreetMap", "wms")
+        dem_lyr = QgsRasterLayer(str(dem_path), "Raw Gray DEM", "gdal")
+        proj.addMapLayer(basemap)
+        proj.addMapLayer(dem_lyr)
+        hs_res = create_hillshade_layer(
+            layer_name="Raw Gray DEM",
+            output_layer_name="Hillshade Auto",
+            output_path=str(tmp_path / "hs_auto.tif"),
+        )
+        assert hs_res["success"] is True
+        assert hs_res.get("source_dem_hidden") is True
+        assert proj.layerTreeRoot().findLayer(dem_lyr.id()).isVisible() is False
+
+        # 6) curate_layout_legend hides "Band 1 (Gray)" & rounds 6-decimal raster ramp labels
+        ly = QgsPrintLayout(proj)
+        ly.initializeDefaults()
+        leg = QgsLayoutItemLegend(ly)
+        leg.setSyncMode(Qgis.LegendSyncMode.Manual)
+        rg = leg.model().rootGroup()
+        rg.removeAllChildren()
+        rg.addLayer(dem_lyr)
+        curate_layout_legend(leg, ly, [dem_lyr])
+        child = rg.children()[0]
+        lbls = [str(n.data(0) or "") for n in leg.model().layerLegendNodes(child)]
+        assert all(l.strip().lower() != "band 1 (gray)" for l in lbls) or len(lbls) <= 1
+        assert all("608.743408" not in l for l in lbls)
+    finally:
+        proj.clear()
+
+    # 7) run_gee_script flags unevaluated ComputedObject console prints
+    reg = ToolRegistry(executor=None, iface=None, agent=None)
+    register_gee_tools(reg)
+    fake_rt = MagicMock()
+    fake_rt.execute_script.return_value = {
+        "ok": True,
+        "layers": [],
+        "console": [{"text": "{'Tree cover': <ee.computedobject.ComputedObject object at 0x7f1234>}"}],
+        "elapsed_s": 0.2,
+    }
+    reg.gee_runtime = fake_rt
+    gee_out = json.loads(asyncio.run(reg._tools["run_gee_script"]["execute"]({"code": "print(stats)"})))
+    assert gee_out["unevaluated_ee_objects"] is True
+    assert ".getInfo()" in gee_out["self_heal_hint"]
+
+
+def test_p5_run3_fixes_gpkg_savefeatures_raster_legend_halo_and_hygiene(qgis_app, tmp_path):
+    """Verify Run 3 fixes: native:savevectorlayer/savefeatures multi-table GPKG guard, raster legend numeric rounding, raw DEM auto-hide under hillshade, and ensure_label_halos."""
+    import sqlite3
+    from queue import Queue
+
+    import numpy as np
+    from osgeo import gdal, osr
+    from PyQt6.QtGui import QColor
+    from qgis.core import (
+        Qgis,
+        QgsFeature,
+        QgsField,
+        QgsGeometry,
+        QgsLayoutItemLegend,
+        QgsNumericFormatContext,
+        QgsPalLayerSettings,
+        QgsPointXY,
+        QgsPrintLayout,
+        QgsProject,
+        QgsRasterLayer,
+        QgsTextBufferSettings,
+        QgsVectorLayer,
+        QgsVectorLayerSimpleLabeling,
+    )
+    from PyQt6.QtCore import QMetaType
+
+    from aery_plugin.gis_guards import enforce_cartographic_layer_hygiene, ensure_label_halos
+    from aery_plugin.layout_engine import curate_layout_legend
+    from aery_plugin.qgis_executor import QGISCodeExecutor
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        # 1) Loop processing.run("native:savevectorlayer", ...) twice -> BOTH tables preserved in GPKG
+        v1 = QgsVectorLayer("Polygon?crs=EPSG:32631", "South Tongu Boundary", "memory")
+        f1 = QgsFeature()
+        f1.setGeometry(QgsGeometry.fromWkt("POLYGON((0 0, 100 0, 100 100, 0 100, 0 0))"))
+        v1.dataProvider().addFeatures([f1])
+        v1.updateExtents()
+
+        v2 = QgsVectorLayer("LineString?crs=EPSG:32631", "OSM Roads", "memory")
+        f2 = QgsFeature()
+        f2.setGeometry(QgsGeometry.fromWkt("LINESTRING(0 0, 50 50)"))
+        v2.dataProvider().addFeatures([f2])
+        v2.updateExtents()
+
+        proj.addMapLayer(v1)
+        proj.addMapLayer(v2)
+
+        from qgis.analysis import QgsNativeAlgorithms
+        if qgis_app.processingRegistry().providerById("native") is None:
+            qgis_app.processingRegistry().addProvider(QgsNativeAlgorithms())
+
+        gpkg = str(tmp_path / "run3_multi.gpkg")
+        ex = QGISCodeExecutor(iface=None)
+        for lyr, tname in ((v1, "boundary"), (v2, "roads")):
+            ex._run_processing_async(
+                "native:savevectorlayer",
+                {"INPUT": lyr, "OUTPUT": gpkg, "LAYER_NAME": tname},
+            )
+
+        con = sqlite3.connect(gpkg)
+        tables = {r[0] for r in con.execute("SELECT table_name FROM gpkg_contents").fetchall()}
+        con.close()
+        assert {"boundary", "roads"}.issubset(tables), f"Expected both tables, got {tables}"
+
+        # 2) curate_layout_legend rounds singlebandgray raster decimals crash-free (50.635635 -> 50.6)
+        dem_path = tmp_path / "clipped_dem_32631.tif"
+        drv = gdal.GetDriverByName("GTiff")
+        ds = drv.Create(str(dem_path), 10, 10, 1, gdal.GDT_Float32)
+        ds.SetGeoTransform((0.0, 0.01, 0.0, 6.0, 0.0, -0.01))
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(4326)
+        ds.SetProjection(srs.ExportToWkt())
+        ds.GetRasterBand(1).WriteArray(np.linspace(0.0, 50.635635, 100, dtype=np.float32).reshape(10, 10))
+        ds.FlushCache()
+        ds = None
+
+        clipped_dem = QgsRasterLayer(str(dem_path), "Clipped DEM 32631", "gdal")
+        proj.addMapLayer(clipped_dem)
+        ly = QgsPrintLayout(proj)
+        ly.initializeDefaults()
+        leg = QgsLayoutItemLegend(ly)
+        leg.setSyncMode(Qgis.LegendSyncMode.Manual)
+        rg = leg.model().rootGroup()
+        rg.removeAllChildren()
+        rg.addLayer(clipped_dem)
+        curate_layout_legend(leg, ly, [clipped_dem])
+        nf = clipped_dem.renderer().legendSettings().numericFormat()
+        assert nf.formatDouble(50.635635, QgsNumericFormatContext()) == "50.6"
+
+        # 3) enforce_cartographic_layer_hygiene hides raw grayscale DEM when basemap + hillshade visible
+        basemap = QgsRasterLayer("type=xyz&url=https://tile.openstreetmap.org/{z}/{x}/{y}.png", "OSM Basemap", "wms")
+        hs = QgsRasterLayer(str(dem_path), "DEM Hillshade", "gdal")
+        hs.setCustomProperty("aery/hillshade_source", "Clipped DEM 32631")
+        proj.addMapLayer(basemap)
+        proj.addMapLayer(hs)
+        hyg = enforce_cartographic_layer_hygiene(iface=None)
+        assert "Clipped DEM 32631" in hyg["hidden_raw_dems"]
+        assert proj.layerTreeRoot().findLayer(clipped_dem.id()).isVisible() is False
+        assert proj.layerTreeRoot().findLayer(hs.id()).isVisible() is True
+
+        # 4) ensure_label_halos adds white 0.8mm halo to unbuffered labeled layer, leaves buffered layer alone
+        pts = QgsVectorLayer("Point?crs=EPSG:4326", "Settlements", "memory")
+        pts.dataProvider().addAttributes([QgsField("name", QMetaType.Type.QString)])
+        pts.updateFields()
+        pf = QgsFeature(pts.fields())
+        pf.setAttribute("name", "Tefle")
+        pf.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(0.5, 6.0)))
+        pts.dataProvider().addFeatures([pf])
+        pts.updateExtents()
+        s = QgsPalLayerSettings()
+        s.fieldName = "name"
+        s.enabled = True
+        pts.setLabeling(QgsVectorLayerSimpleLabeling(s))
+        pts.setLabelsEnabled(True)
+
+        assert ensure_label_halos([pts]) == 1
+        _s = pts.labeling().settings()
+        _f = _s.format()
+        b = _f.buffer()
+        assert b.enabled() is True
+        assert abs(float(b.size()) - 0.8) < 1e-3
+        assert ensure_label_halos([pts]) == 0  # already buffered -> untouched
+    finally:
+        proj.clear()
+
+
+def test_p5_run4_fixes_v3_gpkg_append_str_setname_gee_key_and_legend_dedup(qgis_app, tmp_path):
+    """Verify Run 4 fixes: writeAsVectorFormatV3 GPKG append guard, str_setname_gdal_output hint, GEE 'area' hint, and humanized legend dedup."""
+    import sqlite3
+    from queue import Queue
+
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsFeature,
+        QgsGeometry,
+        QgsLayoutItemLegend,
+        QgsProject,
+        QgsVectorLayer,
+    )
+
+    from aery_plugin.error_classifier import classify_from_string
+    from aery_plugin.geospatial_tools import multi_map_layout
+    from aery_plugin.qgis_executor import QGISCodeExecutor
+    from aery_plugin.tool_gee import _gee_self_heal_hint
+
+    # 1) str_setname_gdal_output classifier rule & GEE pixelArea 'area' hint
+    c = classify_from_string("'str' object has no attribute 'setName'")
+    assert c["category"] == "str_setname_gdal_output"
+    assert "QgsRasterLayer" in c["hint"]
+    assert "'area'" in _gee_self_heal_hint("EEException: Dictionary.get: Dictionary does not contain key: 'Map'.")
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        proj.setCrs(QgsCoordinateReferenceSystem("EPSG:32631"))
+        v1 = QgsVectorLayer("Polygon?crs=EPSG:4326", "South Tongu District", "memory")
+        f1 = QgsFeature()
+        f1.setGeometry(QgsGeometry.fromWkt("POLYGON((0.4 5.8, 0.7 5.8, 0.7 6.1, 0.4 6.1, 0.4 5.8))"))
+        v1.dataProvider().addFeatures([f1])
+        v1.updateExtents()
+
+        v2 = QgsVectorLayer("Polygon?crs=EPSG:32631", "South Tongu District (EPSG:32631)", "memory")
+        f2 = QgsFeature()
+        f2.setGeometry(QgsGeometry.fromWkt("POLYGON((212000 641000, 245000 641000, 245000 674000, 212000 674000, 212000 641000))"))
+        v2.dataProvider().addFeatures([f2])
+        v2.updateExtents()
+
+        proj.addMapLayer(v1)
+        proj.addMapLayer(v2)
+
+        # 2) Looping writeAsVectorFormatV3 with default actionOnExistingFile preserves BOTH tables in GPKG
+        gpkg = str(tmp_path / "run4_v3_multi.gpkg")
+        ex = QGISCodeExecutor(iface=None)
+        code = (
+            "from qgis.core import QgsProject, QgsVectorFileWriter\n"
+            f"gpkg = {gpkg!r}\n"
+            "for lname, tname in [('South Tongu District', 'dist_4326'), ('South Tongu District (EPSG:32631)', 'dist_32631')]:\n"
+            "    lyr = QgsProject.instance().mapLayersByName(lname)[0]\n"
+            "    opts = QgsVectorFileWriter.SaveVectorOptions()\n"
+            "    opts.driverName = 'GPKG'\n"
+            "    opts.layerName = tname\n"
+            "    res = QgsVectorFileWriter.writeAsVectorFormatV3(lyr, gpkg, QgsProject.instance().transformContext(), opts)\n"
+            "    assert res[0] == QgsVectorFileWriter.WriterError.NoError, res\n"
+            "result = 'ok'\n"
+        )
+        rq = Queue()
+        ex._priority_queue.append(("v3-test", code, rq, {}))
+        ex._process_queue()
+        resp = rq.get(timeout=10)
+        while "success" not in resp:
+            resp = rq.get(timeout=10)
+        assert resp["success"] is True, resp
+
+        con = sqlite3.connect(gpkg)
+        tables = {r[0] for r in con.execute("SELECT table_name FROM gpkg_contents").fetchall()}
+        con.close()
+        assert {"dist_4326", "dist_32631"}.issubset(tables), f"Expected both tables, got {tables}"
+
+        # 3) multi_map_layout deduplicates humanized legend entries ('South Tongu District' + '(EPSG:32631)' -> 1 row)
+        pdf_out = str(tmp_path / "run4_dedup.pdf")
+        ly_res = multi_map_layout(
+            layout_name="Run4 Dedup",
+            output_path=pdf_out,
+            layout_style="full_map",
+            paper_format="A4",
+        )
+        assert ly_res["success"] is True
+        ly_obj = proj.layoutManager().layoutByName("Run4 Dedup")
+        leg = next(it for it in ly_obj.items() if isinstance(it, QgsLayoutItemLegend))
+        leg_entries = [
+            str(c.customProperty("legend/title-label") or c.name())
+            for c in leg.model().rootGroup().children()
+        ]
+        assert leg_entries.count("South Tongu District") == 1, f"Duplicate legend entries: {leg_entries}"
+    finally:
+        proj.clear()
+
+
+def test_session_approval_stops_reprompting_and_does_not_persist(tmp_path):
+    """High-risk approvals granted with always=True allow repeat calls in the same session,
+    never persist to permissions.json, and clear on reset_session()."""
+    import json
+    from aery_plugin.agent_permissions import PermissionManager
+    from aery_plugin.tool_policy import evaluate_tool_permission
+
+    perms_file = tmp_path / "permissions.json"
+    pm = PermissionManager(persist_path=str(perms_file))
+    shell_code = "import subprocess\nsubprocess.run(['echo', 'hi'])"
+
+    # 1) run_qgis_code with shell_execution asks initially and returns risk_categories
+    first = evaluate_tool_permission("run_qgis_code", {"code": shell_code}, permissions=pm, code=shell_code)
+    assert first["behavior"] == "ask"
+    assert first["risk_level"] == "high"
+    assert "shell_execution" in first["risk_categories"]
+
+    pm.register_request("r1", tool_name="run_qgis_code", risk_categories=first["risk_categories"])
+    pm.resolve("r1", approved=True, always=True)
+
+    # Same session -> allowed without prompting again!
+    second = evaluate_tool_permission("run_qgis_code", {"code": shell_code}, permissions=pm, code=shell_code)
+    assert second["behavior"] == "allow"
+
+    # Not persisted to disk
+    if perms_file.exists():
+        data = json.loads(perms_file.read_text(encoding="utf-8"))
+        assert "run_qgis_code" not in data.get("always_allowed_tools", [])
+
+    # New session -> asks again
+    pm.reset_session()
+    after_reset = evaluate_tool_permission("run_qgis_code", {"code": shell_code}, permissions=pm, code=shell_code)
+    assert after_reset["behavior"] == "ask"
+
+    # 2) remove_layer (destructive_tool) allowed for session after approval, reset on reset_session()
+    rem1 = evaluate_tool_permission("remove_layer", {"layer_name": "Some Existing Layer"}, permissions=pm)
+    assert rem1["behavior"] == "ask"
+    assert rem1["risk_categories"] == ["destructive_tool"]
+
+    pm.register_request("r2", tool_name="remove_layer", risk_categories=rem1["risk_categories"])
+    pm.resolve("r2", approved=True, always=True)
+
+    rem2 = evaluate_tool_permission("remove_layer", {"layer_name": "Another Existing Layer"}, permissions=pm)
+    assert rem2["behavior"] == "allow"
+
+    pm.reset_session()
+    rem3 = evaluate_tool_permission("remove_layer", {"layer_name": "Another Existing Layer"}, permissions=pm)
+    assert rem3["behavior"] == "ask"
+
+
+def test_terralab_remove_layer_parity_and_unsaved_edit_guard():
+    """TerraLab parity: remove_layer auto-allows unmodified layers added during this run,
+    prompts for pre-existing layers, and prompts for new layers with unsaved edits."""
+    from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsProject, QgsVectorLayer
+    from aery_plugin.agent_permissions import PermissionManager
+    from aery_plugin.tool_policy import evaluate_tool_permission
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        existing = QgsVectorLayer("Point?crs=EPSG:4326", "Existing User Layer", "memory")
+        proj.addMapLayer(existing)
+
+        pm = PermissionManager(persist_path="")
+        pm.set_run_initial_layer_ids({existing.id()})
+
+        new_lyr = QgsVectorLayer("Point?crs=EPSG:4326", "New Temp Layer", "memory")
+        proj.addMapLayer(new_lyr)
+
+        # Pre-existing layer -> ask
+        res_existing = evaluate_tool_permission(
+            "remove_layer", {"layer_name": "Existing User Layer"}, permissions=pm
+        )
+        assert res_existing["behavior"] == "ask"
+        assert "does not delete file on disk" in res_existing["description"]
+
+        # Unmodified layer created this run -> allow without prompt
+        res_new = evaluate_tool_permission(
+            "remove_layer", {"layer_name": "New Temp Layer"}, permissions=pm
+        )
+        assert res_new["behavior"] == "allow"
+
+        # New layer with unsaved edits -> still ask!
+        assert new_lyr.startEditing()
+        feat = QgsFeature()
+        feat.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(0.5, 6.0)))
+        assert new_lyr.addFeature(feat)
+        assert new_lyr.isModified()
+
+        res_dirty = evaluate_tool_permission(
+            "remove_layer", {"layer_name": "New Temp Layer"}, permissions=pm
+        )
+        assert res_dirty["behavior"] == "ask"
+        new_lyr.rollBack()
+    finally:
+        proj.clear()
+
+
+def test_outline_only_preserves_color_and_sets_styled_flag():
+    """outline_only=True must preserve the caller's color on both line and hollow polygon layers."""
+    from qgis.core import QgsProject, QgsVectorLayer
+    from aery_plugin.tool_pro_gis import apply_pro_layer_style
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        rivers = QgsVectorLayer("LineString?crs=EPSG:4326", "OSM Rivers", "memory")
+        district = QgsVectorLayer("Polygon?crs=EPSG:4326", "South Tongu District", "memory")
+        proj.addMapLayer(rivers)
+        proj.addMapLayer(district)
+
+        r_res = apply_pro_layer_style("OSM Rivers", color="#2b83ba", outline_only=True, outline_width=1.5)
+        assert r_res["success"] is True
+        assert rivers.renderer().symbol().color().name().lower() == "#2b83ba"
+        assert bool(rivers.customProperty("aery/styled")) is True
+
+        d_res = apply_pro_layer_style("South Tongu District", color="#19868f", outline_only=True, outline_width=1.2)
+        assert d_res["success"] is True
+        sl_props = district.renderer().symbol().symbolLayer(0).properties()
+        raw_oc = str(sl_props.get("outline_color") or "")
+        from PyQt6.QtGui import QColor
+        qc = QColor(raw_oc)
+        if not qc.isValid() and "," in raw_oc:
+            p = [int(x.strip()) for x in raw_oc.split(",")[:3]]
+            qc = QColor(p[0], p[1], p[2])
+        assert qc.name().lower() == "#19868f", f"Expected #19868f, got {raw_oc}"
+        assert bool(district.customProperty("aery/styled")) is True
+    finally:
+        proj.clear()
+
+
+def test_hygiene_blends_hillshade_hides_dup_polygons_and_flags_color_collisions(tmp_path):
+    """Verify opaque hillshade auto-blend, unstyled duplicate *(Polygons) hiding,
+    and stroke color collision detection + QA remediation hints."""
+    import numpy as np
+    from osgeo import gdal, osr
+    from PyQt6.QtGui import QPainter
+    from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
+    from aery_plugin.agent import _format_qa_diagnostics, _qa_has_defects
+    from aery_plugin.executor_canvas import _detect_stroke_color_collisions
+    from aery_plugin.gis_guards import enforce_cartographic_layer_hygiene
+    from aery_plugin.tool_pro_gis import apply_pro_layer_style
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        # Build a small local Hillshade GeoTIFF
+        hs_path = str(tmp_path / "hillshade.tif")
+        drv = gdal.GetDriverByName("GTiff")
+        ds = drv.Create(hs_path, 16, 16, 1, gdal.GDT_Byte)
+        ds.SetGeoTransform((0.0, 0.01, 0.0, 6.2, 0.0, -0.01))
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(4326)
+        ds.SetProjection(srs.ExportToWkt())
+        ds.GetRasterBand(1).WriteArray(np.full((16, 16), 180, dtype=np.uint8))
+        ds.FlushCache()
+        ds = None
+
+        hs = QgsRasterLayer(hs_path, "Hillshade", "gdal")
+        pts = QgsVectorLayer("Point?crs=EPSG:4326", "OSM Settlements (Points)", "memory")
+        dup_poly = QgsVectorLayer("Polygon?crs=EPSG:4326", "OSM Settlements (Polygons)", "memory")
+        styled_pts = QgsVectorLayer("Point?crs=EPSG:4326", "Schools (Points)", "memory")
+        styled_poly = QgsVectorLayer("Polygon?crs=EPSG:4326", "Schools (Polygons)", "memory")
+        styled_poly.setCustomProperty("aery/styled", True)
+
+        roads = QgsVectorLayer("LineString?crs=EPSG:4326", "OSM Roads", "memory")
+        rivers = QgsVectorLayer("LineString?crs=EPSG:4326", "OSM Rivers", "memory")
+
+        for lyr in (hs, pts, dup_poly, styled_pts, styled_poly, roads, rivers):
+            proj.addMapLayer(lyr)
+
+        apply_pro_layer_style("OSM Roads", color="#dc2626", outline_width=1.0)
+        apply_pro_layer_style("OSM Rivers", color="#dc2626", outline_width=1.0)
+
+        hyg = enforce_cartographic_layer_hygiene()
+        assert "Hillshade" in hyg["blended_hillshades"]
+        assert hs.blendMode() == QPainter.CompositionMode.CompositionMode_Multiply
+        assert abs(float(hs.opacity()) - 0.35) < 0.02
+
+        root = proj.layerTreeRoot()
+        assert "OSM Settlements (Polygons)" in hyg["hidden_duplicate_polygons"]
+        assert root.findLayer(dup_poly.id()).isVisible() is False
+        assert "Schools (Polygons)" not in hyg["hidden_duplicate_polygons"]
+        assert root.findLayer(styled_poly.id()).isVisible() is True
+
+        collisions = _detect_stroke_color_collisions([roads, rivers])
+        assert len(collisions) == 1
+        assert "#dc2626" in collisions[0]
+        assert _qa_has_defects({"color_collisions": collisions}) is True
+
+        diag_txt = _format_qa_diagnostics({"occluded_layers": [{"covered": "ESA WorldCover 10m", "covered_by": "Hillshade"}]})
+        assert "blend_mode='multiply'" in diag_txt
+        assert "opacity=0.35" in diag_txt
+    finally:
+        proj.clear()
+
+
+def test_phase1_rich_context_metrics_log_buffer_and_notes_audit():
+    """Verify ground metrics, relevance-ranked rich context, non-Aery log buffer, and notes numeric audit."""
+    from qgis.core import QgsFeature, QgsField, QgsGeometry, QgsProject, QgsVectorLayer
+    from PyQt6.QtCore import QMetaType
+    from aery_plugin.agent import _qa_has_defects
+    from aery_plugin.context_utils import (
+        _QGIS_LOG_BUFFER,
+        _QGIS_LOG_LOCK,
+        compute_layer_ground_metrics,
+        format_compact_layers,
+        recent_qgis_log_problems,
+        record_qgis_log_problem,
+    )
+    from aery_plugin.layout_engine import audit_layout_notes_numbers
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        # ~20km x 25km polygon in EPSG:32631 (~500 km²)
+        flood = QgsVectorLayer("Polygon?crs=EPSG:32631", "Flood-Prone Zone (<15m)", "memory")
+        flood.dataProvider().addAttributes([QgsField("risk_tier", QMetaType.Type.QString)])
+        flood.updateFields()
+        ff = QgsFeature(flood.fields())
+        ff.setGeometry(QgsGeometry.fromWkt("POLYGON((220000 640000, 240000 640000, 240000 665000, 220000 665000, 220000 640000))"))
+        ff.setAttributes(["high"])
+        flood.dataProvider().addFeature(ff)
+        flood.updateExtents()
+
+        other = QgsVectorLayer("Point?crs=EPSG:4326", "Random Benchmarks", "memory")
+        proj.addMapLayer(other)
+        proj.addMapLayer(flood)
+
+        gm = compute_layer_ground_metrics(flood)
+        assert gm["feature_count"] == 1
+        assert 480.0 < gm["area_km2"] < 520.0, f"Unexpected area: {gm}"
+
+        # Ranked rich context puts 'Flood-Prone Zone' before 'Random Benchmarks'
+        ctx = format_compact_layers(iface=None, query_text="summarize flood risk_tier")
+        assert ctx.index("Flood-Prone Zone") < ctx.index("Random Benchmarks")
+        assert "crs=EPSG:32631" in ctx
+        assert "fields=[risk_tier]" in ctx
+        assert "area=" in ctx and "km2" in ctx
+
+        # Log buffer skips Aery tags and keeps last 3 non-Aery warnings
+        with _QGIS_LOG_LOCK:
+            _QGIS_LOG_BUFFER.clear()
+        record_qgis_log_problem("ignore me", tag="Aery", level=1)
+        record_qgis_log_problem("warn 1", tag="GDAL", level=1)
+        record_qgis_log_problem("warn 2", tag="OGR", level=2)
+        record_qgis_log_problem("warn 3", tag="CRS", level=1)
+        record_qgis_log_problem("warn 4", tag="Processing", level=2)
+        probs = recent_qgis_log_problems(3)
+        assert len(probs) == 3
+        assert all("[Aery]" not in p for p in probs)
+        assert "[OGR] warn 2" in probs[0]
+        assert "[Processing] warn 4" in probs[-1]
+
+        # Numeric audit flags fabricated 42.8 km² vs ~500 km², passes accurate ~500 km²
+        bad_warns = audit_layout_notes_numbers("Low-lying Flood-Prone Zone: 42.8 km² affected.", [flood])
+        assert len(bad_warns) == 1
+        assert "42.8" in bad_warns[0]
+        assert _qa_has_defects({"layout_qa": {"numeric_audit_warnings": bad_warns}}) is True
+
+        ok_warns = audit_layout_notes_numbers(f"Low-lying Flood-Prone Zone: {gm['area_km2']} km² affected.", [flood])
+        assert ok_warns == []
+    finally:
+        proj.clear()
+
+
+def test_phase2_executor_preinjected_helpers_symbolic_handles_and_drop_hint():
+    """Verify pre-injected QGIS globals, symbolic layer handles, metrics output, and dropped-var NameError hints."""
+    import queue
+    from qgis.core import QgsProject, QgsVectorLayer
+    from aery_plugin.qgis_executor import QGISCodeExecutor
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        poly = QgsVectorLayer("Polygon?crs=EPSG:32631", "Temp Poly", "memory")
+        proj.addMapLayer(poly)
+
+        ex = QGISCodeExecutor(iface=None)
+
+        def _exec_sync(code: str) -> dict:
+            rq: queue.Queue = queue.Queue()
+            ex._priority_queue.append(("p2", code, rq, {}))
+            ex._process_queue()
+            resp = rq.get(timeout=10)
+            while "success" not in resp:
+                resp = rq.get(timeout=10)
+            return resp
+
+        # 1) Pre-injected project, layer(), and QgsSpatialIndex work without imports
+        r1 = _exec_sync(
+            "assert project is QgsProject.instance()\n"
+            "idx = QgsSpatialIndex()\n"
+            "my_lyr = layer('Temp Poly')\n"
+            "result = my_lyr.name()\n"
+        )
+        assert r1["success"] is True, r1
+        assert r1["result"] == "Temp Poly"
+        assert isinstance(ex._user_vars.get("my_lyr"), tuple)
+        assert ex._user_vars["my_lyr"][0] == "__aery_layer_ref__"
+        assert "my_lyr" in ex.get_kept_var_names()
+
+        # 2) Symbolic handle resolves to live layer on next call
+        r2 = _exec_sync("result = my_lyr.id()")
+        assert r2["success"] is True, r2
+        assert r2["result"] == poly.id()
+
+        # 3) Removing layer drops symbolic handle and adds recovery hint on NameError
+        proj.removeMapLayer(poly.id())
+        r3 = _exec_sync("result = my_lyr.name()")
+        assert r3["success"] is False
+        assert "previously dropped" in r3["error"]
+        assert "layer('...')" in r3["error"]
+    finally:
+        proj.clear()
+
+
+def test_phase3_processing_hardening_invalid_skip_nodata_and_cog_fallback(tmp_path, monkeypatch):
+    """Verify skip_invalid_geometries restores setting, NoData sentinel fills signed rasters, and COG falls back to download."""
+    import io
+    import urllib.request
+    import numpy as np
+    from osgeo import gdal, osr
+    from qgis.core import QgsProject, QgsRasterLayer
+    from aery_plugin.geospatial_tools import load_cog_layer
+    from aery_plugin.processing_hardening import (
+        ensure_raster_nodata_sentinel,
+        skip_invalid_geometries,
+    )
+
+    # 1) skip_invalid_geometries context manager runs cleanly
+    with skip_invalid_geometries():
+        pass
+
+    # 2) ensure_raster_nodata_sentinel on Float32 raster with and without declared NoData
+    f32_path = str(tmp_path / "f32_no_nd.tif")
+    drv = gdal.GetDriverByName("GTiff")
+    ds = drv.Create(f32_path, 8, 8, 1, gdal.GDT_Float32)
+    ds.SetGeoTransform((0.0, 0.01, 0.0, 6.2, 0.0, -0.01))
+    srs = osr.SpatialReference()
+    srs.ImportFromEPSG(4326)
+    ds.SetProjection(srs.ExportToWkt())
+    ds.GetRasterBand(1).WriteArray(np.full((8, 8), 12.5, dtype=np.float32))
+    ds.FlushCache()
+    ds = None
+
+    f32_nd_path = str(tmp_path / "f32_with_nd.tif")
+    ds2 = drv.Create(f32_nd_path, 8, 8, 1, gdal.GDT_Float32)
+    ds2.SetGeoTransform((0.0, 0.01, 0.0, 6.2, 0.0, -0.01))
+    ds2.SetProjection(srs.ExportToWkt())
+    b2 = ds2.GetRasterBand(1)
+    b2.SetNoDataValue(-32768.0)
+    b2.WriteArray(np.full((8, 8), 12.5, dtype=np.float32))
+    ds2.FlushCache()
+    ds2 = None
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        r_no_nd = QgsRasterLayer(f32_path, "NoND", "gdal")
+        r_with_nd = QgsRasterLayer(f32_nd_path, "WithND", "gdal")
+        p1, n1 = ensure_raster_nodata_sentinel("gdal:cliprasterbymasklayer", {"INPUT": r_no_nd})
+        assert p1["NODATA"] == -9999.0
+        assert n1
+        p2, n2 = ensure_raster_nodata_sentinel("gdal:cliprasterbymasklayer", {"INPUT": r_with_nd})
+        assert p2["NODATA"] == -32768.0
+        assert n2
+
+        # 3) load_cog_layer falls back to local download when /vsicurl/ fails
+        tif_bytes = open(f32_path, "rb").read()
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=45: _FakeResp(tif_bytes))
+        cog_res = load_cog_layer(
+            url="https://example.invalid/unreachable_cog.tif",
+            layer_name="Fallback COG",
+            probe=False,
+            zoom_to_layer=False,
+        )
+        assert cog_res["success"] is True, cog_res
+        assert cog_res.get("fallback_downloaded") is True
+        assert cog_res.get("local_path")
+    finally:
+        proj.clear()
+
+
+def test_phase4_pdf_crop_high_dpi_and_midrun_steering(tmp_path, monkeypatch):
+    """Verify zoomed PDF crops render at up to 600 DPI and Agent.steer injects mid-run steering without cancelling."""
+    import asyncio
+    import subprocess
+    from PyQt6.QtGui import QColor, QImage
+    from aery_plugin.agent import Agent
+    from aery_plugin.layout_engine import render_look
+
+    # 1) High-DPI pdftoppm call for zoomed PDF crop
+    fake_pdf = tmp_path / "sample.pdf"
+    fake_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd, check=True, capture_output=True, timeout=30):
+        captured_cmds.append(list(cmd))
+        out_png = cmd[-1] + "-1.png"
+        img = QImage(200, 200, QImage.Format.Format_RGB32)
+        img.fill(QColor(240, 240, 240))
+        img.save(out_png, "PNG")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    look = render_look(target="file", file_path=str(fake_pdf), crop=[0.0, 0.0, 0.25, 0.25])
+    assert look["image_base64"]
+    assert captured_cmds and "-r" in captured_cmds[0]
+    assert captured_cmds[0][captured_cmds[0].index("-r") + 1] == "600"
+
+    # 2) Agent.steer queues mid-run steering and emits steer_applied on the next turn
+    ag = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=False)
+    assert ag.steer("too early") is False
+
+    turn_calls = {"n": 0}
+    events: list[dict] = []
+
+    class _FakeClient:
+        async def chat_stream(self, messages, **kwargs):
+            turn_calls["n"] += 1
+            if turn_calls["n"] == 1:
+                # Queue a steering note mid-run!
+                assert ag.steer("also include JRC water") is True
+                yield {
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "c1",
+                                "function": {"name": "get_project_context", "arguments": "{}"},
+                            }]
+                        }
+                    }]
+                }
+                return
+            # Verify steering note arrived in messages on turn 2
+            assert any("also include JRC water" in str(m.get("content", "")) for m in messages)
+            yield {"choices": [{"delta": {"content": "Done with JRC water included."}}]}
+
+        def filter_tool_calls(self, tcs):
+            return tcs
+
+        def format_message_pair(self, tc, result):
+            return [
+                {"role": "assistant", "content": "", "tool_calls": [tc]},
+                {"role": "tool", "tool_call_id": tc["id"], "content": result},
+            ]
+
+    ag._client = _FakeClient()
+    ag.tools.execute = lambda name, args, **kw: asyncio.sleep(0, result="ok")
+    async def _fake_exec(tc, on_event=None):
+        return (tc, tc["function"]["name"], "ok", False)
+    ag.dispatcher.execute_one = _fake_exec
+
+    reply = asyncio.run(ag.run("Run flood assessment", on_event=events.append))
+    assert "JRC water" in reply
+    assert any(e.get("type") == "steer_applied" and "JRC water" in e.get("message", "") for e in events)
+    assert ag._is_running is False
+
+
+def test_planetary_computer_sas_force_resign_and_unsigned_mosaic_urls(monkeypatch):
+    """Verify force=True strips corrupted SAS tokens and search_stac returns clean unsigned mosaic_urls."""
+    import io
+    import json
+    import urllib.request
+    from aery_plugin.geospatial_tools import search_stac, sign_planetary_computer_url
+
+    base_url = "https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP30_hh/tile_N05.tif"
+    corrupted = f"{base_url}?st=2026&se=2026&sig=BADrw6JaXrw6JaX"
+
+    # force=False leaves already-signed URLs untouched
+    assert sign_planetary_computer_url(corrupted, force=False) == corrupted
+
+    # force=True strips query string and requests fresh SAS signature
+    sign_calls: list[str] = []
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    def _fake_urlopen(req, timeout=10):
+        u = req.full_url if hasattr(req, "full_url") else str(req)
+        sign_calls.append(u)
+        if "/api/sas/v1/sign" in u:
+            return _FakeResp(json.dumps({"href": f"{base_url}?sig=FRESH_TOKEN"}).encode("utf-8"))
+        if "/api/sas/v1/token/" in u:
+            return _FakeResp(json.dumps({"token": "st=1&se=2&sig=COLL_TOK"}).encode("utf-8"))
+        # STAC search response with 2 partial tiles
+        stac_payload = {
+            "features": [
+                {
+                    "id": "tile_N05",
+                    "bbox": [0.0, 5.0, 1.0, 6.0],
+                    "properties": {"datetime": "2021-04-22T00:00:00Z"},
+                    "assets": {"data": {"href": base_url, "type": "image/tiff; application=geotiff"}},
+                },
+                {
+                    "id": "tile_N06",
+                    "bbox": [0.0, 6.0, 1.0, 7.0],
+                    "properties": {"datetime": "2021-04-22T00:00:00Z"},
+                    "assets": {
+                        "data": {
+                            "href": "https://elevationeuwest.blob.core.windows.net/copernicus-dem/COP30_hh/tile_N06.tif",
+                            "type": "image/tiff; application=geotiff",
+                        }
+                    },
+                },
+            ]
+        }
+        return _FakeResp(json.dumps(stac_payload).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    resigned = sign_planetary_computer_url(corrupted, force=True)
+    assert resigned == f"{base_url}?sig=FRESH_TOKEN"
+    assert any("BADrw6JaX" not in c for c in sign_calls if "/api/sas/v1/sign" in c)
+
+    stac = search_stac(
+        collection="cop-dem-glo-30",
+        bbox=[0.48, 5.77, 0.79, 6.16],
+        max_items=2,
+    )
+    assert stac.get("requires_mosaic") is True
+    assert len(stac.get("mosaic_urls") or []) == 2
+    assert all("sig=" not in u and "?" not in u for u in stac["mosaic_urls"])
+
+
+def test_partial_raster_coverage_detection_on_half_dem(tmp_path):
+    """Detect half-covering DEMs immediately in both Visual QA diagnostics and load_cog_layer."""
+    import numpy as np
+    from osgeo import gdal, osr
+    from qgis.core import QgsCoordinateReferenceSystem, QgsFeature, QgsGeometry, QgsProject, QgsRasterLayer, QgsVectorLayer
+    from aery_plugin.agent import _qa_has_defects
+    from aery_plugin.executor_canvas import _detect_partial_raster_coverage
+    from aery_plugin.geospatial_tools import load_cog_layer
+
+    def _mk_dem(path: str, ymin: float, ymax: float):
+        drv = gdal.GetDriverByName("GTiff")
+        ds = drv.Create(path, 16, 16, 1, gdal.GDT_Float32)
+        ds.SetGeoTransform((0.0, 1.0 / 16.0, 0.0, ymax, 0.0, -(ymax - ymin) / 16.0))
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(4326)
+        ds.SetProjection(srs.ExportToWkt())
+        ds.GetRasterBand(1).WriteArray(np.full((16, 16), 20.0, dtype=np.float32))
+        ds.FlushCache()
+        ds = None
+
+    half_path = str(tmp_path / "half_dem.tif")
+    full_path = str(tmp_path / "full_dem.tif")
+    _mk_dem(half_path, 5.0, 6.0)
+    _mk_dem(full_path, 5.0, 7.0)
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        dist = QgsVectorLayer("Polygon?crs=EPSG:4326", "South Tongu District", "memory")
+        f = QgsFeature()
+        f.setGeometry(QgsGeometry.fromWkt("POLYGON((0.48 5.77, 0.79 5.77, 0.79 6.16, 0.48 6.16, 0.48 5.77))"))
+        dist.dataProvider().addFeature(f)
+        dist.updateExtents()
+        proj.addMapLayer(dist)
+
+        half = QgsRasterLayer(half_path, "Half DEM", "gdal")
+        full = QgsRasterLayer(full_path, "Full DEM", "gdal")
+        crs = QgsCoordinateReferenceSystem("EPSG:4326")
+
+        hits_half = _detect_partial_raster_coverage([half, dist], crs)
+        assert len(hits_half) == 1
+        assert 50.0 < hits_half[0]["coverage_pct"] < 90.0
+        assert "PARTIAL_RASTER_COVERAGE" in hits_half[0]["warning"]
+        assert _qa_has_defects({"partial_raster_coverage": hits_half}) is True
+
+        assert _detect_partial_raster_coverage([full, dist], crs) == []
+
+        cog_res = load_cog_layer(url=half_path, layer_name="Half DEM Load", probe=False, zoom_to_layer=False)
+        assert cog_res["success"] is True
+        assert 50.0 < cog_res.get("aoi_coverage_pct", 0.0) < 90.0
+        assert "PARTIAL_RASTER_COVERAGE" in cog_res.get("partial_coverage_warning", "")
+    finally:
+        proj.clear()
+
+
+def test_continuous_milestone_visual_qa_fires_after_dem_and_reorder():
+    """Visual QA fires after load_cog_layer AND reorder_layers, and skips unchanged non-defect captures."""
+    import asyncio
+    from aery_plugin.agent import Agent
+
+    ag = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=True)
+    dummy_uri = "data:image/jpeg;base64," + ("A" * 100)
+    captures = [
+        (dummy_uri, {"unchanged": False, "partial_raster_coverage": [{"raster": "DEM", "boundary": "AOI", "coverage_pct": 59.0}]}),
+        (dummy_uri, {"unchanged": False, "occluded_layers": []}),
+        (dummy_uri, {"unchanged": True, "occluded_layers": []}),
+    ]
+    cap_idx = {"i": 0}
+
+    def _fake_capture():
+        i = min(cap_idx["i"], len(captures) - 1)
+        cap_idx["i"] += 1
+        return captures[i]
+
+    ag._capture_visual_qa_canvas = _fake_capture
+    ag._capture_structural_audit = lambda: []
+
+    turn_n = {"n": 0}
+    seen_tool_msgs: list[str] = []
+
+    class _FakeClient:
+        async def chat_stream(self, messages, **kwargs):
+            turn_n["n"] += 1
+            for m in messages:
+                if m.get("role") == "tool":
+                    seen_tool_msgs.append(str(m.get("content", "")))
+            if turn_n["n"] == 1:
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "t1", "function": {"name": "load_cog_layer", "arguments": "{}"}}]}}]}
+            elif turn_n["n"] == 2:
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "t2", "function": {"name": "reorder_layers", "arguments": "{}"}}]}}]}
+            elif turn_n["n"] == 3:
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "t3", "function": {"name": "load_cog_layer", "arguments": "{\"layer_name\":\"same\"}"}}]}}]}
+            else:
+                yield {"choices": [{"delta": {"content": "All checked."}}]}
+
+        def filter_tool_calls(self, tcs):
+            return tcs
+
+        def format_message_pair(self, tc, result):
+            return [
+                {"role": "assistant", "content": "", "tool_calls": [tc]},
+                {"role": "tool", "tool_call_id": tc["id"], "content": result},
+            ]
+
+    ag._client = _FakeClient()
+    async def _fake_exec_all(tcs, on_event=None):
+        return ([(tc, tc["function"]["name"], "ok", False) for tc in tcs], [])
+    ag.dispatcher.execute_all = _fake_exec_all
+
+    events: list[dict] = []
+    reply = asyncio.run(ag.run("Load DEM and map", on_event=events.append))
+    assert reply == "All checked."
+    qa_events = [e for e in events if e.get("type") == "visual_qa"]
+    # Turn 1 (load_cog_layer w/ defect) + Turn 2 (reorder_layers changed) fire; Turn 3 (unchanged, no defect) is skipped!
+    assert [e.get("trigger") for e in qa_events] == ["load_cog_layer", "reorder_layers"]
+    assert any("VISUAL QA DEFECTS DETECTED" in msg for msg in seen_tool_msgs)
+
+
+def test_load_cog_layer_tool_code_compiles_without_syntax_error():
+    """Generated Python code from tool_eo._load_cog_layer must compile cleanly with zero SyntaxError."""
+    import asyncio
+    from aery_plugin.tools import ToolRegistry
+
+    captured: list[str] = []
+
+    class _MockReg(ToolRegistry):
+        def __init__(self):
+            super().__init__(executor=None, iface=None)
+
+        async def _execute_qgis_code(self, params: dict, on_progress=None) -> str:
+            captured.append(params["code"])
+            return "ok"
+
+    reg = _MockReg()
+    tool = reg._tools["load_cog_layer"]
+    asyncio.run(tool["execute"]({"url": "https://example.com/dem.tif", "layer_name": "DEM Test"}))
+    assert captured
+    compile(captured[0], "<load_cog_layer_test>", "exec")
+    assert "\\nWARNING:" in captured[0]
+
+
+def test_gee_runtime_guards_bare_ee_initialize():
+    """Bare ee.Initialize() must not wipe Aery's authenticated GCP project; explicit project= passes through."""
+    import types
+    from aery_plugin.gee.gee_runtime import GeeRuntime
+
+    init_calls: list[dict] = []
+
+    def _fake_init(*args, **kwargs):
+        init_calls.append({"args": args, "kwargs": kwargs})
+        if not kwargs.get("project"):
+            raise RuntimeError("wiped project!")
+
+    fake_ee = types.SimpleNamespace(Initialize=_fake_init, Authenticate=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("hung!")))
+
+    rt = GeeRuntime()
+    rt._get_ee = lambda: fake_ee
+    rt._ensure_ee_ready = lambda **kw: None
+
+    # 1) Bare ee.Initialize() and ee.Authenticate() are safely skipped
+    res1 = rt.execute_script("ee.Initialize()\nee.Authenticate()\nprint('ok')\n", auto_init=False)
+    assert res1["ok"] is True, res1
+    assert any("Skipped bare ee.Initialize()" in c.get("text", "") for c in res1["console"])
+    assert any("Skipped ee.Authenticate()" in c.get("text", "") for c in res1["console"])
+    assert init_calls == []
+    # Original Initialize restored after execution
+    assert fake_ee.Initialize is _fake_init
+
+    # 2) Explicit project= passes through cleanly
+    res2 = rt.execute_script("ee.Initialize(project='my-gcp-proj')\n", auto_init=False)
+    assert res2["ok"] is True, res2
+    assert len(init_calls) == 1 and init_calls[0]["kwargs"].get("project") == "my-gcp-proj"
+    assert fake_ee.Initialize is _fake_init
+
+
+def test_notes_card_autosizes_for_long_key_findings(tmp_path):
+    """Long multi-line Key Findings notes in full_map layout auto-grow past the old 55mm cap."""
+    from qgis.core import QgsFeature, QgsGeometry, QgsLayoutItemLabel, QgsProject, QgsVectorLayer
+    from aery_plugin.geospatial_tools import multi_map_layout
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        vl = QgsVectorLayer("Polygon?crs=EPSG:4326", "South Tongu District", "memory")
+        f = QgsFeature()
+        f.setGeometry(QgsGeometry.fromWkt("POLYGON((0.48 5.77, 0.79 5.77, 0.79 6.16, 0.48 6.16, 0.48 5.77))"))
+        vl.dataProvider().addFeature(f)
+        vl.updateExtents()
+        proj.addMapLayer(vl)
+
+        long_notes = "\n".join(
+            f"{i}. Finding line {i}: Detailed flood risk and land-cover impact assessment note for South Tongu District."
+            for i in range(1, 17)
+        )
+        pdf_out = str(tmp_path / "long_notes.pdf")
+        res = multi_map_layout(
+            layout_name="Long Notes QA",
+            output_path=pdf_out,
+            layout_style="full_map",
+            paper_format="A4",
+            notes=long_notes,
+        )
+        assert res["success"] is True
+        ly = proj.layoutManager().layoutByName("Long Notes QA")
+        note_lbl = next(
+            it for it in ly.items()
+            if isinstance(it, QgsLayoutItemLabel) and "Finding line 16" in it.text()
+        )
+        assert note_lbl.sizeWithUnits().height() > 55.0
+    finally:
+        proj.clear()
+
+
+def test_ferment_scope_brief_and_plan_pinning():
+    """Ferment scope brief scopes exact available tools & strategy, and Agent pins the approved plan across turns."""
+    import asyncio
+    from aery_plugin.agent import Agent
+    from aery_plugin.context_utils import build_ferment_scope_brief
+    from aery_plugin.tool_policy import CURATED_QGIS_TOOLS
+
+    prompt = (
+        "Conduct a flood risk and land-cover impact assessment using Copernicus DEM, "
+        "GEE ESA WorldCover 10m and JRC Surface Water, OSM roads and settlements, "
+        "export to GPKG and generate a publication PDF map."
+    )
+    brief = build_ferment_scope_brief(
+        prompt,
+        CURATED_QGIS_TOOLS,
+        layers_summary="- Existing AOI",
+        gee_ready=True,
+        processing_providers=["native", "gdal", "grass"],
+    )
+    assert "[Ferment Scoping & Planning Phase — Read-Only Discovery First]" in brief
+    assert "Installed QGIS Processing providers: native, gdal, grass" in brief
+    assert "Phase A (Scope — read-only tools ONLY" in brief
+    for tool_name in (
+        "fetch_place_boundary",
+        "search_stac",
+        "load_cog_layer",
+        "run_gee_script",
+        "fetch_osm_features",
+        "export_layer",
+        "multi_map_layout",
+    ):
+        assert f"`{tool_name}`" in brief
+    assert "do NOT call bare `ee.Initialize()`" in brief
+    assert "Existing AOI" in brief
+
+    # Verify Agent appends scope brief on fresh complex prompt and pins proposed plan
+    ag = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=False)
+    seen_user_msgs: list[str] = []
+    call_n = {"n": 0}
+
+    class _PlanClient:
+        async def chat_stream(self, messages, **kwargs):
+            call_n["n"] += 1
+            for m in messages:
+                if m.get("role") == "user":
+                    seen_user_msgs.append(str(m.get("content", "")))
+            if call_n["n"] == 1:
+                yield {
+                    "choices": [{
+                        "delta": {
+                            "content": (
+                                "Plan:\n"
+                                "1) Fetch South Tongu District boundary via fetch_place_boundary.\n"
+                                "2) Run WorldCover & JRC water in run_gee_script.\n"
+                                "Please approve (\"proceed\") to begin."
+                            )
+                        }
+                    }]
+                }
+            else:
+                yield {"choices": [{"delta": {"content": "Executing approved plan."}}]}
+
+        def filter_tool_calls(self, tcs):
+            return tcs
+
+        def format_message_pair(self, tc, result):
+            return [
+                {"role": "assistant", "content": "", "tool_calls": [tc]},
+                {"role": "tool", "tool_call_id": tc["id"], "content": result},
+            ]
+
+    ag._client = _PlanClient()
+    plan_reply = asyncio.run(ag.run(prompt))
+    assert "Plan:" in plan_reply
+    assert any("[Ferment Scoping & Planning Phase — Read-Only Discovery First]" in m for m in seen_user_msgs)
+    assert "fetch_place_boundary" in ag._active_plan
+
+    # On the subsequent "proceed" turn, Active approved plan is injected into context prefix
+    prefix = ag._build_turn_context_prefix("proceed")
+    assert "Active approved plan" in prefix
+    assert "fetch_place_boundary" in prefix
+
+
+def test_ferment_scoping_allows_discovery_and_blocks_mutations_before_plan():
+    """During Ferment scoping, read-only discovery tools execute while mutating tools are blocked before the plan."""
+    import asyncio
+    from aery_plugin.agent import Agent
+
+    ag = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=False)
+    executed_tools: list[str] = []
+    seen_tool_results: list[str] = []
+    turn = {"n": 0}
+
+    class _ScopeClient:
+        async def chat_stream(self, messages, **kwargs):
+            turn["n"] += 1
+            for m in messages:
+                if m.get("role") == "tool":
+                    seen_tool_results.append(str(m.get("content", "")))
+            if turn["n"] == 1:
+                yield {
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "id": "d1", "function": {"name": "discover_qgis_algorithms", "arguments": "{\"query\":\"clip\"}"}},
+                                {"index": 1, "id": "m1", "function": {"name": "load_cog_layer", "arguments": "{}"}},
+                            ]
+                        }
+                    }]
+                }
+            elif turn["n"] == 2:
+                yield {
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [
+                                {"index": 0, "id": "d2", "function": {"name": "search_gee_catalog", "arguments": "{\"query\":\"worldcover\"}"}},
+                            ]
+                        }
+                    }]
+                }
+            else:
+                yield {
+                    "choices": [{
+                        "delta": {
+                            "content": (
+                                "Plan:\n"
+                                "1) Load verified Copernicus DEM mosaic.\n"
+                                "2) Run ESA WorldCover in GEE.\n"
+                                "Please approve (\"proceed\") to execute."
+                            )
+                        }
+                    }]
+                }
+
+        def filter_tool_calls(self, tcs):
+            return tcs
+
+        def format_message_pair(self, tc, result):
+            return [
+                {"role": "assistant", "content": "", "tool_calls": [tc]},
+                {"role": "tool", "tool_call_id": tc["id"], "content": result},
+            ]
+
+    async def _fake_exec_all(tcs, on_event=None):
+        out = []
+        for tc in tcs:
+            nm = tc["function"]["name"]
+            executed_tools.append(nm)
+            out.append((tc, nm, f"discovered:{nm}", False))
+        return out, False
+
+    ag._client = _ScopeClient()
+    ag.dispatcher.execute_all = _fake_exec_all
+
+    reply = asyncio.run(ag.run("Conduct a flood risk assessment for South Tongu District."))
+    assert "Plan:" in reply
+    assert executed_tools == ["discover_qgis_algorithms", "search_gee_catalog"]
+    assert any("[scoping_read_only]" in r and "load_cog_layer" in r for r in seen_tool_results)
+    assert "Plan:" in ag._active_plan
+
+    from aery_plugin.prompts import classify_task_profile
+    assert classify_task_profile("build layout") == "task"
+    assert classify_task_profile("clip DEM to boundary") == "task"
+    assert classify_task_profile("buffer roads and clip to district and export layout") == "complex"
+    assert classify_task_profile("Conduct a flood risk assessment for South Tongu District.") == "complex"
+
+
+def test_webmap_no_osm_access_blocked_bullet_audit_and_blend_remediation(tmp_path):
+    """Verify CARTO Voyager webmap basemap (no OSM Access blocked), bullet-split numeric audit, and non-hiding overlap remediation."""
+    from pathlib import Path
+    from qgis.core import QgsFeature, QgsGeometry, QgsProject, QgsVectorLayer
+    from aery_plugin.agent import _format_qa_diagnostics
+    from aery_plugin.geospatial_tools import export_webmap
+    from aery_plugin.layout_engine import audit_layout_notes_numbers
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        flood = QgsVectorLayer("Polygon?crs=EPSG:32631", "Flood-Prone Zone (<15m)", "memory")
+        ff = QgsFeature()
+        ff.setGeometry(QgsGeometry.fromWkt("POLYGON((220000 640000, 240000 640000, 240000 665000, 220000 665000, 220000 640000))"))
+        flood.dataProvider().addFeature(ff)
+        flood.updateExtents()
+        proj.addMapLayer(flood)
+
+        # 1) export_webmap uses CARTO Voyager instead of tile.openstreetmap.org
+        wm_dir = tmp_path / "wm_test"
+        res = export_webmap(output_dir=str(wm_dir), basemap="osm", title="Test Webmap")
+        assert res.get("format") == "leaflet"
+        html_txt = Path(wm_dir / "index.html").read_text(encoding="utf-8")
+        assert "basemaps.cartocdn.com" in html_txt
+        assert "tile.openstreetmap.org" not in html_txt
+
+        # 2) Literal \\n and bullet • splits do NOT produce false positives on accurate notes
+        good_notes = (
+            "KEY FINDINGS:\\n"
+            "• Total District Area: 649.49 km²\\n"
+            "• Flood-Prone Zone (<15m): 500.09 km² (77% of district)\\n"
+            "• ESA WorldCover: Cropland 70.91 km², Built-up 23.22 km²"
+        )
+        assert audit_layout_notes_numbers(good_notes, [flood]) == []
+
+        # Genuine mismatch on the flood bullet IS still caught
+        bad_notes = (
+            "KEY FINDINGS:\\n"
+            "• Total District Area: 649.49 km²\\n"
+            "• Flood-Prone Zone (<15m): 42.8 km²"
+        )
+        bad_warns = audit_layout_notes_numbers(bad_notes, [flood])
+        assert len(bad_warns) == 1 and "42.8" in bad_warns[0]
+
+        # 3) Overlap structural warning instructs opacity/blending instead of hiding layers
+        diag_txt = _format_qa_diagnostics({
+            "structural_warnings": ["Layer 'ESA WorldCover 10m' is covered by opaque 'JRC Water Occurrence'."]
+        })
+        assert "do NOT hide requested" in diag_txt
+        assert "opacity" in diag_txt
+    finally:
+        proj.clear()
+
+
+def test_pre_layout_crosscheck_catches_issues_once_and_allows_second_export(tmp_path):
+    """Project-agnostic pre-layout cross-check validates ANY GIS domain (tested on Solar Farm Suitability) without hardcoding."""
+    import asyncio
+    import numpy as np
+    from osgeo import gdal, osr
+    from qgis.core import (
+        QgsFeature,
+        QgsGeometry,
+        QgsPalLayerSettings,
+        QgsProject,
+        QgsRasterLayer,
+        QgsVectorFileWriter,
+        QgsVectorLayer,
+        QgsVectorLayerSimpleLabeling,
+    )
+    from aery_plugin.agent import Agent
+    from aery_plugin.tool_project_ops import build_pre_layout_crosscheck
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        proj_path = str(tmp_path / "solar_project.qgz")
+        proj.setFileName(proj_path)
+
+        slope_path = str(tmp_path / "slope.tif")
+        drv = gdal.GetDriverByName("GTiff")
+        ds = drv.Create(slope_path, 8, 8, 1, gdal.GDT_Float32)
+        ds.SetGeoTransform((500000.0, 2500.0, 0.0, 1050000.0, 0.0, -2500.0))
+        srs = osr.SpatialReference()
+        srs.ImportFromEPSG(32630)
+        ds.SetProjection(srs.ExportToWkt())
+        ds.GetRasterBand(1).WriteArray(np.full((8, 8), 3.5, dtype=np.float32))
+        ds.FlushCache()
+        ds = None
+
+        # Start with wrong CRS (EPSG:4326) and unlabeled points
+        zones = QgsVectorLayer("Polygon?crs=EPSG:4326", "Solar Suitability Zones", "memory")
+        zf = QgsFeature()
+        zf.setGeometry(QgsGeometry.fromWkt("POLYGON((-1.0 9.2, -0.8 9.2, -0.8 9.4, -1.0 9.4, -1.0 9.2))"))
+        zones.dataProvider().addFeature(zf)
+        zones.updateExtents()
+
+        subs = QgsVectorLayer("Point?crs=EPSG:4326", "Substation Points", "memory")
+        sf = QgsFeature()
+        sf.setGeometry(QgsGeometry.fromWkt("POINT(-0.9 9.3)"))
+        subs.dataProvider().addFeature(sf)
+        subs.updateExtents()
+
+        slope = QgsRasterLayer(slope_path, "Slope Raster", "gdal")
+        for lyr in (zones, subs, slope):
+            proj.addMapLayer(lyr)
+        proj.layerTreeRoot().findLayer(slope.id()).setItemVisibilityChecked(False)
+
+        req = (
+            "Assess solar farm suitability in EPSG:32630 with labeled substations, "
+            "export solar_suitability.gpkg and suitability_model.model3, and build PDF."
+        )
+        # 1) Catches missing deliverables, wrong CRS, missing labels, wrong notes area, and lists hidden Slope Raster
+        chk = build_pre_layout_crosscheck(
+            user_request=req,
+            notes="• Solar Suitability Zones: 12.5 km²",
+        )
+        assert chk["status"] == "issues_found"
+        joined = "\n".join(chk["issues"])
+        assert "solar_suitability.gpkg" in joined and "does not exist" in joined
+        assert "suitability_model.model3" in joined and "does not exist" in joined
+        assert "EPSG:32630" in joined
+        assert "Labels were requested" in joined
+        assert "12.5" in joined
+        assert any(h["name"] == "Slope Raster" for h in chk["hidden_layers"])
+        assert any(v["name"] == "Solar Suitability Zones" for v in chk["visible_layers"])
+
+        # 2) Fix all requirements -> status == ready and GPKG tables inspected
+        proj.removeMapLayer(zones.id())
+        zones_utm = QgsVectorLayer("Polygon?crs=EPSG:32630", "Solar Suitability Zones", "memory")
+        zf2 = QgsFeature()
+        zf2.setGeometry(QgsGeometry.fromWkt("POLYGON((500000 1020000, 520000 1020000, 520000 1040000, 500000 1040000, 500000 1020000))"))
+        zones_utm.dataProvider().addFeature(zf2)
+        zones_utm.updateExtents()
+        proj.addMapLayer(zones_utm)
+
+        pal = QgsPalLayerSettings()
+        pal.fieldName = "name"
+        subs.setLabeling(QgsVectorLayerSimpleLabeling(pal))
+        subs.setLabelsEnabled(True)
+
+        gpkg_out = str(tmp_path / "solar_suitability.gpkg")
+        opts = QgsVectorFileWriter.SaveVectorOptions()
+        opts.driverName = "GPKG"
+        opts.layerName = "suitability_zones"
+        QgsVectorFileWriter.writeAsVectorFormatV3(zones_utm, gpkg_out, proj.transformContext(), opts)
+        (tmp_path / "suitability_model.model3").write_text("<Option/>", encoding="utf-8")
+
+        chk_ok = build_pre_layout_crosscheck(
+            user_request=req,
+            notes="• Solar Suitability Zones: 400 km²",
+        )
+        assert chk_ok["status"] == "ready", chk_ok
+        assert chk_ok["issues"] == []
+        gpkg_d = next(d for d in chk_ok["deliverables"] if d["target"] == "solar_suitability.gpkg")
+        assert gpkg_d["exists"] is True
+        assert any(t["name"] == "suitability_zones" and t["features"] == 1 for t in gpkg_d["tables"])
+    finally:
+        proj.clear()
+
+    # 3) Agent intercepts multi_map_layout ONCE when active_plan has hidden layers, then allows 2nd export
+    ag = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=True)
+    ag._active_plan = "Plan: 1) Map solar suitability."
+    ag._capture_pre_layout_crosscheck = lambda req, plan, notes="": {
+        "status": "ready",
+        "issues": [],
+        "visible_layers": [{"name": "Solar Suitability Zones", "kind": "vector/Polygon", "crs": "EPSG:32630", "feature_count": 1, "area_km2": 400.0}],
+        "hidden_layers": [{"name": "Slope Raster", "kind": "raster", "crs": "EPSG:32630"}],
+        "deliverables": [{"target": "solar_suitability.gpkg", "exists": True, "tables": [{"name": "suitability_zones", "features": 1}]}],
+    }
+    ag._capture_visual_qa_layout = lambda _ln: None
+    ag._capture_visual_qa_pdf = lambda _fp, layout_qa=None: None
+
+    exec_calls: list[str] = []
+    seen_tool_msgs: list[str] = []
+    events: list[dict] = []
+    turn = {"n": 0}
+
+    class _PreLayoutClient:
+        async def chat_stream(self, messages, **kwargs):
+            turn["n"] += 1
+            for m in messages:
+                if m.get("role") == "tool":
+                    seen_tool_msgs.append(str(m.get("content", "")))
+            if turn["n"] in (1, 2):
+                yield {
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": f"ly{turn['n']}",
+                                "function": {"name": "multi_map_layout", "arguments": "{\"notes\": \"Solar 400 km2\"}"},
+                            }]
+                        }
+                    }]
+                }
+            else:
+                yield {"choices": [{"delta": {"content": "Exported verified PDF."}}]}
+
+        def filter_tool_calls(self, tcs):
+            return tcs
+
+        def format_message_pair(self, tc, result):
+            return [
+                {"role": "assistant", "content": "", "tool_calls": [tc]},
+                {"role": "tool", "tool_call_id": tc["id"], "content": result},
+            ]
+
+    async def _fake_exec_all(tcs, on_event=None):
+        for tc in tcs:
+            exec_calls.append(tc["function"]["name"])
+        return [(tc, tc["function"]["name"], '{"success": true, "layout_name": "L"}', False) for tc in tcs], False
+
+    ag._client = _PreLayoutClient()
+    ag.dispatcher.execute_all = _fake_exec_all
+
+    reply = asyncio.run(ag.run("Export PDF layout", on_event=events.append))
+    assert reply == "Exported verified PDF."
+    assert exec_calls == ["multi_map_layout"]  # intercepted once, executed on turn 2!
+    assert any("[Pre-Layout Cross-Check — Validate Against Project Before Exporting PDF]" in m for m in seen_tool_msgs)
+    assert any("Slope Raster" in m for m in seen_tool_msgs)
+    assert any("suitability_zones(1)" in m for m in seen_tool_msgs)
+    assert any(e.get("type") == "pre_layout_check" for e in events)
+
+
+def test_pre_layout_crosscheck_forwards_verify_run_warnings_and_duplicates(qgis_app):
+    """build_pre_layout_crosscheck must forward _verify_run() occlusion warnings and flag duplicate visible layer names."""
+    from unittest.mock import patch
+    from qgis.core import QgsProject, QgsVectorLayer
+    from aery_plugin.tool_project_ops import build_pre_layout_crosscheck
+
+    proj = QgsProject.instance()
+    proj.clear()
+    try:
+        v1 = QgsVectorLayer("Polygon?crs=EPSG:4326", "Flood Zone", "memory")
+        v2 = QgsVectorLayer("Polygon?crs=EPSG:4326", "Flood Zone", "memory")
+        assert v1.isValid() and v2.isValid()
+        proj.addMapLayer(v1)
+        proj.addMapLayer(v2)
+
+        fake_vr = {
+            "layers": [],
+            "warnings": [
+                "Layer 'ESA WorldCover 10m' is covered by opaque 'Flood Zone' — make 'Flood Zone' translucent."
+            ],
+        }
+        with patch("aery_plugin.tool_project_ops._verify_run", return_value=fake_vr):
+            chk = build_pre_layout_crosscheck(user_request="Map flood zone", active_plan="", notes="")
+        issues = chk.get("issues") or []
+        assert any("covered by opaque" in i for i in issues)
+        assert any("Duplicate visible layer 'Flood Zone'" in i for i in issues)
+    finally:
+        proj.clear()
+
+
+def test_pre_layout_canvas_capture_and_recheck_on_persistent_issues():
+    """Pre-layout check attaches live canvas QA image, pauses again if issues persist, then allows clean export."""
+    import asyncio
+    from aery_plugin.agent import Agent
+
+    ag = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=True)
+    canvas_uri = "data:image/jpeg;base64," + ("C" * 100)
+    chk_calls = {"n": 0}
+
+    def _fake_chk(req, plan, notes=""):
+        chk_calls["n"] += 1
+        if chk_calls["n"] == 1:
+            return {
+                "status": "issues_found",
+                "issues": ["Layer 'Land Cover' is covered by opaque 'Flood Zone'."],
+                "visible_layers": [],
+                "hidden_layers": [],
+                "deliverables": [],
+            }
+        return {
+            "status": "issues_found",
+            "issues": ["Duplicate visible layer 'Flood Zone' (2 copies loaded)."],
+            "visible_layers": [],
+            "hidden_layers": [],
+            "deliverables": [],
+        }
+
+    ag._capture_pre_layout_crosscheck = _fake_chk
+    ag._capture_visual_qa_canvas = lambda: (canvas_uri, {"unchanged": False, "occluded_layers": []})
+    ag._capture_structural_audit = lambda: []
+    ag._capture_visual_qa_layout = lambda _ln: None
+    ag._capture_visual_qa_pdf = lambda _fp, layout_qa=None: None
+
+    exec_calls: list[str] = []
+    seen_imgs = {"count": 0}
+    events: list[dict] = []
+    turn = {"n": 0}
+
+    class _RecheckClient:
+        async def chat_stream(self, messages, **kwargs):
+            turn["n"] += 1
+            for m in messages:
+                if m.get("role") == "tool" and isinstance(m.get("content"), list):
+                    if any(isinstance(b, dict) and b.get("type") == "image_url" for b in m["content"]):
+                        seen_imgs["count"] += 1
+            if turn["n"] in (1, 2, 3):
+                yield {
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": f"m{turn['n']}",
+                                "function": {"name": "multi_map_layout", "arguments": f'{{"notes": "pass {turn["n"]}"}}'},
+                            }]
+                        }
+                    }]
+                }
+            else:
+                yield {"choices": [{"delta": {"content": "Exported."}}]}
+
+        def filter_tool_calls(self, tcs):
+            return tcs
+
+        def format_message_pair(self, tc, result):
+            return [
+                {"role": "assistant", "content": "", "tool_calls": [tc]},
+                {"role": "tool", "tool_call_id": tc["id"], "content": result},
+            ]
+
+    async def _fake_exec_all(tcs, on_event=None):
+        for tc in tcs:
+            exec_calls.append(tc["function"]["name"])
+        return [(tc, tc["function"]["name"], '{"success": true, "layout_name": "L"}', False) for tc in tcs], False
+
+    ag._client = _RecheckClient()
+    ag.dispatcher.execute_all = _fake_exec_all
+
+    reply = asyncio.run(ag.run("Export PDF", on_event=events.append))
+    assert reply == "Exported."
+    assert chk_calls["n"] == 2
+    assert exec_calls == ["multi_map_layout"]  # paused twice on persistent issues, allowed on 3rd attempt
+    assert seen_imgs["count"] >= 1
+    assert any(
+        e.get("type") == "visual_qa"
+        and e.get("target") == "canvas"
+        and e.get("trigger") == "pre_layout_check"
+        and e.get("b64_data") == canvas_uri
+        for e in events
+    )
+
+
+def test_state_driven_visual_qa_non_hardcoded_tools_and_turn0_layers():
+    """Milestone Visual QA triggers for tools outside the old 6-tool list and detects Turn-0 layer changes."""
+    import asyncio
+    from aery_plugin.agent import Agent
+
+    ag = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=True)
+    dummy_uri = "data:image/jpeg;base64," + ("D" * 100)
+    snaps = ["(empty)", "LayerA (visible)", "LayerA (visible)\nLayerB (visible)", "LayerA (visible)\nLayerB (visible)"]
+    snap_i = {"i": 0}
+
+    def _fake_snap(query_text=""):
+        idx = min(snap_i["i"], len(snaps) - 1)
+        snap_i["i"] += 1
+        return snaps[idx]
+
+    ag._capture_compact_layers = _fake_snap
+    ag._capture_visual_qa_canvas = lambda: (dummy_uri, {"unchanged": False, "occluded_layers": []})
+    ag._capture_structural_audit = lambda: []
+
+    turn = {"n": 0}
+
+    class _Client:
+        async def chat_stream(self, messages, **kwargs):
+            turn["n"] += 1
+            if turn["n"] == 1:
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "t1", "function": {"name": "load_layer", "arguments": "{}"}}]}}]}
+            elif turn["n"] == 2:
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "t2", "function": {"name": "analyze_hydrology", "arguments": "{}"}}]}}]}
+            else:
+                yield {"choices": [{"delta": {"content": "Done."}}]}
+
+        def filter_tool_calls(self, tcs):
+            return tcs
+
+        def format_message_pair(self, tc, result):
+            return [
+                {"role": "assistant", "content": "", "tool_calls": [tc]},
+                {"role": "tool", "tool_call_id": tc["id"], "content": result},
+            ]
+
+    async def _fake_exec_all(tcs, on_event=None):
+        return [(tc, tc["function"]["name"], "ok", False) for tc in tcs], False
+
+    ag._client = _Client()
+    ag.dispatcher.execute_all = _fake_exec_all
+
+    events: list[dict] = []
+    assert asyncio.run(ag.run("Load local layer and run hydrology", on_event=events.append)) == "Done."
+    qa_triggers = [e.get("trigger") for e in events if e.get("type") == "visual_qa" and e.get("target") == "canvas"]
+    assert qa_triggers == ["load_layer", "analyze_hydrology"]
+
+
+def test_mandatory_defect_fix_gate_blocks_finalization_until_fixed():
+    """Agent cannot finish immediately when Visual QA detects unresolved defects; clears once clean."""
+    import asyncio
+    from aery_plugin.agent import Agent
+
+    ag = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False, auto_visual_qa=True)
+    dummy_uri = "data:image/jpeg;base64," + ("E" * 100)
+    captures = [
+        (dummy_uri, {"unchanged": False, "structural_warnings": ["Layer 'LULC' is covered by opaque 'Flood Zone'."]}),
+        (dummy_uri, {"unchanged": False, "structural_warnings": []}),
+    ]
+    ci = {"i": 0}
+
+    def _cap():
+        val = captures[min(ci["i"], len(captures) - 1)]
+        ci["i"] += 1
+        return val
+
+    ag._capture_visual_qa_canvas = _cap
+    ag._capture_structural_audit = lambda: []
+
+    seen_prompts: list[str] = []
+    turn = {"n": 0}
+
+    class _Client:
+        async def chat_stream(self, messages, **kwargs):
+            turn["n"] += 1
+            for m in messages:
+                if m.get("role") == "user" and isinstance(m.get("content"), str):
+                    seen_prompts.append(m["content"])
+            if turn["n"] == 1:
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "load_cog_layer", "arguments": "{}"}}]}}]}
+            elif turn["n"] == 2:
+                # Model tries to finish without fixing the defect!
+                yield {"choices": [{"delta": {"content": "I am done."}}]}
+            elif turn["n"] == 3:
+                # Model fixes via reorder_layers and gets a clean QA frame.
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c2", "function": {"name": "reorder_layers", "arguments": "{}"}}]}}]}
+            else:
+                yield {"choices": [{"delta": {"content": "Defect fixed and verified."}}]}
+
+        def filter_tool_calls(self, tcs):
+            return tcs
+
+        def format_message_pair(self, tc, result):
+            return [
+                {"role": "assistant", "content": "", "tool_calls": [tc]},
+                {"role": "tool", "tool_call_id": tc["id"], "content": result},
+            ]
+
+    async def _fake_exec_all(tcs, on_event=None):
+        return [(tc, tc["function"]["name"], "ok", False) for tc in tcs], False
+
+    ag._client = _Client()
+    ag.dispatcher.execute_all = _fake_exec_all
+
+    events: list[dict] = []
+    reply = asyncio.run(ag.run("Load raster", on_event=events.append))
+    assert reply == "Defect fixed and verified."
+    assert any("UNRESOLVED VISUAL QA DEFECTS — DO NOT FINISH YET" in p for p in seen_prompts)
+    assert any(e.get("type") == "self_correction" and e.get("tool") == "visual_qa" for e in events)
+
+
+def test_gpkg_v3_safety_wrapper_and_new_error_classifier_hints(qgis_app, tmp_path):
+    """writeAsVectorFormatV3 wrapper creates new GPKG when CreateOrOverwriteLayer is used, avoids in-place overwrite, and error hints match."""
+    from queue import Queue
+    from aery_plugin.qgis_executor import QGISCodeExecutor
+    from aery_plugin.error_classifier import classify_from_string
+
+    # Verify the 3 new PyQGIS error classifier hints
+    assert "QgsVectorLayer" in classify_from_string("AttributeError: 'str' object has no attribute 'featureCount'")["hint"]
+    assert "from osgeo import gdal" in classify_from_string("ModuleNotFoundError: No module named 'gdal'")["hint"]
+    assert ".mean" in classify_from_string("AttributeError: 'QgsRasterBandStats' object has no attribute 'meanValue'")["hint"]
+
+    # Execute both GPKG export scenarios through QGISCodeExecutor's live writeAsVectorFormatV3 wrapper
+    gpkg_path = str(tmp_path / "safe_test.gpkg")
+    ex = QGISCodeExecutor(iface=None)
+    code = f"""
+from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsProject, QgsVectorFileWriter, QgsVectorLayer
+
+gpkg_path = {repr(gpkg_path)}
+mem = QgsVectorLayer("Point?crs=EPSG:4326&field=name:string", "pts", "memory")
+f = QgsFeature(mem.fields())
+f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(0.5, 6.0)))
+f["name"] = "Sogakope"
+mem.dataProvider().addFeature(f)
+
+opts = QgsVectorFileWriter.SaveVectorOptions()
+opts.driverName = "GPKG"
+opts.layerName = "pts"
+opts.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+err, msg, _, _ = QgsVectorFileWriter.writeAsVectorFormatV3(
+    mem, gpkg_path, QgsProject.instance().transformContext(), opts
+)
+assert err == QgsVectorFileWriter.WriterError.NoError, f"first write failed: {{err}} {{msg}}"
+
+disk_lyr = QgsVectorLayer(f"{{gpkg_path}}|layername=pts", "pts_disk", "ogr")
+assert disk_lyr.isValid()
+opts2 = QgsVectorFileWriter.SaveVectorOptions()
+opts2.driverName = "GPKG"
+opts2.layerName = "pts_copy"
+opts2.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
+err2, msg2, _, _ = QgsVectorFileWriter.writeAsVectorFormatV3(
+    disk_lyr, gpkg_path, QgsProject.instance().transformContext(), opts2
+)
+assert err2 == QgsVectorFileWriter.WriterError.NoError, f"in-place copy failed: {{err2}} {{msg2}}"
+result = "ok"
+"""
+    rq = Queue()
+    ex._priority_queue.append(("v3-safe", code, rq, {}))
+    ex._process_queue()
+    resp = rq.get(timeout=10)
+    while "success" not in resp:
+        resp = rq.get(timeout=10)
+    assert resp.get("success") is True, resp
+
+
+def test_savefeatures_gpkg_uri_rewrite_gee_legend_and_hillshade_opacity(qgis_app, tmp_path):
+    """native:savefeatures rewrites malformed GPKG URIs, GEE layers are not flagged as basemaps, and hillshade defaults to 0.35 opacity."""
+    import inspect
+    import sqlite3
+    from queue import Queue
+    from qgis.core import QgsRasterLayer
+    from aery_plugin.error_classifier import classify_from_string
+    from aery_plugin.layout_engine import _is_legend_basemap_layer
+    from aery_plugin.qgis_executor import QGISCodeExecutor
+    from aery_plugin.tool_pro_gis import create_hillshade_layer
+
+    # 1) native:savefeatures auto-rewrites '|layername=' and 'ogr:dbname=...' URIs and preserves both tables
+    assert "LAYER_NAME" in classify_from_string("OGR driver for '' not found: bad URI")["hint"]
+    gpkg_path = str(tmp_path / "uri_rewrite.gpkg")
+    ex = QGISCodeExecutor(iface=None)
+    code = f"""
+import processing
+from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsVectorLayer
+
+gpkg_path = {repr(gpkg_path)}
+mem = QgsVectorLayer("Point?crs=EPSG:4326&field=name:string", "pts", "memory")
+f = QgsFeature(mem.fields())
+f.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(0.5, 6.0)))
+f["name"] = "Sogakope"
+mem.dataProvider().addFeature(f)
+
+processing.run("native:savefeatures", {{"INPUT": mem, "OUTPUT": f"{{gpkg_path}}|layername=t1"}})
+processing.run("native:savefeatures", {{"INPUT": mem, "OUTPUT": f"ogr:dbname='{{gpkg_path}}' table='t2'"}})
+result = "ok"
+"""
+    rq = Queue()
+    ex._priority_queue.append(("sf-uri", code, rq, {}))
+    ex._process_queue()
+    resp = rq.get(timeout=10)
+    while "success" not in resp:
+        resp = rq.get(timeout=10)
+    assert resp.get("success") is True, resp
+
+    con = sqlite3.connect(gpkg_path)
+    try:
+        tables = {r[0] for r in con.execute("SELECT table_name FROM gpkg_contents").fetchall()}
+    finally:
+        con.close()
+    assert {"t1", "t2"}.issubset(tables), f"Expected both t1 and t2 in {tables}"
+
+    # 2) _is_legend_basemap_layer ignores GEE XYZ tiles but still catches OSM XYZ basemaps
+    gee_lyr = QgsRasterLayer(
+        "type=xyz&url=https://earthengine.googleapis.com/v1/projects/x/maps/y/tiles/%7Bz%7D/%7Bx%7D/%7By%7D",
+        "ESA WorldCover 10m",
+        "wms",
+    )
+    osm_lyr = QgsRasterLayer(
+        "type=xyz&url=https://tile.openstreetmap.org/%7Bz%7D/%7Bx%7D/%7By%7D.png",
+        "OpenStreetMap",
+        "wms",
+    )
+    assert _is_legend_basemap_layer(gee_lyr) is False
+    assert _is_legend_basemap_layer(osm_lyr) is True
+
+    # 3) create_hillshade_layer defaults to opacity=0.35
+    assert inspect.signature(create_hillshade_layer).parameters["opacity"].default == 0.35
+
+
+
+
+
+
+

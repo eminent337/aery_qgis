@@ -56,7 +56,7 @@ _URL_KEYS = (
 )
 _FILE_KEYS = (
     "output_path", "output_file", "output_dir", "exported_path", "saved_path",
-    "pdf_path", "html_path", "report_path", "file_path", "path",
+    "pdf_path", "html_path", "index_html", "report_path", "file_path", "path",
     "gpkg", "pdf", "docx", "html",
 )
 
@@ -308,6 +308,8 @@ def _scan_dict(
             if isinstance(val, str):
                 _add_file(artifacts, val)
         for list_key in ("files", "output_files", "created_files"):
+            if tool_name == "export_webmap" and list_key == "files":
+                continue
             vals = data.get(list_key)
             if not isinstance(vals, list):
                 continue

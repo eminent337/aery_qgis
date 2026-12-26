@@ -166,6 +166,14 @@ def load_session(project_dir: str, session_id: str, max_messages: int = MAX_MESS
                 except json.JSONDecodeError:
                     continue
 
+    # Filter out non-conversational meta trace entries (e.g. visual_qa audit markers)
+    messages = [
+        m for m in messages
+        if isinstance(m, dict)
+        and m.get("role") != "meta"
+        and m.get("event") != "visual_qa"
+    ]
+
     # Keep only the last max_messages
     if len(messages) > max_messages:
         messages = messages[-max_messages:]

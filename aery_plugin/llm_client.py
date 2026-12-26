@@ -44,6 +44,42 @@ class APIError(Exception):
         self.retryable = retryable
 
 
+def parse_render_look_payload(value: object) -> Optional[tuple[str, dict]]:
+    """Unpack a render_look dict or JSON string into ``(data_uri, diagnostics)``.
+
+    Returns ``None`` if *value* is not a render_look image payload.
+    """
+    d = None
+    if isinstance(value, dict):
+        d = value
+    elif isinstance(value, str):
+        s = value.strip()
+        if not s.startswith("{"):
+            return None
+        s = s.split("\n\n[Updated layers:", 1)[0].strip()
+        try:
+            parsed = json.loads(s)
+        except Exception:
+            return None
+        if isinstance(parsed, dict):
+            d = parsed
+    if not isinstance(d, dict):
+        return None
+    b64 = d.get("image_base64")
+    if not isinstance(b64, str) or len(b64) <= 32:
+        return None
+    mime = str(d.get("mime_type") or "").strip().lower()
+    if not mime.startswith("image/"):
+        mime = "image/jpeg" if b64.lstrip().startswith("/9j/") else "image/png"
+    data_uri = f"data:{mime};base64,{b64}"
+    meta = dict(d.get("diagnostics") or {}) if isinstance(d.get("diagnostics"), dict) else {}
+    if "width" in d and "width" not in meta:
+        meta["width"] = d["width"]
+    if "height" in d and "height" not in meta:
+        meta["height"] = d["height"]
+    return data_uri, meta
+
+
 class LLMClientBase(abc.ABC):
     """Abstract base class for all LLM API clients.
 
@@ -73,7 +109,16 @@ class LLMClientBase(abc.ABC):
         """Return the messages to append to conversation history after a tool execution.
         Returns messages: assistant (with tool_calls) + tool (with multimodal or string content).
         """
-        if isinstance(tool_result, str) and tool_result.startswith("data:image/"):
+        parsed_look = parse_render_look_payload(tool_result)
+        if parsed_look is not None:
+            data_uri, meta = parsed_look
+            tgt = str(meta.get("target") or "canvas")
+            text_block = f"QGIS Visual Inspection ({tgt}): {json.dumps(meta, ensure_ascii=False)}"
+            tool_content = [
+                {"type": "text", "text": text_block},
+                {"type": "image_url", "image_url": {"url": data_uri}},
+            ]
+        elif isinstance(tool_result, str) and tool_result.startswith("data:image/"):
             # Pass base64 image block in OpenAI/OpenRouter vision format with context-specific label
             tool_name = tool_call.get("function", {}).get("name", "") if isinstance(tool_call, dict) else ""
             if tool_name == "read_image":
@@ -437,7 +482,22 @@ class AnthropicClient(LLMClientBase):
         assistant_content = [{"type": "tool_use", "id": tool_call_id, "name": name, "input": args}]
         
         user_content = []
-        if isinstance(tool_result, str) and tool_result.startswith("data:image/"):
+        parsed_look = parse_render_look_payload(tool_result)
+        if parsed_look is not None:
+            data_uri, meta = parsed_look
+            media_type, b64_data = _split_data_uri(data_uri)
+            if b64_data:
+                user_content.append({
+                    "type": "tool_result",
+                    "tool_use_id": tool_call_id,
+                    "content": [
+                        {"type": "text", "text": f"Visual inspection diagnostics: {json.dumps(meta, ensure_ascii=False)}"},
+                        {"type": "image", "source": {"type": "base64", "media_type": media_type or "image/png", "data": b64_data}},
+                    ],
+                })
+            else:
+                user_content.append({"type": "tool_result", "tool_use_id": tool_call_id, "content": json.dumps(meta, ensure_ascii=False)})
+        elif isinstance(tool_result, str) and tool_result.startswith("data:image/"):
             try:
                 prefix, b64_data = tool_result.split(",", 1)
                 media_type = prefix.replace("data:", "").replace(";base64", "")
@@ -472,6 +532,27 @@ class AnthropicClient(LLMClientBase):
             if msg["role"] == "system":
                 system_msg = msg["content"]
             else:
+                if isinstance(msg.get("content"), list):
+                    new_content = []
+                    changed = False
+                    for item in msg["content"]:
+                        if isinstance(item, dict) and item.get("type") == "image_url":
+                            url = (item.get("image_url") or {}).get("url", "")
+                            mime, data = _split_data_uri(url)
+                            if data:
+                                new_content.append({
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": mime or "image/png",
+                                        "data": data,
+                                    },
+                                })
+                                changed = True
+                                continue
+                        new_content.append(item)
+                    if changed:
+                        msg = {**msg, "content": new_content}
                 anthropic_messages.append(msg)
 
         payload = {
@@ -741,14 +822,51 @@ class GeminiClient(LLMClientBase):
                         parts.append(fc_part)
                 if msg["role"] == "tool":
                     fname = msg.get("tool_name", "") or msg.get("tool_call_id", "").rsplit("_", 1)[0]
-                    parts.append({
+                    raw_content = msg.get("content", "")
+                    text_parts = []
+                    image_parts = []
+                    if isinstance(raw_content, list):
+                        for item in raw_content:
+                            if not isinstance(item, dict):
+                                continue
+                            if item.get("type") == "text" and str(item.get("text", "")).strip():
+                                text_parts.append(str(item["text"]))
+                            elif item.get("type") == "image_url":
+                                url = (item.get("image_url") or {}).get("url", "")
+                                mime, data = _split_data_uri(url)
+                                if data:
+                                    image_parts.append({"inlineData": {"mimeType": mime or "image/png", "data": data}})
+                        resp_val = "\n".join(text_parts) if text_parts else ("(see attached image)" if image_parts else "")
+                    else:
+                        resp_val = raw_content
+                    fr_part: dict = {
                         "functionResponse": {
                             "name": fname,
-                            "response": {"response": msg.get("content", "")},
+                            "response": {"response": resp_val},
                         }
-                    })
+                    }
+                    if image_parts and AntigravityClient._supports_multimodal_function_response(model):
+                        fr_part["functionResponse"]["parts"] = image_parts
+                    parts.append(fr_part)
+                    if image_parts and not AntigravityClient._supports_multimodal_function_response(model):
+                        contents.append({"role": role, "parts": parts})
+                        contents.append({"role": "user", "parts": [{"text": "Tool result image:"}, *image_parts]})
+                        continue
                 if msg["role"] != "tool" and msg.get("content") and not msg.get("tool_calls"):
-                    parts.append({"text": str(msg["content"])})
+                    raw_content = msg.get("content")
+                    if isinstance(raw_content, list):
+                        for item in raw_content:
+                            if not isinstance(item, dict):
+                                continue
+                            if item.get("type") == "text" and str(item.get("text", "")).strip():
+                                parts.append({"text": str(item["text"])})
+                            elif item.get("type") == "image_url":
+                                url = (item.get("image_url") or {}).get("url", "")
+                                mime, data = _split_data_uri(url)
+                                if data:
+                                    parts.append({"inlineData": {"mimeType": mime or "image/png", "data": data}})
+                    else:
+                        parts.append({"text": str(raw_content)})
                 if not parts:
                     parts.append({"text": ""})
                 contents.append({"role": role, "parts": parts})

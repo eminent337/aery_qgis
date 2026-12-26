@@ -22,6 +22,7 @@ from aery_plugin.context_utils import (
     normalize_tool_error,
     validate_tool_args,
 )
+from aery_plugin.llm_client import parse_render_look_payload
 from aery_plugin.logger import logger
 
 YIELD_SLEEP_S = 0.02
@@ -146,7 +147,12 @@ class ToolDispatcher:
 
             if behavior == "ask":
                 req_id = str(uuid.uuid4())
-                self.agent.permissions.register_request(req_id, tool_name=name)
+                risk_cats = perm.get("risk_categories") or []
+                self.agent.permissions.register_request(
+                    req_id,
+                    tool_name=name,
+                    risk_categories=risk_cats,
+                )
                 if on_event:
                     on_event({
                         "type": "permission_request",
@@ -159,6 +165,8 @@ class ToolDispatcher:
                             or perm.get("description")
                             or f"Allow AeryQGIS to run '{name}'?"
                         ),
+                        "risk_level": perm.get("risk_level", "medium"),
+                        "risk_categories": risk_cats,
                         "risks": perm.get("risks", []),
                     })
                 approved = self.agent.permissions.wait_for_approval(
@@ -182,22 +190,38 @@ class ToolDispatcher:
 
             result = await self.agent.tools.execute(name, args, on_progress=_progress)
             text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
-            is_img = _is_image_payload(result)
+            parsed_img = parse_render_look_payload(text)
+            is_img = parsed_img is not None or _is_image_payload(result)
 
             if on_event:
-                ev = {
-                    "type": "tool_done",
-                    "tool": name,
-                    "result": "[image payload]" if is_img else cap_tool_output(text, max_chars=2000),
-                }
-                if is_img:
-                    ev["image_b64"] = result
-                artifacts = extract_artifacts(name, args, result)
-                if artifacts:
-                    ev["artifacts"] = artifacts
-                on_event(ev)
-                if name == "capture_canvas" and is_img:
-                    on_event({"type": "canvas_capture", "tool": name, "b64_data": result})
+                if parsed_img is not None:
+                    data_uri, diag = parsed_img
+                    ev = {
+                        "type": "tool_done",
+                        "tool": name,
+                        "result": cap_tool_output(json.dumps(diag, ensure_ascii=False), max_chars=2000),
+                        "image_b64": data_uri,
+                    }
+                    artifacts = extract_artifacts(name, args, result)
+                    if artifacts:
+                        ev["artifacts"] = artifacts
+                    on_event(ev)
+                    if name == "capture_canvas":
+                        on_event({"type": "canvas_capture", "tool": name, "b64_data": data_uri})
+                else:
+                    ev = {
+                        "type": "tool_done",
+                        "tool": name,
+                        "result": "[image payload]" if is_img else cap_tool_output(text, max_chars=2000),
+                    }
+                    if is_img:
+                        ev["image_b64"] = result
+                    artifacts = extract_artifacts(name, args, result)
+                    if artifacts:
+                        ev["artifacts"] = artifacts
+                    on_event(ev)
+                    if name == "capture_canvas" and is_img:
+                        on_event({"type": "canvas_capture", "tool": name, "b64_data": result})
 
             return tc, name, text, False
         except Exception as e:

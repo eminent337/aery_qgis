@@ -37,24 +37,37 @@ _GREETING_RE = re.compile(
 )
 
 
-_COMPLEX_RE = re.compile(
+_PROJECT_COMPLEX_RE = re.compile(
+    r"\b(multi.?step|pipeline|workflow|batch|all layers|every layer|"
+    r"export all|process all|automate|then |and then |"
+    r"multiple (layers|steps|operations)|assessment|flood risk|"
+    r"suitability|deliverables|publication)\b|\b1[\.\)]\s+.*\b2[\.\)]\s+",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_SINGLE_OP_RE = re.compile(
     r"\b(buffer|clip|intersect|union|dissolve|reproject|reclassif|"
-    r"batch|all layers|every layer|pipeline|workflow|then |and then |"
-    r"export all|process all|automate|script|georeference|layout|"
-    r"multi.?step|several|multiple (layers|steps|operations))\b",
+    r"script|georeference|layout|pdf map|web ?map)\b",
     re.IGNORECASE,
 )
 
-def classify_task_profile(user_message: str) -> str:
-    """Return ``'chat'``, ``'simple'``, or ``'complex'``.
 
-    Simple = single action the agent can do directly without planning.
-    Complex = multi-step, destructive, or batch work that benefits from
-    a proposed plan the user approves before execution.
+def classify_task_profile(user_message: str) -> str:
+    """Return ``'chat'``, ``'task'``, or ``'complex'``.
+
+    Simple (``'task'``) = single action the agent can execute directly without
+    planning (e.g. "build layout", "clip DEM to boundary").
+    Complex = multi-step, batch, or project-level work that runs read-only
+    scoping & discovery first, then proposes a plan for user approval.
     """
-    if not user_message or _GREETING_RE.match(user_message):
+    msg = (user_message or "").strip()
+    if not msg or _GREETING_RE.match(msg):
         return "chat"
-    if _COMPLEX_RE.search(user_message or ""):
+    if _PROJECT_COMPLEX_RE.search(msg):
+        return "complex"
+    if len(_SINGLE_OP_RE.findall(msg)) >= 2:
+        return "complex"
+    if _SINGLE_OP_RE.search(msg) and len(msg.split()) >= 12:
         return "complex"
     return "task"
 
@@ -88,15 +101,17 @@ def build_system_prompt(user_message: str = "", project_context: str = "") -> st
 Core rules:
 - Always act through native structured tool calls. Never output raw XML pseudo-tags like <tool_call>.
 - Task complexity: if the user request is a single, simple action (load a basemap, zoom to a place, style one layer, run one algorithm), execute it directly with the appropriate tool — no plan, no extra approval beyond the normal permission prompt.
-- If the request is complex (multi-step, destructive, batch, or affecting several layers), FIRST propose a numbered plan as plain text: "Plan: 1) ... 2) ...". Do NOT call tools yet. Wait for the user to approve ("go", "yes", "execute") before running the steps. Once approved, execute the steps in order without per-step prompts.
+- If the request is complex (multi-step, destructive, batch, or affecting several layers), FIRST run a quick read-only scoping pass (discover installed QGIS algorithms/params, inspect layers, check GEE/STAC catalog), THEN propose a numbered plan ("Plan: 1) ...") without calling mutating tools. Wait for user approval ("go", "yes", "proceed") before executing.
 - Never claim a layer was loaded, styled, removed, exported, or verified unless a tool call succeeded.
 - Complete every deliverable (`export_processing_model` for `.model3`, `multi_map_layout` for PDF, `label_field` for labels); never fake XML.
-- Never fabricate layer/field names, CRS, counts, dates, or stats — inspect with tools first.
+- Fulfill every requested sub-task: all target layers (e.g. schools & neighborhoods), exact class bins, requested label subset, and 2-panel `panels` w/ `extent` for overview+inset PDFs.
+- Export multi-layer GeoPackages via `export_layer(..., table_name=..., append=True)` (never raw `writeAsVectorFormat`).
+- Never fabricate layer/field names, CRS, counts, areas, settlement lists, or stats — compute every figure in PDF notes/replies via tools first.
 - Keep replies concise and factual: tool actions, key numbers/IDs/provenance, and caveats/errors.
 
 Live map canvas:
 - No auto-screenshot per turn; compact `Current viewport:` and `Current layers:` lines auto-attach on change — use those coords directly for "here" requests.
-- Call `capture_canvas` to inspect what's visible or verify layers after adding, styling, hiding, or reordering. Fix covered/invisible layers and re-capture.
+- Call `capture_canvas` (`target='canvas'|'layout'|'file'`, `crop=[x,y,w,h]` zoom) and `project_hygiene(action='verify_run')` to verify layers, labels, and layouts; fix defects and re-capture.
 
 GIS reliability: prefer curated tools. Verify inputs/CRS/extent before clipping; reproject mask if CRS differs. For buffer stats, `native:clip` lines & subtract source water/inner rings so rings don't fill water or double-count. QGIS 4: 'Qgis', 'layerTreeRoot()', addMapLayer(obj). Call `reorder_layers` then `capture_canvas` before finishing. Read classifier hint on failure.
 

@@ -22,7 +22,7 @@ from aery_plugin import oauth_helper
 from aery_plugin.agent_dispatcher import ToolDispatcher
 from aery_plugin.agent_permissions import PermissionManager
 from aery_plugin.context_utils import format_compact_layers, format_compact_viewport
-from aery_plugin.llm_client import APIError, create_client
+from aery_plugin.llm_client import APIError, _split_data_uri, create_client, parse_render_look_payload
 from aery_plugin.logger import logger
 from aery_plugin.prompts import build_system_prompt, classify_task_profile
 from aery_plugin.project_profile import load_profile
@@ -105,6 +105,165 @@ def _content_has_images(content: object) -> bool:
     return False
 
 
+def _unpack_qa_capture(val: object) -> tuple[Optional[str], dict]:
+    """Normalize visual QA capture output (plain data URI str or ``(data_uri, diagnostics)``)."""
+    if val is None:
+        return None, {}
+    if isinstance(val, str):
+        if val.startswith("data:image/") and len(val) > 64:
+            return val, {}
+        return None, {}
+    if isinstance(val, (tuple, list)) and len(val) >= 2:
+        uri = val[0]
+        diag = val[1] if isinstance(val[1], dict) else {}
+        if isinstance(uri, str) and uri.startswith("data:image/") and len(uri) > 64:
+            return uri, diag
+    return None, {}
+
+
+def _attach_visual_qa_to_pair(pair: list[dict], note_text: str, data_uri: str) -> None:
+    """Attach a multimodal visual QA image + text note to OpenAI/Gemini or Anthropic tool pairs."""
+    if not isinstance(pair, list) or len(pair) < 2 or not isinstance(pair[1], dict):
+        return
+    msg = pair[1]
+    if msg.get("role") == "tool":
+        existing = msg.get("content", "")
+        if isinstance(existing, list):
+            blocks = list(existing)
+            blocks.append({"type": "text", "text": note_text.strip()})
+            blocks.append({"type": "image_url", "image_url": {"url": data_uri}})
+            msg["content"] = blocks
+        else:
+            msg["content"] = [
+                {"type": "text", "text": str(existing) + note_text},
+                {"type": "image_url", "image_url": {"url": data_uri}},
+            ]
+    elif msg.get("role") == "user" and isinstance(msg.get("content"), list):
+        mime, b64 = _split_data_uri(data_uri)
+        if not b64:
+            return
+        for block in msg["content"]:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                c = block.get("content")
+                if isinstance(c, list):
+                    blocks = list(c)
+                else:
+                    blocks = [{"type": "text", "text": str(c or "")}]
+                blocks.append({"type": "text", "text": note_text.strip()})
+                blocks.append({
+                    "type": "image",
+                    "source": {"type": "base64", "media_type": mime or "image/png", "data": b64},
+                })
+                block["content"] = blocks
+                return
+
+
+def _format_qa_diagnostics(diag: dict) -> str:
+    if not isinstance(diag, dict) or not diag:
+        return ""
+    import json as _json
+    extra = ""
+    occ = diag.get("occluded_layers")
+    sw = diag.get("structural_warnings")
+    has_hillshade_occ = isinstance(occ, list) and any(
+        isinstance(item, dict) and "hillshade" in str(item.get("covered_by") or "").lower()
+        for item in occ
+    )
+    has_overlap_sw = isinstance(sw, list) and any(
+        any(tok in str(w).lower() for tok in ("covered by opaque", "hidden below", "below "))
+        for w in sw
+    )
+    if has_hillshade_occ:
+        extra = (
+            "\nRemediation: Do NOT hide Hillshade or WorldCover — set Hillshade "
+            "blend_mode='multiply', opacity=0.35 so terrain relief blends cleanly over basemap/land cover."
+        )
+    elif has_overlap_sw or (isinstance(occ, list) and occ):
+        extra = (
+            "\nRemediation: Fix overlapping layers by adjusting opacity (0.40–0.65), "
+            "setting blend_mode='multiply' on Hillshade, or reordering — do NOT hide "
+            "requested GEE/WorldCover/JRC/Hillshade layers."
+        )
+    try:
+        return f"\nDiagnostics: {_json.dumps(diag, ensure_ascii=False)}{extra}"
+    except Exception:
+        return extra
+
+
+def _qa_has_defects(diag: dict) -> bool:
+    if not isinstance(diag, dict):
+        return False
+    if diag.get("is_blank") or diag.get("dark_opaque_raster_cover"):
+        return True
+    for k in (
+        "occluded_layers",
+        "off_extent_layers",
+        "out_of_scale_layers",
+        "structural_warnings",
+        "color_collisions",
+        "partial_raster_coverage",
+    ):
+        if diag.get(k):
+            return True
+    if isinstance(diag.get("layout_qa"), dict) and diag["layout_qa"].get("numeric_audit_warnings"):
+        return True
+    furn = diag.get("furniture")
+    if isinstance(furn, dict):
+        if furn.get("basemaps_in_legend") or furn.get("overlay_overlaps") or furn.get("missing"):
+            return True
+    return False
+
+
+def _extract_qa_defect_summaries(diag: dict) -> list[str]:
+    """Return short human-readable summaries for all detected visual QA defects."""
+    if not isinstance(diag, dict):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(msg: str) -> None:
+        clean = str(msg or "").strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+
+    if diag.get("is_blank"):
+        _add("Canvas/layout appears blank.")
+    if diag.get("dark_opaque_raster_cover"):
+        _add("Opaque dark raster cover detected (adjust opacity/blend_mode or styling).")
+    for w in diag.get("structural_warnings") or []:
+        _add(str(w))
+    for item in diag.get("occluded_layers") or []:
+        if isinstance(item, dict):
+            _add(f"Layer '{item.get('layer')}' is occluded by '{item.get('covered_by')}'.")
+        else:
+            _add(str(item))
+    for item in diag.get("off_extent_layers") or []:
+        _add(f"Layer off current extent: {item}")
+    for item in diag.get("out_of_scale_layers") or []:
+        _add(f"Layer hidden by scale visibility: {item}")
+    for item in diag.get("color_collisions") or []:
+        _add(str(item))
+    for item in diag.get("partial_raster_coverage") or []:
+        if isinstance(item, dict):
+            _add(item.get("warning") or f"Partial raster coverage: {item}")
+        else:
+            _add(str(item))
+    lqa = diag.get("layout_qa")
+    if isinstance(lqa, dict):
+        for w in lqa.get("numeric_audit_warnings") or []:
+            _add(str(w))
+    furn = diag.get("furniture")
+    if isinstance(furn, dict):
+        if furn.get("basemaps_in_legend"):
+            _add(f"Basemap/reference layer(s) in legend: {furn.get('basemaps_in_legend')}")
+        if furn.get("overlay_overlaps"):
+            _add(f"Layout overlay overlap(s): {furn.get('overlay_overlaps')}")
+        if furn.get("missing"):
+            _add(f"Missing layout furniture: {furn.get('missing')}")
+    return out
+
+
 class _AgentWorker(QObject):
     """Runs one async agent turn on a background QThread."""
 
@@ -162,7 +321,47 @@ class Agent(QObject):
 
     MAX_TOOL_RESULT_CHARS = 12_000
     MAX_HISTORY_MESSAGES = 120
-    MAX_TURNS = 40
+    MAX_TURNS = 60
+    _STYLE_VISUAL_TOOLS = frozenset({
+        "set_layer_style",
+        "reorder_layers",
+        "toggle_layer_visibility",
+        "multi_map_layout",
+    })
+    _QUIET_NON_MILESTONE_TOOLS = frozenset({
+        "set_layer_style",
+        "zoom_to_layer",
+        "export_layer",
+        "export_webmap",
+        "multi_map_layout",
+        "save_project",
+        "project_hygiene",
+        "run_qgis_code",
+        "create_qgis_model",
+        "run_qgis_model",
+        "capture_canvas",
+        "inspect_image",
+        "read_image",
+    })
+    _SCOPING_DISCOVERY_TOOLS = frozenset({
+        "get_project_context",
+        "get_layer_schema",
+        "query_features",
+        "capture_canvas",
+        "discover_qgis_algorithms",
+        "get_algorithm_parameters",
+        "validate_algorithm_run",
+        "search_gee_catalog",
+        "search_stac",
+        "search_sentinel1_live_scenes",
+        "search_sentinel2_recent_scenes",
+        "search_open_data",
+        "geocode_place",
+        "list_map_themes",
+        "web_search",
+        "web_fetch",
+    })
+    _MAX_SCOPING_TURNS = 3
 
     def __init__(
         self,
@@ -170,12 +369,14 @@ class Agent(QObject):
         iface=None,
         auto_checkpoint: bool = True,
         auto_persist_memory: bool = True,
+        auto_visual_qa: bool = True,
     ):
         super().__init__()
         self.executor = executor
         self.iface = iface
         self.auto_checkpoint = bool(auto_checkpoint)
         self.auto_persist_memory = bool(auto_persist_memory)
+        self.auto_visual_qa = bool(auto_visual_qa)
         self._last_auto_checkpoint_id: Optional[str] = None
         self.permissions = PermissionManager()
         self.tools = ToolRegistry(executor, iface, agent=self)
@@ -202,6 +403,9 @@ class Agent(QObject):
 
         self._lock = threading.RLock()
         self._cancelled = False
+        self._is_running = False
+        self._steer_queue: list[str] = []
+        self._active_plan: str = ""
         self._cancel_event: Optional[asyncio.Event] = None
         self._cancel_loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -298,12 +502,13 @@ class Agent(QObject):
         if self._thread.isRunning():
             return
         self._cancelled = False
-        # Capture viewport & layer snapshot safely on the Qt main thread
-        # before the background QThread starts.
+        # Capture viewport, layer snapshot, and session-added layers safely on
+        # the Qt main thread before the background QThread starts.
         try:
             self._pending_turn_snapshot = (
                 format_compact_viewport(self.iface),
                 format_compact_layers(iface=self.iface),
+                self._session_added_layers(),
             )
         except Exception:
             self._pending_turn_snapshot = None
@@ -374,10 +579,13 @@ class Agent(QObject):
             self._session_id = create_session(project_dir)
             self._last_viewport = None
             self._last_layer_context = None
-            try:
-                from qgis.core import QgsProject
-                self._initial_layer_ids = set(QgsProject.instance().mapLayers().keys())
-            except Exception:
+            if self._is_gui_thread():
+                try:
+                    from qgis.core import QgsProject
+                    self._initial_layer_ids = set(QgsProject.instance().mapLayers().keys())
+                except Exception:
+                    self._initial_layer_ids = set()
+            else:
                 self._initial_layer_ids = set()
         return self._session_id
 
@@ -394,7 +602,13 @@ class Agent(QObject):
             self._messages = []
             self._last_viewport = None
             self._last_layer_context = None
+            self._active_plan = ""
             self.permissions.reset_session()
+            if self.executor is not None and hasattr(self.executor, "clear_user_vars"):
+                try:
+                    self.executor.clear_user_vars()
+                except Exception:
+                    pass
             if self._project_dir:
                 try:
                     from aery_plugin.session import create_session
@@ -476,9 +690,54 @@ class Agent(QObject):
 
     # ── Core Turn Loop ─────────────────────────────────────────────────────
 
+    def _capture_compact_layers(self, query_text: str = "") -> str:
+        """Read compact layer summary safely on the QGIS main GUI thread."""
+        try:
+            if self._is_gui_thread():
+                return format_compact_layers(iface=self.iface, query_text=query_text)
+            if self.executor is None:
+                return "(unavailable)"
+            code = (
+                "from aery_plugin.context_utils import format_compact_layers\n"
+                f"result = format_compact_layers(iface=iface, query_text={query_text!r})\n"
+            )
+            res = self._run_hook_on_main_thread(code, timeout=15, parse_json=False)
+            return res if isinstance(res, str) and res else "(unavailable)"
+        except Exception:
+            return "(unavailable)"
+
+    def _capture_compact_viewport(self) -> Optional[str]:
+        """Read compact viewport summary safely on the QGIS main GUI thread."""
+        try:
+            if self._is_gui_thread():
+                return format_compact_viewport(self.iface)
+            if self.executor is None:
+                return None
+            code = (
+                "from aery_plugin.context_utils import format_compact_viewport\n"
+                "result = format_compact_viewport(iface)\n"
+            )
+            res = self._run_hook_on_main_thread(code, timeout=15, parse_json=False)
+            return res if isinstance(res, str) and res else None
+        except Exception:
+            return None
+
     def _session_added_layers(self) -> str:
         """Return a compact, honest list of layers added after session start."""
         try:
+            if not self._is_gui_thread():
+                if self.executor is None:
+                    return ""
+                init_ids = sorted(str(x) for x in self._initial_layer_ids)
+                code = (
+                    "from qgis.core import QgsProject\n"
+                    f"_init_ids = set({init_ids!r})\n"
+                    "_current = QgsProject.instance().mapLayers()\n"
+                    "_names = [l.name() for lid, l in _current.items() if lid not in _init_ids]\n"
+                    "result = ', '.join(_names[:12]) + (' …' if len(_names) > 12 else '')\n"
+                )
+                res = self._run_hook_on_main_thread(code, timeout=15, parse_json=False)
+                return res if isinstance(res, str) else ""
             from qgis.core import QgsProject
             current = QgsProject.instance().mapLayers()
             names = [layer.name() for lid, layer in current.items() if lid not in self._initial_layer_ids]
@@ -486,15 +745,20 @@ class Agent(QObject):
         except Exception:
             return ""
 
-    def _build_turn_context_prefix(self) -> str:
+    def _build_turn_context_prefix(self, user_message: str = "") -> str:
         sections: list[str] = []
         snap = self._pending_turn_snapshot
         self._pending_turn_snapshot = None
         if snap is not None:
-            viewport, layers_ctx = snap
+            if len(snap) >= 3:
+                viewport, layers_ctx, session_added = snap[0], snap[1], snap[2]
+            else:
+                viewport, layers_ctx = snap[0], snap[1]
+                session_added = self._session_added_layers()
         else:
-            viewport = format_compact_viewport(self.iface)
-            layers_ctx = format_compact_layers(iface=self.iface)
+            viewport = self._capture_compact_viewport()
+            layers_ctx = self._capture_compact_layers(query_text=user_message)
+            session_added = self._session_added_layers()
         # State is compact and included every turn: correctness matters more
         # than saving a small number of prompt tokens.
         if viewport:
@@ -503,9 +767,27 @@ class Agent(QObject):
         if layers_ctx and layers_ctx != "(unavailable)":
             sections.append(f"Current layers:\n{layers_ctx}")
             self._last_layer_context = layers_ctx
-        session_added = self._session_added_layers()
         if session_added:
             sections.append(f"Layers added since this session started: {session_added}")
+        try:
+            from aery_plugin.context_utils import recent_qgis_log_problems
+            probs = recent_qgis_log_problems(3)
+            if probs:
+                sections.append("Recent QGIS log warnings:\n" + "\n".join(f"- {w}" for w in probs))
+        except Exception:
+            pass
+        try:
+            if self.executor is not None and hasattr(self.executor, "get_kept_var_names"):
+                kept = self.executor.get_kept_var_names()
+                if kept:
+                    sections.append("Kept Python variables (run_qgis_code): " + ", ".join(kept))
+        except Exception:
+            pass
+        if self._active_plan and len(self._messages) >= 2:
+            sections.append(
+                "Active approved plan (complete every phase & deliverable; verify each phase before advancing):\n"
+                + self._active_plan
+            )
         try:
             prof = load_profile(getattr(self, "_project_dir", None))
             if prof:
@@ -519,17 +801,56 @@ class Agent(QObject):
             pass
         return ("\n\n".join(sections) + "\n\n") if sections else ""
 
+    def _is_gui_thread(self) -> bool:
+        try:
+            from PyQt6.QtCore import QCoreApplication, QThread
+            app = QCoreApplication.instance()
+            if app is not None:
+                return QThread.currentThread() == app.thread()
+        except Exception:
+            pass
+        return threading.current_thread() is threading.main_thread()
+
+    def _run_hook_on_main_thread(self, code: str, timeout: int = 30, parse_json: bool = True):
+        """Execute a QGIS-mutating or reading hook snippet on the main GUI thread via executor."""
+        if self.executor is None:
+            return None
+        resp = self.executor.execute(code, timeout=timeout, priority=True)
+        if not isinstance(resp, dict) or not resp.get("success"):
+            err_msg = resp.get("error") if isinstance(resp, dict) else f"unexpected response {type(resp).__name__}"
+            logger.warning(f"main-thread hook failed: {err_msg}")
+            return None
+        res = resp.get("result")
+        if parse_json and isinstance(res, str):
+            import json as _json
+            try:
+                return _json.loads(res)
+            except Exception:
+                return None
+        return res
+
     def _maybe_auto_checkpoint(self, user_message: str) -> Optional[dict]:
-        """Save an automatic pre-run checkpoint when mutating a saved QGIS project."""
+        """Save an automatic pre-run checkpoint on the main GUI thread when mutating a saved QGIS project."""
         if not self.auto_checkpoint:
             return None
+        label = f"auto: {str(user_message or '').strip()[:40]}"
         try:
-            from qgis.core import QgsProject
-            if not QgsProject.instance().fileName():
-                return None
-            from aery_plugin.tool_project_ops import _checkpoint_save
-            label = f"auto: {str(user_message or '').strip()[:40]}"
-            res = _checkpoint_save(label=label)
+            if not self._is_gui_thread():
+                if self.executor is None:
+                    logger.warning("auto-checkpoint skipped: off main thread with no executor")
+                    return None
+                code = (
+                    "from qgis.core import QgsProject\n"
+                    "from aery_plugin.tool_project_ops import _checkpoint_save\n"
+                    "result = _checkpoint_save(label=" + repr(label) + ") if QgsProject.instance().fileName() else None\n"
+                )
+                res = self._run_hook_on_main_thread(code, timeout=30)
+            else:
+                from qgis.core import QgsProject
+                if not QgsProject.instance().fileName():
+                    return None
+                from aery_plugin.tool_project_ops import _checkpoint_save
+                res = _checkpoint_save(label=label)
             if isinstance(res, dict) and res.get("id"):
                 self._last_auto_checkpoint_id = str(res["id"])
             return res
@@ -538,15 +859,41 @@ class Agent(QObject):
             return None
 
     def _maybe_auto_persist_memory(self, on_event: Optional[Callable[[dict], None]] = None) -> Optional[dict]:
-        """Auto-persist in-memory vector layers into the saved project's GeoPackage."""
+        """Auto-persist in-memory vector layers into GeoPackage and save project on the main GUI thread."""
         if not self.auto_persist_memory:
             return None
         try:
-            from qgis.core import QgsProject
-            if not QgsProject.instance().fileName():
-                return None
-            from aery_plugin.tool_project_ops import _make_layers_permanent
-            res = _make_layers_permanent()
+            if not self._is_gui_thread():
+                if self.executor is None:
+                    logger.warning("auto-persist skipped: off main thread with no executor")
+                    return None
+                code = (
+                    "from qgis.core import QgsProject\n"
+                    "from aery_plugin.tool_project_ops import _make_layers_permanent\n"
+                    "_proj = QgsProject.instance()\n"
+                    "if _proj.fileName():\n"
+                    "    result = _make_layers_permanent()\n"
+                    "    if isinstance(result, dict):\n"
+                    "        try:\n"
+                    "            result['project_saved'] = bool(_proj.write())\n"
+                    "        except Exception:\n"
+                    "            result['project_saved'] = False\n"
+                    "else:\n"
+                    "    result = None\n"
+                )
+                res = self._run_hook_on_main_thread(code, timeout=60)
+            else:
+                from qgis.core import QgsProject
+                proj = QgsProject.instance()
+                if not proj.fileName():
+                    return None
+                from aery_plugin.tool_project_ops import _make_layers_permanent
+                res = _make_layers_permanent()
+                if isinstance(res, dict):
+                    try:
+                        res["project_saved"] = bool(proj.write())
+                    except Exception:
+                        res["project_saved"] = False
             if isinstance(res, dict) and int(res.get("count") or 0) > 0 and on_event:
                 on_event({
                     "type": "auto_persist",
@@ -559,13 +906,248 @@ class Agent(QObject):
             logger.warning(f"auto-persist skipped: {exc}")
             return None
 
+    def _maybe_enforce_cartographic_hygiene(self) -> Optional[dict]:
+        """Enforce boundary outline, catchment opacity, and layer ordering on the main GUI thread."""
+        try:
+            if not self._is_gui_thread():
+                if self.executor is None:
+                    logger.warning("cartographic hygiene skipped: off main thread with no executor")
+                    return None
+                code = (
+                    "from aery_plugin.gis_guards import enforce_cartographic_layer_hygiene\n"
+                    "result = enforce_cartographic_layer_hygiene(iface=iface)\n"
+                )
+                return self._run_hook_on_main_thread(code, timeout=30)
+            from aery_plugin.gis_guards import enforce_cartographic_layer_hygiene
+            return enforce_cartographic_layer_hygiene(iface=self.iface)
+        except Exception as exc:
+            logger.warning(f"cartographic hygiene skipped: {exc}")
+            return None
+
+    def _capture_structural_audit(self) -> list[str]:
+        """Run lightweight _verify_run() structural checks on the main GUI thread."""
+        if self.iface is None and self.executor is None:
+            return []
+        try:
+            if not self._is_gui_thread():
+                if self.executor is None:
+                    return []
+                code = (
+                    "import json\n"
+                    "from aery_plugin.tool_project_ops import _verify_run\n"
+                    "result = json.dumps((_verify_run().get('warnings') or [])[:8])\n"
+                )
+                res = self._run_hook_on_main_thread(code, timeout=15, parse_json=True)
+                return list(res) if isinstance(res, list) else []
+            from aery_plugin.tool_project_ops import _verify_run
+            return list((_verify_run().get("warnings") or [])[:8])
+        except Exception as exc:
+            logger.debug(f"structural audit skipped: {exc}")
+            return []
+
+    def _capture_visual_qa_canvas(self) -> Optional[tuple[str, dict]]:
+        """Capture a live canvas image data URI + diagnostics on the main GUI thread."""
+        if self.iface is None and self.executor is None:
+            return None
+        try:
+            if not self._is_gui_thread():
+                if self.executor is None:
+                    return None
+                code = (
+                    "import json\n"
+                    "from aery_plugin.layout_engine import render_look\n"
+                    "_r = render_look(iface=iface, target='canvas', max_dim=1024)\n"
+                    "result = json.dumps(_r) if isinstance(_r, dict) and _r.get('image_base64') else None\n"
+                )
+                raw = self._run_hook_on_main_thread(code, timeout=20, parse_json=False)
+                parsed = parse_render_look_payload(raw)
+                return parsed if parsed is not None else None
+            else:
+                if self.iface is None:
+                    return None
+                from aery_plugin.layout_engine import render_look
+                r = render_look(iface=self.iface, target="canvas", max_dim=1024)
+                parsed = parse_render_look_payload(r)
+                return parsed if parsed is not None else None
+        except Exception as exc:
+            logger.debug(f"visual QA canvas capture skipped: {exc}")
+            return None
+
+    def _capture_visual_qa_pdf(
+        self,
+        pdf_path: str,
+        layout_qa: Optional[dict] = None,
+    ) -> Optional[tuple[str, dict]]:
+        """Render page 1 of an already-exported PDF via pdftoppm (~0.2s, zero /vsicurl/ re-fetch)."""
+        fp = str(pdf_path or "").strip()
+        if not fp or not os.path.isfile(fp):
+            return None
+        try:
+            from aery_plugin.layout_engine import render_look
+            r = render_look(iface=None, target="file", file_path=fp, max_dim=1024)
+            parsed = parse_render_look_payload(r)
+            if parsed is None:
+                logger.warning(f"visual QA PDF render returned empty image for '{fp}'")
+                return None
+            uri, diag = parsed
+            if isinstance(layout_qa, dict):
+                diag = {**diag, "layout_qa": layout_qa}
+                if isinstance(layout_qa.get("furniture"), dict):
+                    diag["furniture"] = layout_qa["furniture"]
+            return uri, diag
+        except Exception as exc:
+            logger.warning(f"visual QA PDF render failed for '{fp}': {exc}")
+            return None
+
+    def _capture_visual_qa_layout(self, layout_name: str) -> Optional[tuple[str, dict]]:
+        """Render page 1 of a QGIS print layout to a data URI + diagnostics for visual QA."""
+        lname = str(layout_name or "").strip()
+        if not lname:
+            return None
+        try:
+            if not self._is_gui_thread():
+                if self.executor is None:
+                    return None
+                code = (
+                    "import json\n"
+                    "from aery_plugin.layout_engine import render_look\n"
+                    f"_r = render_look(iface=iface, target='layout', layout_name={lname!r}, max_dim=1024)\n"
+                    "result = json.dumps(_r) if isinstance(_r, dict) and _r.get('image_base64') else None\n"
+                )
+                raw = self._run_hook_on_main_thread(code, timeout=25, parse_json=False)
+                parsed = parse_render_look_payload(raw)
+                return parsed if parsed is not None else None
+            else:
+                from aery_plugin.layout_engine import render_look
+                r = render_look(iface=self.iface, target="layout", layout_name=lname, max_dim=1024)
+                parsed = parse_render_look_payload(r)
+                return parsed if parsed is not None else None
+        except Exception as exc:
+            logger.debug(f"visual QA layout capture skipped: {exc}")
+            return None
+
+    def _snapshot_project_layer_ids(self) -> Optional[set[str]]:
+        """Snapshot existing QgsProject layer IDs at run start for TerraLab-parity remove_layer checks."""
+        if self.iface is None and self.executor is None:
+            return None
+        try:
+            if not self._is_gui_thread():
+                if self.executor is None:
+                    return None
+                code = (
+                    "import json\n"
+                    "from qgis.core import QgsProject\n"
+                    "result = json.dumps(list(QgsProject.instance().mapLayers().keys()))\n"
+                )
+                raw = self._run_hook_on_main_thread(code, timeout=10, parse_json=True)
+                return set(str(x) for x in raw) if isinstance(raw, list) else None
+            from qgis.core import QgsProject
+            return set(str(k) for k in QgsProject.instance().mapLayers().keys())
+        except Exception as exc:
+            logger.debug(f"initial layer snapshot skipped: {exc}")
+            return None
+
+    def steer(self, message: str) -> bool:
+        """Queue a mid-run steering instruction for the next agent turn."""
+        msg = str(message or "").strip()
+        if not msg:
+            return False
+        with self._lock:
+            thread_running = False
+            try:
+                thread_running = bool(self._thread is not None and self._thread.isRunning())
+            except Exception:
+                thread_running = False
+            if self._is_running or thread_running:
+                self._steer_queue.append(msg)
+                return True
+            return False
+
+    def _capture_processing_providers(self) -> list[str]:
+        """Return active QGIS Processing provider IDs for Ferment scoping."""
+        if self.iface is None and self.executor is None:
+            return []
+        try:
+            if not self._is_gui_thread():
+                if self.executor is None:
+                    return []
+                code = (
+                    "import json\n"
+                    "from qgis.core import QgsApplication\n"
+                    "_provs = [p.id() for p in QgsApplication.processingRegistry().providers() if p.isActive()]\n"
+                    "result = json.dumps(_provs)\n"
+                )
+                raw = self._run_hook_on_main_thread(code, timeout=10, parse_json=True)
+                return [str(x) for x in raw] if isinstance(raw, list) else []
+            from qgis.core import QgsApplication
+            return [p.id() for p in QgsApplication.processingRegistry().providers() if p.isActive()]
+        except Exception:
+            return []
+
+    def _original_project_request(self, fallback: str = "") -> str:
+        """Return the opening user project request (without the Ferment brief suffix)."""
+        with self._lock:
+            for msg in self._messages:
+                if msg.get("role") == "user":
+                    content = msg.get("content", "")
+                    if isinstance(content, str) and content.strip():
+                        return content.split("\n\n[Ferment Scoping", 1)[0].strip()
+        return str(fallback or "").split("\n\n[Ferment Scoping", 1)[0].strip()
+
+    def _capture_pre_layout_crosscheck(
+        self,
+        user_request: str,
+        active_plan: str,
+        notes: str = "",
+    ) -> Optional[dict]:
+        """Run the AGY-style pre-layout cross-check on the main GUI thread."""
+        if self.iface is None and self.executor is None:
+            return None
+        try:
+            if not self._is_gui_thread():
+                if self.executor is None:
+                    return None
+                code = (
+                    "import json\n"
+                    "from aery_plugin.tool_project_ops import build_pre_layout_crosscheck\n"
+                    f"_r = build_pre_layout_crosscheck(user_request={user_request!r}, active_plan={active_plan!r}, notes={notes!r})\n"
+                    "result = json.dumps(_r)\n"
+                )
+                raw = self._run_hook_on_main_thread(code, timeout=15, parse_json=True)
+                return raw if isinstance(raw, dict) else None
+            from aery_plugin.tool_project_ops import build_pre_layout_crosscheck
+            return build_pre_layout_crosscheck(
+                user_request=user_request,
+                active_plan=active_plan,
+                notes=notes,
+            )
+        except Exception as exc:
+            logger.debug(f"pre-layout cross-check skipped: {exc}")
+            return None
+
     async def run(self, user_message: str, on_event: Optional[Callable[[dict], None]] = None) -> str:
         self._cancelled = False
+        _scoping_plan_phase = False
+        _scoping_turns = 0
         profile = classify_task_profile(user_message)
         if profile == "complex" and len(self._messages) < 2:
-            # Only force a numbered plan on a fresh project request, not short
-            # mid-project follow-ups or corrections.
-            user_message = user_message + "\n\n[This is a complex multi-step request. Propose a numbered plan before executing.]"
+            # Read-only discovery pass first, then propose a verified plan before executing.
+            _scoping_plan_phase = True
+            try:
+                from aery_plugin.context_utils import build_ferment_scope_brief
+                _avail = list(getattr(self.tools, "_tools", {}).keys())
+                _layers_hint = self._last_layer_context or self._capture_compact_layers(query_text=user_message)
+                _gee_ready = bool(getattr(self.tools, "gee_runtime", None))
+                _providers = self._capture_processing_providers()
+                user_message = user_message + build_ferment_scope_brief(
+                    user_message,
+                    _avail,
+                    layers_summary=_layers_hint,
+                    gee_ready=_gee_ready,
+                    processing_providers=_providers,
+                )
+            except Exception:
+                user_message = user_message + "\n\n[This is a complex multi-step request. Run read-only discovery first, then propose a numbered plan before executing.]"
         if profile == "chat":
             reply = "Hi — what would you like to do in QGIS?"
             with self._lock:
@@ -586,17 +1168,48 @@ class Agent(QObject):
                 self._messages.append({"role": "user", "content": user_message})
                 self._persist_message({"role": "user", "content": user_message})
 
-        turn_prefix = self._build_turn_context_prefix()
+        turn_prefix = self._build_turn_context_prefix(user_message)
         last_hash = ""
         loop_hits = 0
         error_corrections = 0
         _did_mutate = False
+        _did_visual_mutation = False
+        _visual_checked = False
+        _canvas_qa_count = 0
+        _layout_qa_count = 0
+        _pre_layout_checks = 0
+        _dirty_since_last_canvas_qa = False
+        _pending_visual_defects: list[str] = []
+        _defect_fix_retries = 0
+        _waiting_for_defect_fix_tool = False
+        _final_canvas_qa_done = False
         _checkpointed_this_run = False
-        _prev_layer_snap = self._last_layer_context or format_compact_layers(iface=self.iface)
+        self.permissions.set_run_initial_layer_ids(self._snapshot_project_layer_ids())
+        _prev_layer_snap = self._last_layer_context or self._capture_compact_layers(query_text=user_message)
 
-        for _turn in range(self.MAX_TURNS):
+        with self._lock:
+            self._is_running = True
+        try:
+          for _turn in range(self.MAX_TURNS):
             if self._cancelled:
                 return "[cancelled by user]"
+            with self._lock:
+                steers = list(self._steer_queue)
+                self._steer_queue.clear()
+            if steers:
+                joined_steer = "\n".join(steers)
+                steer_msg = {
+                    "role": "user",
+                    "content": (
+                        "[Mid-run steering from user — incorporate immediately without restarting]:\n"
+                        + joined_steer
+                    ),
+                }
+                with self._lock:
+                    self._messages.append(steer_msg)
+                    self._persist_message(steer_msg)
+                if on_event:
+                    on_event({"type": "steer_applied", "message": joined_steer})
             self.permissions.reset()
             if on_event:
                 on_event({"type": "thinking"})
@@ -708,28 +1321,234 @@ class Agent(QObject):
                 if loop_hits >= 2:
                     return "Loop detected: stopped after repeated identical tool calls."
 
-                if any(
-                    str((t.get("function") or {}).get("name") or "") not in READ_ONLY_TOOLS
-                    for t in tool_calls
-                ):
-                    _did_mutate = True
-                    if not _checkpointed_this_run:
-                        _checkpointed_this_run = True
-                        self._maybe_auto_checkpoint(user_message)
+                intercepted_map: dict[int, tuple[dict, str, str, bool]] = {}
+                pre_layout_qa_uri: Optional[str] = None
+                pre_layout_qa_diag: dict = {}
+                if _scoping_plan_phase:
+                    allowed_tcs: list[dict] = []
+                    blocked_map: dict[int, tuple[dict, str, str, bool]] = {}
+                    can_discover = _scoping_turns < self._MAX_SCOPING_TURNS
+                    for _idx, _tc in enumerate(tool_calls):
+                        _tname = str((_tc.get("function") or {}).get("name") or "")
+                        if _tname not in self._SCOPING_DISCOVERY_TOOLS:
+                            blocked_map[_idx] = (
+                                _tc,
+                                _tname,
+                                (
+                                    f"[scoping_read_only] Tool '{_tname}' is mutating and blocked during the "
+                                    "Ferment Scoping & Planning phase. Finish read-only discovery, present your "
+                                    "verified plan, and wait for user approval before executing."
+                                ),
+                                True,
+                            )
+                        elif not can_discover:
+                            blocked_map[_idx] = (
+                                _tc,
+                                _tname,
+                                (
+                                    f"[scoping_complete] Scoping turn budget reached ({self._MAX_SCOPING_TURNS} turns). "
+                                    "You now have enough discovered tool/process context — present your structured "
+                                    "plan and wait for user approval."
+                                ),
+                                True,
+                            )
+                        else:
+                            allowed_tcs.append(_tc)
+                    allowed_results: list[tuple[dict, str, str, bool]] = []
+                    if allowed_tcs:
+                        _scoping_turns += 1
+                        allowed_results, _ = await self.dispatcher.execute_all(allowed_tcs, on_event)
+                    _a_iter = iter(allowed_results)
+                    exec_results = [
+                        blocked_map[_idx] if _idx in blocked_map else next(_a_iter)
+                        for _idx in range(len(tool_calls))
+                    ]
+                else:
+                    to_exec_tcs = tool_calls
+                    if (
+                        _pre_layout_checks < 2
+                        and self.auto_visual_qa
+                        and any(str((t.get("function") or {}).get("name") or "") == "multi_map_layout" for t in tool_calls)
+                    ):
+                        _check_idx = _pre_layout_checks
+                        _pre_layout_checks += 1
+                        _notes_arg = ""
+                        for _t in tool_calls:
+                            if str((_t.get("function") or {}).get("name") or "") == "multi_map_layout":
+                                try:
+                                    import json as _json
+                                    _raw_args = (_t.get("function") or {}).get("arguments") or "{}"
+                                    _parsed_args = _json.loads(_raw_args) if isinstance(_raw_args, str) else dict(_raw_args)
+                                    _notes_arg = str(_parsed_args.get("notes") or "")
+                                except Exception:
+                                    _notes_arg = ""
+                                break
+                        _chk = self._capture_pre_layout_crosscheck(
+                            self._original_project_request(user_message),
+                            self._active_plan,
+                            notes=_notes_arg,
+                        )
+                        _issues = list(_chk.get("issues") or []) if isinstance(_chk, dict) else []
+                        _vis_info = list(_chk.get("visible_layers") or []) if isinstance(_chk, dict) else []
+                        _hid_info = list(_chk.get("hidden_layers") or []) if isinstance(_chk, dict) else []
+                        _deliv_info = list(_chk.get("deliverables") or []) if isinstance(_chk, dict) else []
+                        _seen_iss = {str(x).strip() for x in _issues if str(x).strip()}
+                        if _check_idx == 0 and (_dirty_since_last_canvas_qa or _issues):
+                            pre_layout_qa_uri, pre_layout_qa_diag = _unpack_qa_capture(self._capture_visual_qa_canvas())
+                            if pre_layout_qa_uri:
+                                _pre_sw = self._capture_structural_audit()
+                                if _pre_sw:
+                                    pre_layout_qa_diag = {**pre_layout_qa_diag, "structural_warnings": _pre_sw}
+                                for _dsum in _extract_qa_defect_summaries(pre_layout_qa_diag):
+                                    if _dsum not in _seen_iss:
+                                        _seen_iss.add(_dsum)
+                                        _issues.append(_dsum)
+                        if _check_idx == 0:
+                            _should_pause = bool(_issues) or (
+                                isinstance(_chk, dict) and bool(self._active_plan) and bool(_hid_info)
+                            ) or (_dirty_since_last_canvas_qa and bool(pre_layout_qa_uri))
+                        else:
+                            _should_pause = bool(_issues)
+                        if _should_pause:
+                            if pre_layout_qa_uri is None:
+                                pre_layout_qa_uri, pre_layout_qa_diag = _unpack_qa_capture(self._capture_visual_qa_canvas())
+                                if pre_layout_qa_uri:
+                                    _pre_sw = self._capture_structural_audit()
+                                    if _pre_sw:
+                                        pre_layout_qa_diag = {**pre_layout_qa_diag, "structural_warnings": _pre_sw}
+                                    for _dsum in _extract_qa_defect_summaries(pre_layout_qa_diag):
+                                        if _dsum not in _seen_iss:
+                                            _seen_iss.add(_dsum)
+                                            _issues.append(_dsum)
+                            _reason_msg = (
+                                f"🔍 Pre-layout cross-check caught {len(_issues)} issue(s) before PDF export"
+                                if _issues
+                                else (
+                                    f"🔍 Pre-layout cross-check: confirm {len(_hid_info)} hidden layer(s) before PDF export"
+                                    if (self._active_plan and _hid_info)
+                                    else "🔍 Pre-layout live canvas inspection before PDF export"
+                                )
+                            )
+                            if on_event:
+                                on_event({
+                                    "type": "pre_layout_check",
+                                    "status": "issues_found",
+                                    "issues": _issues,
+                                    "message": _reason_msg,
+                                })
+                            _sections = ["[Pre-Layout Cross-Check — Validate Against Project Before Exporting PDF]"]
+                            if _issues:
+                                _sections.append("Detected issues:\n" + "\n".join(f"{i + 1}. {iss}" for i, iss in enumerate(_issues)))
+                            if _vis_info:
+                                _vlines = []
+                                for _vl in _vis_info[:12]:
+                                    _vp = [str(_vl.get("kind") or "layer")]
+                                    if _vl.get("crs"):
+                                        _vp.append(str(_vl["crs"]))
+                                    if _vl.get("feature_count") is not None:
+                                        _vp.append(f"{_vl['feature_count']} feats")
+                                    if _vl.get("area_km2") is not None:
+                                        _vp.append(f"{_vl['area_km2']} km²")
+                                    if _vl.get("length_km") is not None:
+                                        _vp.append(f"{_vl['length_km']} km")
+                                    if _vl.get("style"):
+                                        _vp.append(f"style={_vl['style']}")
+                                    if _vl.get("labels_enabled"):
+                                        _vp.append("labeled")
+                                    _vlines.append(f"- {_vl.get('name')} ({', '.join(_vp)})")
+                                _sections.append("Visible project layers:\n" + "\n".join(_vlines))
+                            if _hid_info:
+                                _hlines = [
+                                    f"- {_hl.get('name')} ({_hl.get('kind') or 'layer'}, {_hl.get('crs') or 'no CRS'})"
+                                    for _hl in _hid_info[:12]
+                                ]
+                                _sections.append(
+                                    "Hidden project layers (confirm each is intentionally hidden or make visible/translucent instead):\n"
+                                    + "\n".join(_hlines)
+                                )
+                            if _deliv_info:
+                                _dlines = []
+                                for _d in _deliv_info:
+                                    _st = "EXISTS" if _d.get("exists") else "MISSING"
+                                    _tb = ""
+                                    if _d.get("tables"):
+                                        _tb = " tables=" + str([f"{t['name']}({t['features']})" for t in _d["tables"]])
+                                    _dlines.append(f"- {_d.get('target')}: {_st}{_tb}")
+                                _sections.append("On-disk deliverables checked:\n" + "\n".join(_dlines))
+                            _sections.append(
+                                "Cross-check EVERY requirement in the user's request and your approved plan "
+                                "against the live project state above (all requested layers visible & styled properly, "
+                                "exact requested CRS/classes/labels, all requested files/GPKG tables present, "
+                                "and all notes numbers matching verified metrics). Fix any gap now, then call "
+                                "multi_map_layout again to export the verified PDF."
+                            )
+                            _report = "\n\n".join(_sections)
+                            to_exec_tcs = []
+                            for _idx, _t in enumerate(tool_calls):
+                                if str((_t.get("function") or {}).get("name") or "") == "multi_map_layout":
+                                    intercepted_map[_idx] = (_t, "multi_map_layout", _report, False)
+                                else:
+                                    to_exec_tcs.append(_t)
+                        elif isinstance(_chk, dict) and _chk.get("status") == "ready" and on_event:
+                            on_event({
+                                "type": "pre_layout_check",
+                                "status": "ready",
+                                "issues": [],
+                                "message": "✓ Pre-layout cross-check passed — exporting PDF",
+                            })
 
-                exec_results, _ = await self.dispatcher.execute_all(tool_calls, on_event)
-                _cur_layer_snap = format_compact_layers(iface=self.iface)
-                _layers_changed = (
-                    _turn > 0
-                    and _cur_layer_snap
+                    if any(
+                        str((t.get("function") or {}).get("name") or "") not in READ_ONLY_TOOLS
+                        for t in to_exec_tcs
+                    ):
+                        _did_mutate = True
+                        if not _checkpointed_this_run:
+                            _checkpointed_this_run = True
+                            self._maybe_auto_checkpoint(user_message)
+                    ran_results: list[tuple[dict, str, str, bool]] = []
+                    if to_exec_tcs:
+                        ran_results, _ = await self.dispatcher.execute_all(to_exec_tcs, on_event)
+                    if intercepted_map:
+                        _r_iter = iter(ran_results)
+                        exec_results = [
+                            intercepted_map[_idx] if _idx in intercepted_map else next(_r_iter)
+                            for _idx in range(len(tool_calls))
+                        ]
+                    else:
+                        exec_results = ran_results
+                for _r_i, (_tc, _nm, _res, _err) in enumerate(exec_results):
+                    if _nm in ("capture_canvas", "inspect_image", "read_image") and not _err:
+                        _visual_checked = True
+                    if _r_i not in intercepted_map and not _err:
+                        _waiting_for_defect_fix_tool = False
+                    if _r_i not in intercepted_map and not _err and (
+                        _nm in self._STYLE_VISUAL_TOOLS
+                        or (_nm not in READ_ONLY_TOOLS and _nm not in self._QUIET_NON_MILESTONE_TOOLS)
+                    ):
+                        _did_visual_mutation = True
+                        _dirty_since_last_canvas_qa = True
+                _cur_layer_snap = self._capture_compact_layers()
+                _layers_changed = bool(
+                    _cur_layer_snap
                     and _cur_layer_snap != "(unavailable)"
                     and _cur_layer_snap != _prev_layer_snap
                 )
+                if _layers_changed:
+                    _did_visual_mutation = True
+                    _dirty_since_last_canvas_qa = True
                 if _cur_layer_snap and _cur_layer_snap != "(unavailable)":
                     _prev_layer_snap = _cur_layer_snap
                     self._last_layer_context = _cur_layer_snap
                 with self._lock:
+                    _turn_had_milestone_visual = False
+                    _turn_last_visual_tool = ""
                     for r_idx, (tc, name, result, _had_err) in enumerate(exec_results):
+                        if r_idx not in intercepted_map and not _had_err and (
+                            _layers_changed
+                            or (name not in READ_ONLY_TOOLS and name not in self._QUIET_NON_MILESTONE_TOOLS)
+                        ):
+                            _turn_had_milestone_visual = True
+                            _turn_last_visual_tool = name
                         if _had_err and error_corrections < 3:
                             error_corrections += 1
                             if "\nHint:" not in result:
@@ -740,42 +1559,303 @@ class Agent(QObject):
                                     "tool": name,
                                     "message": "Tool failed; inspecting the error and retrying with a corrected approach.",
                                 })
-                        if _layers_changed and r_idx == len(exec_results) - 1 and isinstance(result, str) and not result.startswith("data:image/"):
+                        _parsed_look = parse_render_look_payload(result)
+                        if (
+                            _layers_changed
+                            and r_idx == len(exec_results) - 1
+                            and isinstance(result, str)
+                            and not result.startswith("data:image/")
+                            and _parsed_look is None
+                        ):
                             result = f"{result}\n\n[Updated layers:\n{_cur_layer_snap}]"
                         pair = self._client.format_message_pair(tc, result)
+                        if self.auto_visual_qa and r_idx in intercepted_map and name == "multi_map_layout" and pre_layout_qa_uri:
+                            _visual_checked = True
+                            _dirty_since_last_canvas_qa = False
+                            _pre_has_def = _qa_has_defects(pre_layout_qa_diag)
+                            if _pre_has_def:
+                                _pending_visual_defects = _extract_qa_defect_summaries(pre_layout_qa_diag)
+                            else:
+                                _pending_visual_defects.clear()
+                            _pre_defect_prefix = (
+                                "[VISUAL QA DEFECTS DETECTED — FIX BEFORE EXPORTING]\n"
+                                if _pre_has_def else ""
+                            )
+                            _attach_visual_qa_to_pair(
+                                pair,
+                                f"\n\n{_pre_defect_prefix}[Pre-Layout Live Canvas Visual Inspection — "
+                                "Inspect the map canvas above before exporting the PDF.]"
+                                + _format_qa_diagnostics(pre_layout_qa_diag),
+                                pre_layout_qa_uri,
+                            )
+                            if on_event:
+                                on_event({
+                                    "type": "visual_qa",
+                                    "target": "canvas",
+                                    "trigger": "pre_layout_check",
+                                    "diagnostics": pre_layout_qa_diag,
+                                    "b64_data": pre_layout_qa_uri,
+                                    "message": "Visually inspecting canvas before print layout...",
+                                })
+                        elif self.auto_visual_qa and r_idx not in intercepted_map and not _had_err and isinstance(pair, list) and len(pair) >= 2:
+                            if name == "multi_map_layout" and _layout_qa_count < 2:
+                                _lname = ""
+                                _out_pdf = ""
+                                _lqa = None
+                                try:
+                                    import json as _json
+                                    _parsed = _json.loads(str(result).split("\n\n[Updated layers:", 1)[0])
+                                    if isinstance(_parsed, dict):
+                                        _lname = str(_parsed.get("layout_name") or "").strip()
+                                        _out_pdf = str(_parsed.get("output_path") or "").strip()
+                                        _lqa = _parsed.get("layout_qa") if isinstance(_parsed.get("layout_qa"), dict) else None
+                                except Exception:
+                                    _lname = ""
+                                    _out_pdf = ""
+                                    _lqa = None
+                                _raw_qa = None
+                                if _out_pdf and os.path.isfile(_out_pdf):
+                                    _raw_qa = self._capture_visual_qa_pdf(_out_pdf, layout_qa=_lqa)
+                                if _raw_qa is None:
+                                    _raw_qa = self._capture_visual_qa_layout(_lname)
+                                qa_uri, qa_diag = _unpack_qa_capture(_raw_qa)
+                                if qa_uri:
+                                    _layout_qa_count += 1
+                                    _visual_checked = True
+                                    _struct_warnings = self._capture_structural_audit()
+                                    if _struct_warnings:
+                                        qa_diag = {**qa_diag, "structural_warnings": _struct_warnings}
+                                    _has_def = _qa_has_defects(qa_diag)
+                                    if _has_def:
+                                        _pending_visual_defects = _extract_qa_defect_summaries(qa_diag)
+                                    else:
+                                        _pending_visual_defects.clear()
+                                    _defect_prefix = (
+                                        "[VISUAL QA DEFECTS DETECTED — FIX BEFORE REPLYING]\n"
+                                        if _has_def else ""
+                                    )
+                                    _attach_visual_qa_to_pair(
+                                        pair,
+                                        f"\n\n{_defect_prefix}[Automatic Visual QA — Inspect the rendered print layout image above before replying. "
+                                        "Check for: (1) zoomed-out unclipped DEM/raster tiles or half-covered study areas, "
+                                        "(2) missing/hidden GEE or analysis layers, (3) mis-framed inset panels, "
+                                        "(4) opaque polygons covering points/lines, (5) legend/label clutter, "
+                                        "(6) pitch-black unstyled grayscale DEM overlays. "
+                                        "Fix any visual defects and re-export before finishing.]"
+                                        + _format_qa_diagnostics(qa_diag),
+                                        qa_uri,
+                                    )
+                                    self._persist_message({
+                                        "role": "meta",
+                                        "event": "visual_qa",
+                                        "target": "layout",
+                                        "layout_name": _lname,
+                                        "diagnostics": qa_diag,
+                                    })
+                                    if on_event:
+                                        on_event({
+                                            "type": "visual_qa",
+                                            "target": "layout",
+                                            "layout_name": _lname,
+                                            "diagnostics": qa_diag,
+                                            "b64_data": qa_uri,
+                                            "message": "Visually inspecting exported print layout...",
+                                        })
+                                else:
+                                    logger.warning(
+                                        f"visual QA layout capture produced no image for layout='{_lname}' pdf='{_out_pdf}'"
+                                    )
+                            elif (
+                                r_idx == len(exec_results) - 1
+                                and _turn_had_milestone_visual
+                                and name != "multi_map_layout"
+                                and _canvas_qa_count < 10
+                            ):
+                                qa_uri, qa_diag = _unpack_qa_capture(self._capture_visual_qa_canvas())
+                                if qa_uri:
+                                    _struct_warnings = self._capture_structural_audit()
+                                    if _struct_warnings:
+                                        qa_diag = {**qa_diag, "structural_warnings": _struct_warnings}
+                                    _has_def = _qa_has_defects(qa_diag)
+                                    if qa_diag.get("unchanged") and not _has_def:
+                                        _dirty_since_last_canvas_qa = False
+                                        _pending_visual_defects.clear()
+                                    else:
+                                        _canvas_qa_count += 1
+                                        _visual_checked = True
+                                        _dirty_since_last_canvas_qa = False
+                                        if _has_def:
+                                            _pending_visual_defects = _extract_qa_defect_summaries(qa_diag)
+                                        else:
+                                            _pending_visual_defects.clear()
+                                        _defect_prefix = (
+                                            "[VISUAL QA DEFECTS DETECTED — FIX BEFORE REPLYING]\n"
+                                            if _has_def else ""
+                                        )
+                                        _attach_visual_qa_to_pair(
+                                            pair,
+                                            f"\n\n{_defect_prefix}[Automatic Visual QA after '{_turn_last_visual_tool}' — "
+                                            "Inspect the live QGIS canvas above before continuing. "
+                                            "Check for partial DEM/raster coverage, occlusion, hidden layers, "
+                                            "color collisions, styling, and framing; fix any defects now.]"
+                                            + _format_qa_diagnostics(qa_diag),
+                                            qa_uri,
+                                        )
+                                        self._persist_message({
+                                            "role": "meta",
+                                            "event": "visual_qa",
+                                            "target": "canvas",
+                                            "trigger": _turn_last_visual_tool,
+                                            "diagnostics": qa_diag,
+                                        })
+                                        if on_event:
+                                            on_event({
+                                                "type": "visual_qa",
+                                                "target": "canvas",
+                                                "trigger": _turn_last_visual_tool,
+                                                "diagnostics": qa_diag,
+                                                "b64_data": qa_uri,
+                                                "message": f"Visually inspecting canvas after {_turn_last_visual_tool}...",
+                                            })
+                                else:
+                                    logger.warning(f"visual QA canvas capture produced no image after {_turn_last_visual_tool}")
                         self._messages.extend(pair)
                         # Persist BOTH the assistant tool_calls message and the tool result,
                         # so session reload keeps the correct function-call ordering.
+                        # Never persist raw base64 image payloads to session .jsonl.
+                        import json as _json
+                        _persisted_content = (
+                            _json.dumps({"image": "[omitted]", "diagnostics": _parsed_look[1]}, ensure_ascii=False)
+                            if _parsed_look is not None
+                            else result[:8000]
+                        )
                         self._persist_message(pair[0])
                         self._persist_message({
                             "role": "tool",
                             "tool_call_id": tc.get("id", ""),
                             "tool_name": name,
-                            "content": result[:8000],
+                            "content": _persisted_content,
                         })
                 self._trim_messages()
                 turn_prefix = ""  # already sent on turn 0
                 continue
 
+            if (
+                self.auto_visual_qa
+                and _pending_visual_defects
+                and not _waiting_for_defect_fix_tool
+                and _defect_fix_retries < 2
+                and _turn < self.MAX_TURNS - 2
+            ):
+                _defect_fix_retries += 1
+                _waiting_for_defect_fix_tool = True
+                _defect_bullets = "\n".join(f"- {d}" for d in _pending_visual_defects[:8])
+                with self._lock:
+                    if full_text:
+                        self._messages.append({"role": "assistant", "content": full_text})
+                    self._messages.append({
+                        "role": "user",
+                        "content": (
+                            "[UNRESOLVED VISUAL QA DEFECTS — DO NOT FINISH YET]\n"
+                            f"Visual QA detected unresolved defect(s):\n{_defect_bullets}\n"
+                            "Fix every defect above (e.g. adjust opacity/blend_mode, reorder layers, "
+                            "fix framing/coverage, remove duplicates, and re-export the PDF if one was exported) "
+                            "before replying."
+                        ),
+                    })
+                if on_event:
+                    on_event({
+                        "type": "self_correction",
+                        "tool": "visual_qa",
+                        "message": f"Visual QA found {len(_pending_visual_defects)} unresolved defect(s); fixing before finishing...",
+                    })
+                self._trim_messages()
+                turn_prefix = ""
+                continue
+
+            if (
+                self.auto_visual_qa
+                and _did_visual_mutation
+                and (not _visual_checked or _dirty_since_last_canvas_qa)
+                and not _final_canvas_qa_done
+                and _turn < self.MAX_TURNS - 2
+            ):
+                qa_uri, qa_diag = _unpack_qa_capture(self._capture_visual_qa_canvas())
+                _final_canvas_qa_done = True
+                if qa_uri:
+                    _visual_checked = True
+                    _dirty_since_last_canvas_qa = False
+                    _struct_warnings = self._capture_structural_audit()
+                    if _struct_warnings:
+                        qa_diag = {**qa_diag, "structural_warnings": _struct_warnings}
+                    _has_def = _qa_has_defects(qa_diag)
+                    if _has_def:
+                        _pending_visual_defects = _extract_qa_defect_summaries(qa_diag)
+                    else:
+                        _pending_visual_defects.clear()
+                    _defect_prefix = (
+                        "[VISUAL QA DEFECTS DETECTED — FIX BEFORE REPLYING]\n"
+                        if _has_def else ""
+                    )
+                    with self._lock:
+                        if full_text:
+                            self._messages.append({"role": "assistant", "content": full_text})
+                        self._messages.append({
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": (
+                                        f"{_defect_prefix}[Automatic Visual QA Gate] Before finishing, inspect the live QGIS map canvas above. "
+                                        "Check for half-covered study areas, unclipped raster/DEM tiles, hidden analysis/GEE layers, "
+                                        "opaque polygons hiding points/lines, bad framing, or missing labels/legend items. "
+                                        "Fix any visible defects now; otherwise briefly confirm the map looks clean and complete."
+                                        + _format_qa_diagnostics(qa_diag)
+                                    ),
+                                },
+                                {"type": "image_url", "image_url": {"url": qa_uri}},
+                            ],
+                        })
+                    if on_event:
+                        on_event({
+                            "type": "visual_qa",
+                            "target": "canvas",
+                            "diagnostics": qa_diag,
+                            "b64_data": qa_uri,
+                            "message": "Visually inspecting canvas before finalizing...",
+                        })
+                    self._trim_messages()
+                    turn_prefix = ""
+                    continue
+
             if full_text:
+                _low_ft = full_text.lower()
+                _asks_approval = any(
+                    tok in _low_ft for tok in ("approve", "\"go\"", "\"yes\"", "\"proceed\"", "please confirm")
+                )
+                _looks_like_plan = (
+                    ("plan" in _low_ft or "phase" in _low_ft)
+                    and ("1)" in full_text or "1." in full_text)
+                    and (_asks_approval or len(self._messages) <= 4)
+                )
                 with self._lock:
                     self._messages.append({"role": "assistant", "content": full_text})
                     self._persist_message({"role": "assistant", "content": full_text})
+                    if _looks_like_plan and not _did_mutate:
+                        self._active_plan = full_text[:1800]
+                    elif _did_mutate and not _asks_approval:
+                        self._active_plan = ""
                 self._trim_messages()
             if _did_mutate:
-                try:
-                    from aery_plugin.gis_guards import enforce_cartographic_layer_hygiene
-                    enforce_cartographic_layer_hygiene(iface=self.iface)
-                except Exception:
-                    pass
+                self._maybe_enforce_cartographic_hygiene()
                 self._maybe_auto_persist_memory(on_event)
             return full_text
 
-        if _did_mutate:
-            try:
-                from aery_plugin.gis_guards import enforce_cartographic_layer_hygiene
-                enforce_cartographic_layer_hygiene(iface=self.iface)
-            except Exception:
-                pass
-            self._maybe_auto_persist_memory(on_event)
-        return "Agent reached maximum turns."
+          if _did_mutate:
+              self._maybe_enforce_cartographic_hygiene()
+              self._maybe_auto_persist_memory(on_event)
+          return "Agent reached maximum turns."
+        finally:
+            with self._lock:
+                self._is_running = False
+                self._steer_queue.clear()

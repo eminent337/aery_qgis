@@ -854,6 +854,7 @@ class _PermissionCard(QFrame):
         tool_name: str,
         message: str,
         on_resolve: Callable[[str, bool, bool], None],
+        risk_level: str = "medium",
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
@@ -886,9 +887,10 @@ class _PermissionCard(QFrame):
         row = QHBoxLayout()
         row.setSpacing(5)
         self._btns: list[QPushButton] = []
+        always_label = "Allow for Session" if risk_level == "high" else "Always Allow"
         for label, approved, always, fg, bg, bdr in (
             ("Allow Once", True, False, ACCENT_FG, ACCENT, ACCENT),
-            ("Always Allow", True, True, TEXT_MAIN, "#eeeae2", BORDER),
+            (always_label, True, True, TEXT_MAIN, "#eeeae2", BORDER),
             ("Deny", False, False, ERROR, "#fee2e2", "#fca5a5"),
         ):
             btn = QPushButton(label)
@@ -2113,9 +2115,8 @@ class AeryFloatingHud(QWidget):
         self._rebuild_attach_bar()
 
         display = text or f"[Attached {len(images)} image(s)]"
-        self._append_bubble("user", display)
-
         if not _is_project_saved():
+            self._append_bubble("user", display)
             self._pending_project_prompt = (text, images)
             if self._project_guard is None:
                 guard = _ProjectGuardCard(on_ready=self._on_project_ready)
@@ -2124,6 +2125,20 @@ class AeryFloatingHud(QWidget):
             self.refresh_contextual_chips()
             return
 
+        if (
+            self._running
+            and not images
+            and text.strip()
+            and self.agent is not None
+            and hasattr(self.agent, "steer")
+            and self.agent.steer(text) is True
+        ):
+            self._append_bubble("user", f"↪ [Steer] {text}")
+            self._activity_lbl.setText("↪ steering queued for next turn...")
+            self._activity_lbl.setVisible(True)
+            return
+
+        self._append_bubble("user", display)
         self._dispatch_prompt(text, images)
 
     def _on_project_ready(self, project_path: str) -> None:
@@ -2276,6 +2291,76 @@ class AeryFloatingHud(QWidget):
         if parent is not None:
             parent.updateGeometry()
 
+    def _append_visual_qa_card(self, message: str, data_uri: str, diagnostics: Optional[dict] = None) -> None:
+        """Render a distinct bordered Visual QA card with header, optional defect badge, and thumbnail."""
+        diag = diagnostics if isinstance(diagnostics, dict) else {}
+        has_defects = bool(
+            diag.get("is_blank")
+            or diag.get("dark_opaque_raster_cover")
+            or diag.get("occluded_layers")
+            or diag.get("off_extent_layers")
+            or diag.get("out_of_scale_layers")
+            or diag.get("structural_warnings")
+            or (
+                isinstance(diag.get("furniture"), dict)
+                and (
+                    diag["furniture"].get("basemaps_in_legend")
+                    or diag["furniture"].get("overlay_overlaps")
+                    or diag["furniture"].get("missing")
+                )
+            )
+        )
+        border_col = "#dc2626" if has_defects else ACCENT
+        card = QFrame()
+        card.setMaximumWidth(CAPSULE_WIDTH - 22)
+        card.setStyleSheet(
+            f"QFrame {{ background:{BG_BUBBLE_SYSTEM}; border:1px solid {border_col}; border-radius:8px; }}"
+        )
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(6, 5, 6, 6)
+        lay.setSpacing(4)
+
+        tgt = str(diag.get("target") or ("layout" if "layout" in message.lower() else "canvas"))
+        title_txt = "👁 Visual QA — Print Layout" if tgt in ("layout", "file") else "👁 Visual QA — Map Canvas"
+        hdr = QLabel(title_txt)
+        hdr.setWordWrap(True)
+        hdr.setStyleSheet(f"border:none; background:transparent; color:{TEXT_MAIN}; font-size:10px; font-weight:700;")
+        lay.addWidget(hdr)
+
+        if has_defects:
+            reasons = []
+            if diag.get("dark_opaque_raster_cover"):
+                reasons.append(f"near-black background ({diag.get('dark_background_pct', '?')}%)")
+            if diag.get("is_blank"):
+                reasons.append("blank frame")
+            if diag.get("occluded_layers"):
+                reasons.append(f"{len(diag['occluded_layers'])} occluded")
+            if diag.get("structural_warnings"):
+                reasons.append(f"{len(diag['structural_warnings'])} warning(s)")
+            badge = QLabel("⚠ Defects: " + (", ".join(reasons) if reasons else "see diagnostics"))
+            badge.setWordWrap(True)
+            badge.setStyleSheet(
+                "border:none; background:#fee2e2; color:#991b1b; border-radius:4px; "
+                "padding:2px 5px; font-size:9px; font-weight:600;"
+            )
+            lay.addWidget(badge)
+
+        if data_uri:
+            try:
+                b64 = data_uri.split(",", 1)[1] if "," in data_uri else data_uri
+                raw = base64.b64decode(b64)
+                pix = QPixmap()
+                if pix.loadFromData(raw):
+                    img_lbl = QLabel()
+                    img_lbl.setPixmap(
+                        pix.scaledToWidth(CAPSULE_WIDTH - 40, Qt.TransformationMode.SmoothTransformation)
+                    )
+                    img_lbl.setStyleSheet("border:1px solid #cbd5e1; border-radius:4px; background:#ffffff;")
+                    lay.addWidget(img_lbl)
+            except Exception:
+                pass
+        self._insert_feed_widget(card)
+
     def _append_image_preview(self, data_uri: str) -> None:
         try:
             b64 = data_uri.split(",", 1)[1] if "," in data_uri else data_uri
@@ -2387,6 +2472,16 @@ class AeryFloatingHud(QWidget):
             b64 = ev.get("b64_data", "")
             if b64:
                 self._append_image_preview(b64)
+        elif etype == "visual_qa":
+            msg = str(ev.get("message") or "Visually inspecting map...")
+            self._set_running(True, status=f"👁 {msg}")
+            b64 = ev.get("b64_data", "")
+            if isinstance(self, AeryFloatingHud) and hasattr(self, "_feed_layout"):
+                self._append_visual_qa_card(msg, b64, ev.get("diagnostics") or {})
+            else:
+                self._append_system_note(f"👁 {msg}")
+                if b64:
+                    self._append_image_preview(b64)
         elif etype == "permission_request":
             self._activity_lbl.setText(f"Waiting for approval: {ev.get('tool_name', '')}")
             self._activity_lbl.setVisible(True)
@@ -2394,9 +2489,18 @@ class AeryFloatingHud(QWidget):
                 request_id=str(ev.get("request_id", "")),
                 tool_name=str(ev.get("tool_name", "")),
                 message=str(ev.get("message", "Allow this action?")),
+                risk_level=str(ev.get("risk_level", "medium")),
                 on_resolve=lambda rid, ap, al: self.agent.resolve_permission(rid, ap, al),
             )
             self._insert_feed_widget(card)
+        elif etype == "pre_layout_check":
+            note = str(ev.get("message") or "Pre-layout cross-check completed.")
+            if ev.get("status") == "issues_found" and ev.get("issues"):
+                preview = "; ".join(str(x)[:90] for x in list(ev["issues"])[:2])
+                note = f"{note}: {preview}"
+            self._append_system_note(note)
+        elif etype == "steer_applied":
+            self._append_system_note(f"↪ Applied steering: {str(ev.get('message', ''))[:120]}")
 
     @pyqtSlot(str)
     def _on_agent_finished(self, reply: str) -> None:

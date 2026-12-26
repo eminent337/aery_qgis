@@ -27,6 +27,17 @@ class AeryPlugin:
         self.action: Optional[QAction] = None
 
     def initGui(self) -> None:
+        try:
+            from aery_plugin.processing_hardening import restore_datum_prompt_after_crash
+            restore_datum_prompt_after_crash()
+        except Exception as exc:
+            logger.debug("v2: restore_datum_prompt_after_crash skipped: %s", exc)
+        try:
+            from aery_plugin.context_utils import install_qgis_log_watcher
+            install_qgis_log_watcher()
+        except Exception as exc:
+            logger.debug("v2: install_qgis_log_watcher skipped: %s", exc)
+
         self.executor = QGISCodeExecutor(iface=self.iface)
         self.executor.start_socket_server()
 

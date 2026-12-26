@@ -159,7 +159,11 @@ def _verify_run() -> dict[str, Any]:
             cov = layer_cover_report(lyr, root=root)
             if cov.get("hidden_by"):
                 entry["hidden_by"] = cov["hidden_by"]
-                warnings.append(f"Layer '{lyr.name()}' is hidden below '{cov['hidden_by']}'.")
+                warnings.append(
+                    f"Layer '{lyr.name()}' is covered by opaque '{cov['hidden_by']}' — "
+                    f"make '{cov['hidden_by']}' translucent (set_layer_style opacity=0.45..0.65 "
+                    "or blend_mode='multiply') or reorder; do NOT hide requested analysis/GEE/Hillshade layers."
+                )
 
         entries.append(entry)
 
@@ -170,6 +174,225 @@ def _verify_run() -> dict[str, Any]:
         "layer_count": len(entries),
         "warnings": warnings,
         "layers": entries,
+    }
+
+
+def build_pre_layout_crosscheck(
+    user_request: str = "",
+    active_plan: str = "",
+    notes: str = "",
+) -> dict[str, Any]:
+    """Project-agnostic pre-layout cross-check comparing live QGIS state, deliverables, and notes to the request/plan."""
+    import re
+    import sqlite3
+
+    from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
+
+    from aery_plugin.context_utils import (
+        _compact_style_summary,
+        compute_layer_ground_metrics,
+    )
+    from aery_plugin.executor_canvas import (
+        _detect_partial_raster_coverage,
+        _detect_stroke_color_collisions,
+    )
+    from aery_plugin.layout_engine import audit_layout_notes_numbers
+
+    proj = QgsProject.instance()
+    root = proj.layerTreeRoot()
+    all_layers = list(proj.mapLayers().values())
+    proj_file = proj.fileName() or ""
+    project_dir = os.path.dirname(os.path.abspath(proj_file)) if proj_file else ""
+
+    def _is_vis(lyr) -> bool:
+        if root is None:
+            return True
+        node = root.findLayer(lyr.id())
+        return node is None or bool(node.isVisible())
+
+    vis_layers = [l for l in all_layers if l is not None and l.isValid() and _is_vis(l)]
+    vr = _verify_run()
+
+    issues: list[str] = []
+    seen_issues: set[str] = set()
+
+    def _add_issue(msg: str) -> None:
+        clean = str(msg or "").strip()
+        if clean and clean not in seen_issues and len(issues) < 12:
+            seen_issues.add(clean)
+            issues.append(clean)
+
+    # 1) Universal live layer inventory (visible + hidden)
+    visible_layers_info: list[dict[str, Any]] = []
+    hidden_layers_info: list[dict[str, Any]] = []
+    verified_metrics: list[dict[str, Any]] = []
+    vis_vec_crs: set[str] = set()
+    any_vis_vec_labeled = False
+
+    for lyr in all_layers:
+        if lyr is None or not lyr.isValid():
+            continue
+        is_v = _is_vis(lyr)
+        crs_auth = lyr.crs().authid() if lyr.crs() is not None and lyr.crs().isValid() else ""
+        try:
+            op = round(float(lyr.opacity()), 2)
+        except Exception:
+            op = 1.0
+        entry: dict[str, Any] = {
+            "name": lyr.name(),
+            "crs": crs_auth,
+            "opacity": op,
+            "style": _compact_style_summary(lyr),
+        }
+        if isinstance(lyr, QgsVectorLayer):
+            gname = lyr.geometryType().name if hasattr(lyr.geometryType(), "name") else str(lyr.geometryType())
+            entry["kind"] = f"vector/{gname}"
+            entry["feature_count"] = int(lyr.featureCount())
+            try:
+                lbl_on = bool(lyr.labelsEnabled())
+            except Exception:
+                lbl_on = False
+            entry["labels_enabled"] = lbl_on
+            if is_v:
+                if crs_auth:
+                    vis_vec_crs.add(crs_auth.upper())
+                if lbl_on:
+                    any_vis_vec_labeled = True
+                gm = compute_layer_ground_metrics(lyr)
+                if gm:
+                    gm["labels_enabled"] = lbl_on
+                    if "area_km2" in gm:
+                        entry["area_km2"] = gm["area_km2"]
+                    if "length_km" in gm:
+                        entry["length_km"] = gm["length_km"]
+                    verified_metrics.append(gm)
+        elif isinstance(lyr, QgsRasterLayer):
+            entry["kind"] = "raster"
+        else:
+            entry["kind"] = "layer"
+
+        if is_v:
+            visible_layers_info.append(entry)
+        else:
+            hidden_layers_info.append(entry)
+
+    # 2) Universal GIS defect checks (work on any GIS domain)
+    for entry in vr.get("layers") or []:
+        if entry.get("visible") and entry.get("kind") == "vector" and entry.get("features") == 0:
+            _add_issue(f"Visible layer '{entry.get('name')}' has 0 features.")
+        if entry.get("visible") and entry.get("all_nodata"):
+            _add_issue(f"Visible raster '{entry.get('name')}' contains only NoData pixels.")
+
+    for w in vr.get("warnings") or []:
+        _add_issue(w)
+
+    vis_name_counts: dict[str, tuple[str, int]] = {}
+    for vl in vis_layers:
+        vname = str(vl.name() or "").strip()
+        if not vname:
+            continue
+        key = vname.lower()
+        if key in vis_name_counts:
+            orig, cnt = vis_name_counts[key]
+            vis_name_counts[key] = (orig, cnt + 1)
+        else:
+            vis_name_counts[key] = (vname, 1)
+    for orig_name, cnt in vis_name_counts.values():
+        if cnt >= 2:
+            _add_issue(
+                f"Duplicate visible layer '{orig_name}' ({cnt} copies loaded) — "
+                "remove the stale/duplicate copy so the legend and map render cleanly."
+            )
+
+    try:
+        for hit in _detect_partial_raster_coverage(vis_layers, proj.crs()):
+            _add_issue(hit.get("warning", ""))
+    except Exception:
+        pass
+
+    try:
+        for cw in _detect_stroke_color_collisions(vis_layers):
+            _add_issue(cw)
+    except Exception:
+        pass
+
+    if str(notes or "").strip():
+        try:
+            for nw in audit_layout_notes_numbers(notes, vis_layers):
+                _add_issue(nw)
+        except Exception:
+            pass
+
+    # 3) Dynamic checks parsed directly from the user request & active plan (zero hardcoding)
+    req_text = f"{user_request or ''}\n{active_plan or ''}"
+    req_low = req_text.lower()
+
+    deliverables_checked: list[dict[str, Any]] = []
+    if project_dir and req_text.strip():
+        file_refs = re.findall(
+            r"\b([A-Za-z0-9_.-]+\.(?:gpkg|model3|csv|geojson|html|tif|tiff|zip))\b",
+            req_text,
+            flags=re.IGNORECASE,
+        )
+        dir_refs = re.findall(
+            r"\b([A-Za-z0-9_-]+(?:webmap|map_web|outputs?)/)",
+            req_text,
+            flags=re.IGNORECASE,
+        )
+        seen_refs: set[str] = set()
+        for ref in file_refs + dir_refs:
+            key = ref.lower()
+            if key in seen_refs:
+                continue
+            seen_refs.add(key)
+            cand_root = os.path.join(project_dir, ref.rstrip("/"))
+            cand_out = os.path.join(project_dir, "outputs", ref.rstrip("/"))
+            found = cand_root if os.path.exists(cand_root) else (cand_out if os.path.exists(cand_out) else "")
+            d_entry: dict[str, Any] = {"target": ref, "exists": bool(found)}
+            if found and ref.lower().endswith(".gpkg") and os.path.isfile(found):
+                tables: list[dict[str, Any]] = []
+                try:
+                    con = sqlite3.connect(f"file:{found}?mode=ro", uri=True)
+                    cur = con.cursor()
+                    for (tname,) in cur.execute("SELECT table_name FROM gpkg_contents").fetchall():
+                        try:
+                            cnt = int(cur.execute(f'SELECT COUNT(*) FROM "{tname}"').fetchone()[0])
+                        except Exception:
+                            cnt = -1
+                        tables.append({"name": tname, "features": cnt})
+                    con.close()
+                except Exception:
+                    pass
+                d_entry["tables"] = tables
+            elif not found:
+                _add_issue(f"Requested deliverable '{ref}' does not exist yet in '{project_dir}'.")
+            deliverables_checked.append(d_entry)
+            if len(deliverables_checked) >= 10:
+                break
+
+    if req_text.strip() and visible_layers_info:
+        epsg_hits = sorted({m.upper() for m in re.findall(r"\bEPSG:\d{4,6}\b", req_text, flags=re.IGNORECASE)})
+        target_proj_crs = [c for c in epsg_hits if c not in ("EPSG:4326", "EPSG:3857")]
+        if target_proj_crs and vis_vec_crs:
+            for code in target_proj_crs:
+                if code not in vis_vec_crs:
+                    _add_issue(
+                        f"Requested metric/projected CRS '{code}' is not used by any visible vector layer "
+                        f"(current visible vector CRSs: {sorted(vis_vec_crs)})."
+                    )
+
+        if "label" in req_low and any(e.get("kind", "").startswith("vector/") for e in visible_layers_info):
+            if not any_vis_vec_labeled:
+                _add_issue("Labels were requested, but no visible vector layer currently has labels enabled.")
+
+    return {
+        "status": "issues_found" if issues else "ready",
+        "issues": issues,
+        "visible_layers": visible_layers_info[:15],
+        "hidden_layers": hidden_layers_info[:15],
+        "deliverables": deliverables_checked[:10],
+        "verified_metrics": verified_metrics[:12],
+        "warnings": list(vr.get("warnings") or [])[:8],
     }
 
 
@@ -213,7 +436,20 @@ def _diagnose() -> dict[str, Any]:
     return {"layer_count": len(report), "layers": report}
 
 
+def _is_on_gui_thread() -> bool:
+    try:
+        from PyQt6.QtCore import QCoreApplication, QThread
+        app = QCoreApplication.instance()
+        if app is not None:
+            return QThread.currentThread() == app.thread()
+    except Exception:
+        pass
+    return True
+
+
 def _make_layers_permanent(output_gpkg: str = "", layer_names: Optional[list[str]] = None) -> dict[str, Any]:
+    if not _is_on_gui_thread():
+        return {"success": False, "count": 0, "error": "_make_layers_permanent must run on the QGIS main thread."}
     from qgis.core import QgsProject, QgsVectorLayer
 
     proj = QgsProject.instance()
@@ -270,6 +506,8 @@ def _make_layers_permanent(output_gpkg: str = "", layer_names: Optional[list[str
 
 
 def _checkpoint_save(label: str = "") -> dict[str, Any]:
+    if not _is_on_gui_thread():
+        return {"success": False, "error": "_checkpoint_save must run on the QGIS main thread."}
     from qgis.core import QgsProject, QgsVectorLayer
 
     proj = QgsProject.instance()

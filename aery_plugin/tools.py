@@ -345,7 +345,7 @@ class ToolRegistry:
     def _register_core_tools(self) -> None:
         self.register({
             "name": "run_qgis_code",
-            "description": "Execute Python code inside QGIS. Full access to qgis.core, processing, iface, PyQt6. processing.run(..., {'OUTPUT': 'memory:...'}) returns live QgsMapLayer objects. Use QgsWkbTypes (not QWKB). Store result in `result` variable.",
+            "description": "Execute custom PyQGIS/Python code inside QGIS (only when no dedicated tool fits — use export_layer for GPKG/GeoJSON exports, set_layer_style for styling/marker_size/labels, and multi_map_layout for PDFs). Full access to qgis.core (all Qgs* pre-imported), processing, iface, PyQt6. Store output in `result`.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -595,6 +595,10 @@ class ToolRegistry:
                     "opacity": {"type": "number"},
                     "blend_mode": {"type": "string", "enum": ["normal", "multiply", "overlay", "screen"], "default": ""},
                     "label_field": {"type": "string", "default": ""},
+                    "marker_size": {
+                        "type": "number",
+                        "description": "Point marker size in mm (works with mode='keep' to resize existing single/categorized/graduated points).",
+                    },
                 },
                 "required": ["layer_name"],
             },
@@ -716,12 +720,36 @@ class ToolRegistry:
                 line = line.replace("from qgs.", "from qgis.", 1)
             elif line.lstrip().startswith("import qgs."):
                 line = line.replace("import qgs.", "import qgis.", 1)
+            if stripped == "from qgis import processing":
+                indent = line[: len(line) - len(line.lstrip())]
+                line = f"{indent}import processing"
             if ".setBlendMode(" in line and "Qgis.BlendMode." in line:
                 line = _blend_re.sub(r".setBlendMode(QgsPainting.getCompositionMode(\1))", line)
             lines.append(line)
         text = "\n".join(lines)
         if _qwkb_re.search(text):
             text = _qwkb_re.sub("QgsWkbTypes", text)
+        text = _re.sub(
+            r"\bActionOnExistingFile\.CreateOrAppend(?:Layer)?\b",
+            "ActionOnExistingFile.CreateOrOverwriteLayer",
+            text,
+        )
+        text = _re.sub(
+            r"\bQgsColorRampShader\.ColorrampItem\b",
+            "QgsColorRampShader.ColorRampItem",
+            text,
+        )
+        text = _re.sub(
+            r"\bOrderedPositionAroundPoint\b",
+            "OrderedPositionsAroundPoint",
+            text,
+        )
+        text = _re.sub(
+            r"\bQgsVectorLayerLabeling\b",
+            "QgsVectorLayerSimpleLabeling",
+            text,
+        )
+        text = _re.sub(r"\bQgsColor\(", "QColor(", text)
 
         try:
             tree = _ast.parse(text)
@@ -948,11 +976,6 @@ result = f"Georeferenced successfully: '{{res.get('output_path')}}' ({{res.get('
         layout_name = str(p.get("layout_name") or "").strip()
         file_path = str(p.get("file_path") or "").strip()
         crop = p.get("crop")
-        if target == "canvas" and not layout_name and not file_path and not crop:
-            result = await asyncio.to_thread(self.executor.execute, "__capture_canvas__", 30)
-            if result.get("success"):
-                return result["result"]
-            raise RuntimeError(result.get("error", "Canvas capture failed"))
         code = (
             "import json\n"
             "from aery_plugin.layout_engine import render_look\n"
@@ -960,7 +983,15 @@ result = f"Georeferenced successfully: '{{res.get('output_path')}}' ({{res.get('
             f"file_path={repr(file_path)}, crop={repr(crop)})\n"
             "result = json.dumps(_res)\n"
         )
-        return await self._execute_qgis_code({"code": code})
+        try:
+            return await self._execute_qgis_code({"code": code})
+        except Exception as exc:
+            if target == "canvas" and not layout_name and not file_path and not crop:
+                logger.debug("capture_canvas: render_look failed (%s); falling back to __capture_canvas__", exc)
+                result = await asyncio.to_thread(self.executor.execute, "__capture_canvas__", 30)
+                if result.get("success"):
+                    return result["result"]
+            raise
 
     async def _execute_zoom_to_layer(self, params: dict) -> str:
         layer_name = params["layer_name"]
@@ -1199,7 +1230,7 @@ result = "Visibility toggled"
 
     async def _execute_set_layer_style(self, params: dict) -> str:
         payload = dict(params or {})
-        _keep_triggers = ("opacity", "blend_mode", "label_field")
+        _keep_triggers = ("opacity", "blend_mode", "label_field", "marker_size")
         _rebuild_keys = (
             "colormap", "min_val", "max_val", "discrete", "band",
             "color", "outline_only", "outline_color", "outline_width",
@@ -1222,8 +1253,13 @@ result = "Visibility toggled"
     async def _execute_export_layer(self, params: dict) -> str:
         layer_name, output_path = params["layer_name"], params["output_path"]
         driver = params.get("driver", "GeoPackage")
-        append = bool(params.get("append", False))
         table_name = str(params.get("table_name") or "").strip()
+        # Preserve existing GeoPackage tables when exporting named tables unless caller
+        # explicitly asks to overwrite the whole file (append=False).
+        if "append" in params and params["append"] is not None:
+            append = bool(params["append"])
+        else:
+            append = bool(table_name)
         code = f"""
 import os
 from qgis.core import QgsProject, QgsVectorFileWriter, QgsVectorLayer
@@ -1252,11 +1288,24 @@ opts.driverName = _ogr_driver
 opts.fileEncoding = "UTF-8"
 _tbl_name = str({repr(table_name)} or layer.name()).strip()
 opts.layerName = _tbl_name
+if _ogr_driver == "GPKG" and os.path.isfile(out_path) and os.path.getsize(out_path) == 0:
+    try:
+        os.remove(out_path)
+    except OSError:
+        pass
 if _ogr_driver == "GPKG" and {repr(append)} and os.path.isfile(out_path):
     opts.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteLayer
 else:
     opts.actionOnExistingFile = QgsVectorFileWriter.ActionOnExistingFile.CreateOrOverwriteFile
 if _ogr_driver == "GPKG":
+    _src_path = str(layer.source() or "").split("|", 1)[0].strip()
+    if (
+        _src_path
+        and not _src_path.lower().startswith(("/vsi", "http://", "https://", "memory:"))
+        and os.path.realpath(_src_path) == os.path.realpath(out_path)
+    ):
+        from qgis.core import QgsFeatureRequest
+        layer = layer.materialize(QgsFeatureRequest())
     # Drop any pre-existing 'fid' column so OGR/SQLite assigns fresh unique primary keys
     # (avoids UNIQUE constraint failed after native:multiparttosingleparts).
     _keep_idx = [i for i, f in enumerate(layer.fields()) if f.name().lower() != "fid"]
@@ -1275,12 +1324,23 @@ result = f"Exported to {{new_file or out_path}} (layer='{{_tbl_name}}')"
         layer_name = params["layer_name"]
         code = f"""
 from qgis.core import QgsProject
-layer = next((l for l in QgsProject.instance().mapLayers().values() if l.name() == {repr(layer_name)} or l.id() == {repr(layer_name)}), None)
+_target = {repr(str(layer_name or "").strip())}
+_proj = QgsProject.instance()
+_layers = list(_proj.mapLayers().values())
+layer = next((l for l in _layers if l.id() == _target), None)
 if layer is None:
-    raise ValueError("Layer not found.")
-QgsProject.instance().removeMapLayer(layer.id())
-iface.mapCanvas().refresh()
-result = "Layer removed"
+    layer = next((l for l in _layers if l.name() == _target), None)
+if layer is None:
+    _tl = _target.lower()
+    layer = next((l for l in _layers if l.name().lower() == _tl), None)
+if layer is None:
+    raise ValueError(f"Layer not found: {{_target}}")
+_removed_name = layer.name()
+_removed_source = str(layer.source() or "")
+_proj.removeMapLayer(layer.id())
+if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
+    iface.mapCanvas().refresh()
+result = f"Removed layer '{{_removed_name}}' from project (source file on disk untouched: {{_removed_source}})."
 """
         return await self._execute_qgis_code({"code": code})
 
@@ -1408,7 +1468,11 @@ try:
             _hidden_notes.append(f"{{_cl.name()}} (below {{_rep['hidden_by']}})")
 except Exception:
     pass
-_hidden_suffix = f" | Hidden layers: {{', '.join(_hidden_notes)}}" if _hidden_notes else ""
+_hidden_suffix = (
+    f" | Overlapping opaque layers: {{', '.join(_hidden_notes)}} — fix with "
+    "set_layer_style(opacity=0.45..0.65 or blend_mode='multiply'), do NOT turn off "
+    "requested analysis/GEE/Hillshade layers."
+) if _hidden_notes else ""
 result = f"Layer order (top -> bottom): {{final_names}}{{_inverted_note}}{{_hidden_suffix}}"
 """
         return await self._execute_qgis_code({"code": code})
@@ -1539,11 +1603,26 @@ if _is_gdal_raster_out:
         _slug = re.sub(r'[^a-zA-Z0-9_-]+', '_', _alg_id.split(':')[-1]).strip('_') or 'gdal_out'
         resolved['OUTPUT'] = os.path.join(_out_dir, f"{{_slug}}_{{int(time.time() * 1000)}}.tif")
 
-res = processing.run(_alg_id, resolved)
+_nodata_notes = []
+try:
+    from aery_plugin.processing_hardening import ensure_raster_nodata_sentinel
+    resolved, _nodata_notes = ensure_raster_nodata_sentinel(_alg_id, resolved)
+except Exception:
+    _nodata_notes = []
+
+from contextlib import nullcontext as _nullcontext
+try:
+    from aery_plugin.processing_hardening import skip_invalid_geometries as _skip_inv
+except Exception:
+    _skip_inv = _nullcontext
+
+with _skip_inv():
+    res = processing.run(_alg_id, resolved)
 _alg_low = _alg_id.lower()
 _inp_obj = resolved.get('INPUT')
 _hs_src_name = _inp_obj.name() if hasattr(_inp_obj, 'name') and callable(_inp_obj.name) else str(_inp_obj or '')
 _added_rasters = []
+_added_vectors = []
 out = {{}}
 for k, v in res.items():
     if hasattr(v, 'id'):
@@ -1555,6 +1634,8 @@ for k, v in res.items():
                     QgsProject.instance().addMapLayer(v)
                 if isinstance(v, QgsRasterLayer):
                     _added_rasters.append(v)
+                elif isinstance(v, QgsVectorLayer):
+                    _added_vectors.append(v)
         except Exception:
             pass
         out[k] = v.id()
@@ -1593,10 +1674,27 @@ _post_checks = None
 try:
     import json as _json
     from aery_plugin.gis_guards import verify_processing_postconditions
+    from aery_plugin.context_utils import compute_layer_ground_metrics
     _post_checks = verify_processing_postconditions(_alg_id, resolved, res)
     if _auto_outlined:
         _post_checks = dict(_post_checks or {{}})
         _post_checks['auto_outlined_polygons'] = _auto_outlined
+    if _nodata_notes:
+        _post_checks = dict(_post_checks or {{}})
+        _post_checks['nodata_guard_notes'] = _nodata_notes
+    _v_metrics = []
+    for _vl_out in _added_vectors[:4]:
+        _gm = compute_layer_ground_metrics(_vl_out)
+        if _gm.get('area_km2', 0.0) > 0.0 or _gm.get('length_km', 0.0) > 0.0:
+            _v_metrics.append(_gm)
+    if _v_metrics:
+        _post_checks = dict(_post_checks or {{}})
+        _post_checks['layer_metrics'] = _v_metrics
+    if isinstance(_post_checks, dict):
+        _fi = _post_checks.get('features_in')
+        _fo = _post_checks.get('features_out')
+        if ((_fi is not None and _fi > 0 and _fo == 0) or _post_checks.get('invalid_geometries')):
+            _post_checks['status'] = 'ambiguous'
 except Exception:
     _post_checks = None
 try:

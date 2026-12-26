@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -181,25 +182,88 @@ def open_external_url(url: str) -> bool:
     return False
 
 
-def open_file_externally(path: str) -> bool:
-    """Open a local file (PDF, HTML, DOCX, PNG, etc.) in the default desktop app."""
-    clean = os.path.expanduser(str(path or "").strip())
-    if not clean:
+def _linux_desktop_handler_works(mime_type: str) -> bool:
+    """Return True if xdg-mime's default .desktop handler exists and its binary is installed."""
+    try:
+        res = subprocess.run(
+            ["xdg-mime", "query", "default", mime_type],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+        desktop_name = (res.stdout or "").strip()
+        if not desktop_name:
+            return False
+        search_dirs = (
+            os.path.expanduser("~/.local/share/applications"),
+            "/usr/local/share/applications",
+            "/usr/share/applications",
+        )
+        desktop_path = next(
+            (os.path.join(d, desktop_name) for d in search_dirs if os.path.isfile(os.path.join(d, desktop_name))),
+            "",
+        )
+        if not desktop_path:
+            return False
+        with open(desktop_path, "r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if line.startswith("Exec="):
+                    cmd = line.split("=", 1)[1].strip().split()[0].strip('"')
+                    return bool(shutil.which(cmd) or (os.path.isabs(cmd) and os.access(cmd, os.X_OK)))
+    except Exception:
         return False
+    return False
+
+
+def open_file_externally(path: str) -> bool:
+    """Open a local file (PDF, HTML, DOCX, PNG, etc.) in a working desktop app."""
+    clean = os.path.abspath(os.path.expanduser(str(path or "").strip()))
+    if not clean or not os.path.exists(clean):
+        logger.warning("hud_widgets: open_file_externally target missing: %s", clean)
+        return False
+    if sys.platform.startswith("linux"):
+        lower = clean.lower()
+        if lower.endswith(".pdf") and not _linux_desktop_handler_works("application/pdf"):
+            for candidate in (
+                "evince", "okular", "zathura", "qpdfview", "mupdf", "atril",
+                "xreader", "chromium", "google-chrome", "brave", "firefox", "libreoffice",
+            ):
+                exe = shutil.which(candidate)
+                if exe:
+                    try:
+                        args = [exe, "--draw", clean] if candidate == "libreoffice" else [exe, clean]
+                        subprocess.Popen(
+                            args,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                        )
+                        return True
+                    except Exception:
+                        continue
+        if shutil.which("xdg-open"):
+            try:
+                subprocess.Popen(
+                    ["xdg-open", clean],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return True
+            except Exception:
+                pass
+        try:
+            return bool(QDesktopServices.openUrl(QUrl.fromLocalFile(clean)))
+        except Exception:
+            return False
     try:
         if QDesktopServices.openUrl(QUrl.fromLocalFile(clean)):
             return True
     except Exception:
         pass
-    if sys.platform.startswith("linux"):
+    if sys.platform == "darwin":
         try:
-            subprocess.Popen(["xdg-open", clean], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return True
-        except Exception:
-            pass
-    elif sys.platform == "darwin":
-        try:
-            subprocess.Popen(["open", clean], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(["open", clean], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             return True
         except Exception:
             pass
@@ -213,9 +277,10 @@ def open_file_externally(path: str) -> bool:
 
 
 def reveal_in_folder(path: str) -> bool:
-    """Open the file manager and highlight ``path`` (falling back to parent dir)."""
+    """Open the file manager on the current workspace and highlight ``path``."""
     clean = os.path.abspath(os.path.expanduser(str(path or "").strip()))
-    if not clean:
+    if not clean or not os.path.exists(clean):
+        logger.warning("hud_widgets: reveal_in_folder target missing: %s", clean)
         return False
     parent = clean if os.path.isdir(clean) else os.path.dirname(clean)
 
@@ -231,11 +296,30 @@ def reveal_in_folder(path: str) -> bool:
     elif sys.platform == "darwin":
         try:
             args = ["open", "-R", clean] if os.path.isfile(clean) else ["open", parent]
-            subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
             return True
         except Exception:
             pass
     elif sys.platform.startswith("linux"):
+        # Prefer opening a NEW Nautilus window on the active workspace (ShowItems over D-Bus
+        # silently selects the file inside an existing window that may sit on another workspace).
+        nautilus = shutil.which("nautilus")
+        if nautilus:
+            try:
+                args = (
+                    [nautilus, "--new-window", "--select", clean]
+                    if os.path.isfile(clean)
+                    else [nautilus, "--new-window", parent]
+                )
+                subprocess.Popen(
+                    args,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return True
+            except Exception:
+                pass
         if os.path.isfile(clean):
             try:
                 uri = QUrl.fromLocalFile(clean).toString()
@@ -551,7 +635,7 @@ class FileOutputRow(QFrame):
 # ── Print Layout / Map View Quick Row ──────────────────────────────────────
 
 class LayoutViewRow(QFrame):
-    """Action row for jumping directly between the QGIS Map View and a Print Layout."""
+    """Action row for opening a generated QGIS Print Layout in the Layout Designer."""
 
     def __init__(self, layout_name: str, iface=None, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -560,6 +644,7 @@ class LayoutViewRow(QFrame):
         self.setObjectName("AeryLayoutViewRow")
         self.setMinimumWidth(0)
         self.setFixedHeight(30)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setStyleSheet(
             f"#AeryLayoutViewRow {{ background:{BG_CARD}; border:1px solid {BORDER}; border-radius:7px; }}"
             f"#AeryLayoutViewRow:hover {{ border-color:{BORDER_STRONG}; }}"
@@ -569,13 +654,15 @@ class LayoutViewRow(QFrame):
         lay.setSpacing(5)
 
         icon_lbl = QLabel("▤")
+        icon_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         icon_lbl.setStyleSheet(
             f"color:{ACCENT}; font-size:11px; background:transparent; border:none;"
         )
         lay.addWidget(icon_lbl, 0)
 
         lbl = QLabel(self.layout_name)
-        lbl.setToolTip(f"Print layout: {self.layout_name}")
+        lbl.setToolTip(f"Open print layout: {self.layout_name}")
+        lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         lbl.setMinimumWidth(36)
         lbl.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         lbl.setStyleSheet(
@@ -584,29 +671,24 @@ class LayoutViewRow(QFrame):
         )
         lay.addWidget(lbl, 1)
 
-        map_btn = QPushButton("Map view")
-        map_btn.setObjectName("AeryMapViewBtn")
-        map_btn.setFixedHeight(20)
-        map_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        map_btn.setStyleSheet(
-            f"QPushButton {{ background:{BG_INPUT}; color:{TEXT_DIM}; border:1px solid {BORDER}; "
-            f"border-radius:4px; padding:1px 5px; font-family:{FONT_SANS}; font-size:8.5px; font-weight:600; }}"
-            f"QPushButton:hover {{ background:{BG_HOVER}; color:{ACCENT}; border-color:{BORDER_STRONG}; }}"
-        )
-        map_btn.clicked.connect(lambda _c=False: focus_map_view("", self.iface))
-        lay.addWidget(map_btn, 0)
-
         layout_btn = QPushButton("Print layout")
         layout_btn.setObjectName("AeryPrintLayoutBtn")
         layout_btn.setFixedHeight(20)
         layout_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         layout_btn.setStyleSheet(
             f"QPushButton {{ background:{ACCENT_SOFT}; color:{ACCENT}; border:1px solid {BORDER_STRONG}; "
-            f"border-radius:4px; padding:1px 5px; font-family:{FONT_SANS}; font-size:8.5px; font-weight:700; }}"
+            f"border-radius:4px; padding:1px 7px; font-family:{FONT_SANS}; font-size:8.5px; font-weight:700; }}"
             f"QPushButton:hover {{ background:{ACCENT}; color:#ffffff; border-color:{ACCENT}; }}"
         )
         layout_btn.clicked.connect(lambda _c=False: open_print_layout(self.layout_name, self.iface))
         lay.addWidget(layout_btn, 0)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
+            open_print_layout(self.layout_name, self.iface)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 # ── Layer Chips Strip ──────────────────────────────────────────────────────

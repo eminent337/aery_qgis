@@ -156,6 +156,33 @@ def describe_qgis_code_risk(code: str) -> str:
     return "Execute Python code in QGIS"
 
 
+def _is_remove_layer_added_this_run(params: dict, permissions: Any) -> bool:
+    """TerraLab parity: auto-allow removing layers created during the current run if unmodified."""
+    if permissions is None or not hasattr(permissions, "is_layer_added_this_run"):
+        return False
+    target = str((params or {}).get("layer_name") or "").strip()
+    if not target:
+        return False
+    try:
+        from qgis.core import QgsProject, QgsVectorLayer
+
+        all_layers = list(QgsProject.instance().mapLayers().values())
+        matched = [lyr for lyr in all_layers if lyr.id() == target]
+        if not matched:
+            matched = [lyr for lyr in all_layers if lyr.name() == target]
+        if not matched:
+            tl = target.lower()
+            matched = [lyr for lyr in all_layers if lyr.name().lower() == tl]
+        if not matched:
+            return False
+        for lyr in matched:
+            if isinstance(lyr, QgsVectorLayer) and lyr.isEditable() and lyr.isModified():
+                return False
+        return all(permissions.is_layer_added_this_run(lyr.id()) for lyr in matched)
+    except Exception:
+        return False
+
+
 def evaluate_tool_permission(
     tool_name: str,
     params: dict,
@@ -203,6 +230,20 @@ def evaluate_tool_permission(
         if permissions.consume_tool_approval(tool_name):
             return {"behavior": "allow"}
 
+    # TerraLab parity: removing a layer created during the current run with no
+    # unsaved edits is allowed without prompting the user.
+    if tool_name == "remove_layer" and _is_remove_layer_added_this_run(params, permissions):
+        return {"behavior": "allow"}
+
+    # Session-scoped approval for a destructive tool (granted via "Allow for Session").
+    if (
+        tool_name in ALWAYS_DESTRUCTIVE_TOOLS
+        and permissions is not None
+        and hasattr(permissions, "is_destructive_tool_session_allowed")
+        and permissions.is_destructive_tool_session_allowed(tool_name)
+    ):
+        return {"behavior": "allow"}
+
     # acceptEdits auto-approves safe edits but never destructive tools or code.
     if mode == "acceptEdits":
         destructive_code = (
@@ -211,19 +252,21 @@ def evaluate_tool_permission(
         if tool_name not in ALWAYS_DESTRUCTIVE_TOOLS and not destructive_code:
             return {"behavior": "allow"}
 
-    # Persistent Always Allow granted for this specific tool. For
-    # run_qgis_code, only host shell execution still re-prompts so normal
-    # QGIS code (including layer edits/removals) runs without friction.
+    # Persistent Always Allow granted for this specific tool. Never bypass
+    # ALWAYS_DESTRUCTIVE_TOOLS or any HIGH_RISK_CATEGORIES in run_qgis_code
+    # (destructive_project_change, filesystem_delete, shell_execution).
     if (
         permissions is not None
         and hasattr(permissions, "is_tool_always_allowed")
         and permissions.is_tool_always_allowed(tool_name)
     ):
         if tool_name != "run_qgis_code":
-            return {"behavior": "allow"}
-        risks = classify_code_risks(code or "")
-        if not any(r.get("category") == "shell_execution" for r in risks):
-            return {"behavior": "allow"}
+            if tool_name not in ALWAYS_DESTRUCTIVE_TOOLS:
+                return {"behavior": "allow"}
+        else:
+            risks = classify_code_risks(code or "")
+            if not any(r.get("category") in HIGH_RISK_CATEGORIES for r in risks):
+                return {"behavior": "allow"}
 
     if tool_name == "run_qgis_code":
         risks = classify_code_risks(code or "")
@@ -236,6 +279,13 @@ def evaluate_tool_permission(
                 "description": "Execute Python code in QGIS (first use this session)",
                 "risk_level": "medium",
             }
+        cats = [r["category"] for r in risks if isinstance(r, dict) and r.get("category")]
+        if (
+            permissions is not None
+            and hasattr(permissions, "is_risk_session_allowed")
+            and permissions.is_risk_session_allowed("run_qgis_code", cats)
+        ):
+            return {"behavior": "allow"}
         risk_level = (
             "high"
             if any(r["category"] in HIGH_RISK_CATEGORIES for r in risks)
@@ -246,13 +296,21 @@ def evaluate_tool_permission(
             "tool_name": tool_name,
             "description": describe_qgis_code_risk(code or ""),
             "risk_level": risk_level,
+            "risk_categories": cats,
+            "risks": risks,
         }
 
     if tool_name in ALWAYS_DESTRUCTIVE_TOOLS:
+        desc = (
+            f"Remove existing project layer '{params.get('layer_name', '')}' (does not delete file on disk)"
+            if tool_name == "remove_layer"
+            else f"Run {tool_name}"
+        )
         return {
             "behavior": "ask",
             "tool_name": tool_name,
-            "description": f"Run {tool_name}",
+            "description": desc,
             "risk_level": "high",
+            "risk_categories": ["destructive_tool"],
         }
     return {"behavior": "allow"}

@@ -499,19 +499,23 @@ def get_city_bbox(city_name: str) -> Optional[list[float]]:
 # ── STAC & Planetary Data Search Tools ───────────────────────────────────────
 # Adapted from GeoAI STACTools & download utilities (geoai/agents/stac_tools.py)
 
-def sign_planetary_computer_url(url: str, timeout: int = 10) -> str:
+def sign_planetary_computer_url(url: str, timeout: int = 10, force: bool = False) -> str:
     """Sign an unsigned Microsoft Planetary Computer Azure Blob URL via free SAS API.
 
-    Fails open (returns the original ``url``) if the URL is not an unsigned Azure
-    Blob URL or if signing fails due to network/HTTP issues.
+    When ``force=True``, strips any existing query string (e.g. expired or
+    LLM-corrupted SAS token) and requests a fresh signature.
+    Fails open (returns the original ``url``) if the URL is not an Azure Blob
+    URL or if signing fails due to network/HTTP issues.
     """
     if not isinstance(url, str):
         return url
     s = url.strip()
     if not s.startswith(("http://", "https://")) or ".blob.core.windows.net" not in s:
         return url
+    if force and "?" in s:
+        s = s.split("?", 1)[0]
     low = s.lower()
-    if "sig=" in low or "se=" in low:
+    if not force and ("sig=" in low or "se=" in low):
         return s
     try:
         import json
@@ -725,38 +729,72 @@ def search_stac(
         )[:want]
 
         items = []
+        mosaic_urls: list[str] = []
+        aoi_area = 0.0
+        if bbox and len(bbox) == 4:
+            bw, bs, be, bn = (float(v) for v in bbox)
+            aoi_area = max(0.0, (be - bw) * (bn - bs))
         for feature, cc, covers_center in ranked:
             assets = {}
+            primary_href = ""
             for k, v in feature.get("assets", {}).items():
-                href = v.get("href")
-                if (
-                    pc_token
-                    and isinstance(href, str)
-                    and ".blob.core.windows.net" in href
-                    and "sig=" not in href.lower()
-                ):
-                    sep = "&" if "?" in href else "?"
-                    href = f"{href}{sep}{pc_token}"
+                raw_href = v.get("href")
+                href = raw_href
+                unsigned_href = raw_href
+                if isinstance(raw_href, str) and ".blob.core.windows.net" in raw_href:
+                    unsigned_href = raw_href.split("?", 1)[0]
+                    if pc_token and "sig=" not in raw_href.lower():
+                        sep = "&" if "?" in raw_href else "?"
+                        href = f"{raw_href}{sep}{pc_token}"
+                atype = str(v.get("type", "") or "")
                 assets[k] = {
                     "href": href,
                     "title": v.get("title", k),
-                    "type": v.get("type", ""),
+                    "type": atype,
                 }
-            items.append({
+                if not primary_href and isinstance(unsigned_href, str) and unsigned_href:
+                    if k == "data" or ("tiff" in atype.lower() and k != "rendered_preview"):
+                        primary_href = unsigned_href
+            fb = feature.get("bbox")
+            aoi_cov_pct = None
+            if aoi_area > 0.0 and isinstance(fb, (list, tuple)) and len(fb) >= 4:
+                fw, fs, fe, fn = float(fb[0]), float(fb[1]), float(fb[2]), float(fb[3])
+                iw = max(0.0, min(be, fe) - max(bw, fw))
+                ih = max(0.0, min(bn, fn) - max(bs, fs))
+                aoi_cov_pct = round(min(100.0, max(0.0, 100.0 * (iw * ih) / aoi_area)), 1)
+                if aoi_cov_pct > 0.0 and primary_href and primary_href not in mosaic_urls:
+                    mosaic_urls.append(primary_href)
+            item_out = {
                 "id": feature.get("id"),
                 "datetime": feature.get("properties", {}).get("datetime"),
-                "bbox": feature.get("bbox"),
+                "bbox": fb,
                 "cloud_cover": cc,
                 "covers_bbox_center": covers_center,
                 "assets": assets,
-            })
+            }
+            if aoi_cov_pct is not None:
+                item_out["aoi_coverage_pct"] = aoi_cov_pct
+            items.append(item_out)
 
-        return {
+        resp_out: dict = {
             "endpoint": endpoint,
             "collection": collection,
             "count": len(items),
             "items": items,
         }
+        cov_vals = [float(it["aoi_coverage_pct"]) for it in items if it.get("aoi_coverage_pct") is not None]
+        if aoi_area > 0.0 and len(items) >= 2 and cov_vals:
+            best_cov = max(cov_vals)
+            if best_cov < 95.0 and len(mosaic_urls) >= 2:
+                resp_out["requires_mosaic"] = True
+                resp_out["best_single_tile_coverage_pct"] = round(best_cov, 1)
+                resp_out["mosaic_urls"] = mosaic_urls
+                resp_out["warning"] = (
+                    f"PARTIAL TILE COVERAGE: Best single tile covers only {round(best_cov, 1)}% of the AOI "
+                    f"(study area spans {len(mosaic_urls)} tiles). Pass urls={mosaic_urls} to "
+                    "load_cog_layer to mount a seamless 100%-coverage VRT mosaic before clipping."
+                )
+        return resp_out
     except Exception as e:
         return {"error": str(e), "collection": collection, "count": 0, "items": []}
 
@@ -1171,7 +1209,7 @@ def zoom_canvas_to_layer(
 
 
 def load_cog_layer(
-    url: str,
+    url: str = "",
     layer_name: str = "Satellite COG",
     iface=None,
     probe: bool = True,
@@ -1179,29 +1217,86 @@ def load_cog_layer(
     background: bool = False,
     extract_window_path: str = "",
     bbox: Optional[list] = None,
+    urls: Optional[list[str]] = None,
 ) -> dict:
-    """Load a remote Cloud-Optimized GeoTIFF (COG) directly into the QGIS map canvas.
+    """Load one remote COG or a seamless multi-tile VRT mosaic into the QGIS map canvas.
 
-    Uses GDAL's /vsicurl/ virtual filesystem for tile streaming. When ``extract_window_path``
-    and ``bbox=[west, south, east, north]`` are provided, extracts a local block-aligned
-    DEFLATE TILED GeoTIFF window instead of streaming the full remote COG.
+    Uses GDAL's /vsicurl/ virtual filesystem for tile streaming. Pass ``urls=[u1, u2, ...]``
+    when a study area spans multiple STAC/DEM tiles to build a seamless VRT mosaic.
+    When ``extract_window_path`` and ``bbox=[west, south, east, north]`` are provided,
+    extracts a local block-aligned DEFLATE TILED GeoTIFF window.
     """
+    import time as _time
+    import tempfile as _tempfile
     from qgis.core import Qgis, QgsApplication, QgsMessageLog, QgsProject, QgsRasterLayer, QgsTask
 
-    if url.startswith(("http://", "https://")):
-        url = sign_planetary_computer_url(url)
-        if probe and not background:
-            problem = _probe_cog_url(url)
-            if problem:
-                return {
-                    "success": False,
-                    "error": f"COG URL is not reachable: {problem}",
-                    "url": url,
-                }
-        _configure_gdal_vsicurl()
-        source_uri = f"/vsicurl/{url}"
+    url_list = [str(u).strip() for u in (urls or []) if str(u or "").strip()]
+    if not url_list and str(url or "").strip():
+        url_list = [str(url).strip()]
+    if not url_list:
+        return {"success": False, "error": "Provide either 'url' or non-empty 'urls'."}
+
+    if len(url_list) >= 2:
+        vsi_uris: list[str] = []
+        any_http = any(u.startswith(("http://", "https://")) for u in url_list)
+        if any_http:
+            _configure_gdal_vsicurl()
+        force_resign = False
+        for idx, u in enumerate(url_list):
+            if u.startswith(("http://", "https://")):
+                u = sign_planetary_computer_url(u, force=force_resign)
+                if idx == 0 and probe and not background:
+                    problem = _probe_cog_url(u)
+                    if problem and "403" in str(problem) and ".blob.core.windows.net" in u:
+                        force_resign = True
+                        u = sign_planetary_computer_url(u, force=True)
+                        problem = _probe_cog_url(u)
+                    if problem:
+                        return {
+                            "success": False,
+                            "error": f"COG mosaic URL is not reachable: {problem}",
+                            "url": u,
+                        }
+                vsi_uris.append(f"/vsicurl/{u}")
+            else:
+                vsi_uris.append(u)
+        try:
+            from osgeo import gdal
+            proj_fn = QgsProject.instance().fileName()
+            out_dir = (
+                os.path.join(os.path.dirname(os.path.abspath(proj_fn)), "outputs")
+                if proj_fn else _tempfile.gettempdir()
+            )
+            os.makedirs(out_dir, exist_ok=True)
+            vrt_path = os.path.join(out_dir, f"cog_mosaic_{int(_time.time() * 1000)}.vrt")
+            ds = gdal.BuildVRT(vrt_path, vsi_uris)
+            if ds is None:
+                return {"success": False, "error": f"GDAL BuildVRT failed for {len(vsi_uris)} tiles."}
+            ds.FlushCache()
+            ds = None
+            source_uri = vrt_path
+            url = url_list[0]
+        except Exception as _vrt_exc:
+            return {"success": False, "error": f"COG VRT mosaic build failed: {_vrt_exc}"}
     else:
-        source_uri = url
+        url = url_list[0]
+        if url.startswith(("http://", "https://")):
+            url = sign_planetary_computer_url(url)
+            if probe and not background:
+                problem = _probe_cog_url(url)
+                if problem and "403" in str(problem) and ".blob.core.windows.net" in url:
+                    url = sign_planetary_computer_url(url, force=True)
+                    problem = _probe_cog_url(url)
+                if problem:
+                    return {
+                        "success": False,
+                        "error": f"COG URL is not reachable: {problem}",
+                        "url": url,
+                    }
+            _configure_gdal_vsicurl()
+            source_uri = f"/vsicurl/{url}"
+        else:
+            source_uri = url
 
     if extract_window_path and bbox and len(bbox) == 4:
         try:
@@ -1299,6 +1394,56 @@ def load_cog_layer(
         }
 
     layer = QgsRasterLayer(source_uri, layer_name, "gdal")
+    fallback_downloaded = False
+    local_fallback_path = ""
+    if (
+        not layer.isValid()
+        and len(url_list) == 1
+        and url.startswith(("http://", "https://"))
+        and source_uri.startswith("/vsicurl/")
+    ):
+        try:
+            import re as _re_cog
+            import urllib.request as _urllib_req
+            proj_fn = QgsProject.instance().fileName()
+            out_dir = (
+                os.path.join(os.path.dirname(os.path.abspath(proj_fn)), "outputs")
+                if proj_fn else _tempfile.gettempdir()
+            )
+            os.makedirs(out_dir, exist_ok=True)
+            safe_stem = _re_cog.sub(r"[^A-Za-z0-9_-]+", "_", str(layer_name or "cog")).strip("_") or "cog"
+            local_fallback_path = os.path.join(out_dir, f"{safe_stem}_{int(_time.time() * 1000)}.tif")
+            req = _urllib_req.Request(url, headers={"User-Agent": "AeryQGIS/2.0"})
+            cap_bytes = 250 * 1024 * 1024
+            written = 0
+            with _urllib_req.urlopen(req, timeout=45) as resp, open(local_fallback_path, "wb") as out_fh:
+                while True:
+                    chunk = resp.read(1024 * 256)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > cap_bytes:
+                        raise RuntimeError("Remote raster exceeds 250 MB fallback cap.")
+                    out_fh.write(chunk)
+            if os.path.isfile(local_fallback_path) and os.path.getsize(local_fallback_path) > 0:
+                fb_layer = QgsRasterLayer(local_fallback_path, layer_name, "gdal")
+                if fb_layer.isValid():
+                    layer = fb_layer
+                    source_uri = local_fallback_path
+                    fallback_downloaded = True
+                else:
+                    try:
+                        os.remove(local_fallback_path)
+                    except OSError:
+                        pass
+                    local_fallback_path = ""
+        except Exception:
+            if local_fallback_path and os.path.exists(local_fallback_path):
+                try:
+                    os.remove(local_fallback_path)
+                except OSError:
+                    pass
+            local_fallback_path = ""
 
     if not layer.isValid():
         detail = layer.error().summary() if layer.error() else ""
@@ -1326,7 +1471,7 @@ def load_cog_layer(
         else:
             iface.mapCanvas().refresh()
 
-    return {
+    out_info = {
         "success": True,
         "layer_name": layer.name(),
         "layer_id": layer.id(),
@@ -1334,6 +1479,22 @@ def load_cog_layer(
         "zoomed": zoomed,
         "canvas_crs": canvas_crs,
     }
+    if fallback_downloaded:
+        out_info["fallback_downloaded"] = True
+        out_info["local_path"] = local_fallback_path
+    try:
+        from aery_plugin.executor_canvas import _detect_partial_raster_coverage
+        proj_layers = [layer] + [l for l in QgsProject.instance().mapLayers().values() if l.id() != layer.id()]
+        cov_hits = [
+            h for h in _detect_partial_raster_coverage(proj_layers, layer.crs())
+            if h.get("raster") == layer.name()
+        ]
+        if cov_hits:
+            out_info["aoi_coverage_pct"] = cov_hits[0]["coverage_pct"]
+            out_info["partial_coverage_warning"] = cov_hits[0]["warning"]
+    except Exception:
+        pass
+    return out_info
 
 
 def get_gee_tile_url(image_or_map_id, vis_params: Optional[dict] = None) -> str:
@@ -2084,7 +2245,9 @@ def multi_map_layout(layout_name: str = "", output_path: str = "",
             except Exception:
                 pass
 
-        union_rect = QgsRectangle()
+        from qgis.core import QgsVectorLayer
+        all_rect = QgsRectangle()
+        vec_rect = QgsRectangle()
         for lyr in panel_layers:
             if _is_basemap_lyr(lyr):
                 continue
@@ -2097,10 +2260,29 @@ def multi_map_layout(layout_name: str = "", output_path: str = "",
                     ext = xf.transformBoundingBox(ext)
             except Exception:
                 continue
-            if union_rect.isEmpty():
-                union_rect = QgsRectangle(ext)
+            if all_rect.isEmpty():
+                all_rect = QgsRectangle(ext)
             else:
-                union_rect.combineExtentWith(ext)
+                all_rect.combineExtentWith(ext)
+            if isinstance(lyr, QgsVectorLayer):
+                if vec_rect.isEmpty():
+                    vec_rect = QgsRectangle(ext)
+                else:
+                    vec_rect.combineExtentWith(ext)
+
+        union_rect = all_rect
+        if (
+            not vec_rect.isEmpty()
+            and vec_rect.width() > 0
+            and vec_rect.height() > 0
+            and not all_rect.isEmpty()
+            and all_rect.width() > 0
+            and all_rect.height() > 0
+        ):
+            vec_area = vec_rect.width() * vec_rect.height()
+            all_area = all_rect.width() * all_rect.height()
+            if all_area > vec_area * 4.0:
+                union_rect = vec_rect
 
         if not union_rect.isEmpty() and union_rect.width() > 0 and union_rect.height() > 0:
             union_rect.scale(1.08)
@@ -2118,7 +2300,7 @@ def multi_map_layout(layout_name: str = "", output_path: str = "",
                 return canvas_ext
         return QgsRectangle(-180, -90, 180, 90)
 
-    eff_panels = list(panels) if panels else [{"title": layout_name, "layer_set": []}]
+    eff_panels = list(panels) if panels else [{"title": banner_title, "layer_set": []}]
     n_panels = len(eff_panels)
     today_str = _dt.date.today().isoformat()
 
@@ -2133,7 +2315,7 @@ def multi_map_layout(layout_name: str = "", output_path: str = "",
         eff_style = "compact_sidebar"
     accent_raw = str(accent_color or "").strip()
     accent_hex = accent_raw if accent_raw and QColor(accent_raw).isValid() else "#19868f"
-    clean_notes = str(notes or "").strip()
+    clean_notes = str(notes or "").replace("\\r\\n", "\n").replace("\\n", "\n").strip()
 
     def _style_overlay_card(item) -> None:
         item.setBackgroundEnabled(True)
@@ -2215,12 +2397,17 @@ def multi_map_layout(layout_name: str = "", output_path: str = "",
         legend_layers = [l for l in panel_layers if not _is_basemap_lyr(l)]
         if not legend_layers:
             legend_layers = list(panel_layers)
+        try:
+            from aery_plugin.layout_engine import _humanize_layer_name
+        except Exception:
+            _humanize_layer_name = lambda s: s
         seen_leg_names: set[str] = set()
         for lyr in legend_layers:
             nm = str(lyr.name() or "").strip()
-            if not nm or nm in seen_leg_names:
+            key = str(_humanize_layer_name(nm) or nm).strip().lower()
+            if not nm or key in seen_leg_names:
                 continue
-            seen_leg_names.add(nm)
+            seen_leg_names.add(key)
             rg.addLayer(lyr)
 
         if overlay:
@@ -2242,16 +2429,22 @@ def multi_map_layout(layout_name: str = "", output_path: str = "",
 
     def _add_notes_card(notes_text: str, corner: str, map_x: float, map_y: float,
                         map_w: float, map_h: float) -> None:
-        wrapped_lines = _wrap_notes_lines(notes_text, 38)
+        max_card_w = min(84.0, max(54.0, map_w * 0.34))
+        wrap_chars = max(34, int((max_card_w - 6.0) / 1.48))
+        wrapped_lines = _wrap_notes_lines(notes_text, wrap_chars)
+        n_lines = max(1, len(wrapped_lines))
+        font_pt = 7.2 if n_lines <= 14 else (6.6 if n_lines <= 22 else 6.0)
+        line_h_mm = font_pt * 0.50 + 0.45
         max_ch = max((len(ln) for ln in wrapped_lines), default=12)
-        card_w = min(72.0, max(38.0, max_ch * 1.42 + 6.5))
-        card_h = min(55.0, max(10.0, len(wrapped_lines) * 3.3 + 4.8))
+        card_w = min(max_card_w, max(40.0, max_ch * (font_pt * 0.21) + 7.5))
+        max_card_h = max(55.0, map_h * 0.62)
+        card_h = min(max_card_h, max(12.0, n_lines * line_h_mm + 6.5))
         nlbl = QgsLayoutItemLabel(layout)
         nlbl.setText("\n".join(wrapped_lines))
-        nlbl.setTextFormat(_make_text_format(7.2, bold=False, color_hex="#1e293b"))
+        nlbl.setTextFormat(_make_text_format(font_pt, bold=False, color_hex="#1e293b"))
         _style_overlay_card(nlbl)
         nlbl.setMarginX(2.5)
-        nlbl.setMarginY(2.0)
+        nlbl.setMarginY(2.2)
         nlbl.attemptResize(QgsLayoutSize(card_w, card_h, MM))
         _place_in_corner(nlbl, corner, map_x, map_y, map_w, map_h, inset=3.5)
         layout.addLayoutItem(nlbl)
@@ -2399,7 +2592,7 @@ def multi_map_layout(layout_name: str = "", output_path: str = "",
     sub_lbl = QgsLayoutItemLabel(layout)
     sub_lbl.setText(sub_text)
     sub_lbl.setTextFormat(_make_text_format(8.2, bold=False, color_hex="#475569"))
-    sub_lbl.attemptMove(QgsLayoutPoint(inner_x, header_y + 7.2, MM))
+    sub_lbl.attemptMove(QgsLayoutPoint(inner_x, header_y + 7.8, MM))
     sub_lbl.attemptResize(QgsLayoutSize(inner_w, 5.0, MM))
     layout.addLayoutItem(sub_lbl)
 
@@ -2426,6 +2619,11 @@ def multi_map_layout(layout_name: str = "", output_path: str = "",
         gpad_b = 7.0 if show_grid else 0.0
 
         panel_layers = _resolve_panel_layers(pdef.get("layer_set"))
+        try:
+            from aery_plugin.gis_guards import ensure_label_halos
+            ensure_label_halos(panel_layers)
+        except Exception:
+            pass
 
         if eff_style == "full_map":
             footer_h = 6.2
@@ -2711,6 +2909,11 @@ def multi_map_layout(layout_name: str = "", output_path: str = "",
                 plbl.attemptResize(QgsLayoutSize(cell_w, lbl_h, MM))
                 layout.addLayoutItem(plbl)
             panel_layers = _resolve_panel_layers(pdef.get("layer_set"))
+            try:
+                from aery_plugin.gis_guards import ensure_label_halos
+                ensure_label_halos(panel_layers)
+            except Exception:
+                pass
             for lyr in panel_layers:
                 if lyr.id() not in seen_union_ids and not _is_basemap_lyr(lyr):
                     union_layers.append(lyr)
@@ -2809,6 +3012,14 @@ def multi_map_layout(layout_name: str = "", output_path: str = "",
         layout_qa["collision_adjustments"] = collision_adjustments
     if furniture:
         layout_qa["furniture"] = furniture
+    try:
+        from aery_plugin.layout_engine import audit_layout_notes_numbers
+        num_warns = audit_layout_notes_numbers(notes, list(proj.mapLayers().values()))
+        if num_warns:
+            layout_qa["numeric_audit_warnings"] = num_warns
+            layout_qa.setdefault("warnings", []).extend(num_warns)
+    except Exception:
+        pass
     exporter = QgsLayoutExporter(layout)
     if PixelSizeHold is not None:
         with PixelSizeHold(proj, 300):
@@ -2908,9 +3119,9 @@ def _build_leaflet_html(layer_files: list, basemap: str = "osm",
 
     basemap_specs = {
         "osm": (
-            "OpenStreetMap",
-            "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-            '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+            "OpenStreetMap (CARTO Voyager)",
+            "https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png",
+            '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
         ),
         "satellite": (
             "Esri Satellite",
@@ -3229,7 +3440,7 @@ GEOSPATIAL_TOOLS = [
                             "extent": {"type": "string", "description": "Optional 'xmin,ymin,xmax,ymax' (auto-fits layers if omitted)"},
                         },
                     },
-                    "description": "Optional list of panels (1 panel = single publication map).",
+                    "description": "Optional list of panels (1 panel = single publication map; 2+ panels = side-by-side overview + inset).",
                 },
                 "margin_mm": {"type": "number", "description": "Page margin in mm (default: 15)"},
                 "subtitle": {"type": "string", "description": "Optional subtitle under the header banner"},
