@@ -1688,7 +1688,7 @@ class Agent(QObject):
                                 r_idx == len(exec_results) - 1
                                 and _turn_had_milestone_visual
                                 and name != "multi_map_layout"
-                                and _canvas_qa_count < 12
+                                and _canvas_qa_count < 20
                             ):
                                 qa_uri, qa_diag = _unpack_qa_capture(self._capture_visual_qa_canvas())
                                 if qa_uri:

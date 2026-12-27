@@ -92,18 +92,20 @@ def _is_basemap_layer(layer) -> bool:
 
 
 def _layer_opacity(layer) -> float:
+    layer_op = 1.0
+    rend_op = 1.0
     try:
         if hasattr(layer, "opacity"):
-            return float(layer.opacity())
+            layer_op = float(layer.opacity())
     except Exception:
         pass
     try:
         r = layer.renderer()
         if r is not None and hasattr(r, "opacity"):
-            return float(r.opacity())
+            rend_op = float(r.opacity())
     except Exception:
         pass
-    return 1.0
+    return max(0.0, min(1.0, min(layer_op, rend_op)))
 
 
 def _polygon_symbol_is_opaque(sym) -> bool:
@@ -420,6 +422,26 @@ def _serialize_renderer_sig(lyr) -> str:
             return ""
 
 
+def _serialize_labeling_sig(lyr) -> str:
+    from PyQt6.QtXml import QDomDocument
+    from qgis.core import QgsReadWriteContext
+
+    try:
+        if not (hasattr(lyr, "labelsEnabled") and lyr.labelsEnabled()):
+            return ""
+        labeling = lyr.labeling() if hasattr(lyr, "labeling") else None
+        if labeling is None:
+            return ""
+        if hasattr(labeling, "save"):
+            doc = QDomDocument()
+            el = labeling.save(doc, QgsReadWriteContext())
+            doc.appendChild(el)
+            return hashlib.sha1(doc.toString().encode("utf-8", errors="ignore")).hexdigest()[:16]
+        return hashlib.sha1(str(labeling).encode("utf-8", errors="ignore")).hexdigest()[:16]
+    except Exception:
+        return ""
+
+
 def _compute_render_fingerprint(canvas_ext, canvas_crs, crop, vis_layers) -> str:
     ext_key = (
         (
@@ -437,9 +459,17 @@ def _compute_render_fingerprint(canvas_ext, canvas_crs, crop, vis_layers) -> str
     for lyr in vis_layers:
         try:
             lbl_on = bool(lyr.labelsEnabled()) if hasattr(lyr, "labelsEnabled") else False
-            layers_key.append((lyr.id(), round(_layer_opacity(lyr), 2), lbl_on, _serialize_renderer_sig(lyr)))
+            blend_val = getattr(lyr.blendMode(), "value", lyr.blendMode()) if hasattr(lyr, "blendMode") else 0
+            layers_key.append((
+                lyr.id(),
+                round(_layer_opacity(lyr), 3),
+                blend_val,
+                lbl_on,
+                _serialize_labeling_sig(lyr),
+                _serialize_renderer_sig(lyr),
+            ))
         except Exception:
-            layers_key.append((str(lyr), 1.0, False, ""))
+            layers_key.append((str(lyr), 1.0, 0, False, "", ""))
     payload = repr((ext_key, crs_key, crop_key, layers_key)).encode("utf-8", errors="ignore")
     return hashlib.sha256(payload).hexdigest()
 

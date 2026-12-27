@@ -10377,6 +10377,64 @@ def test_set_layer_style_captures_canvas_and_no_redundant_final_capture_after_la
     assert not any(e.get("target") == "canvas" and e.get("trigger") is None for e in qa_events)
 
 
+def test_render_fingerprint_detects_raster_opacity_blend_mode_and_label_changes(qgis_app):
+    """_layer_opacity and _compute_render_fingerprint must reflect raster renderer opacity, blendMode, and labeling changes."""
+    from PyQt6.QtGui import QPainter
+    from qgis.core import (
+        QgsCoordinateReferenceSystem,
+        QgsPalLayerSettings,
+        QgsRasterLayer,
+        QgsRectangle,
+        QgsVectorLayer,
+        QgsVectorLayerSimpleLabeling,
+    )
+    from aery_plugin.executor_canvas import _compute_render_fingerprint, _layer_opacity
+
+    ext = QgsRectangle(0.0, 5.0, 1.0, 6.0)
+    crs = QgsCoordinateReferenceSystem("EPSG:4326")
+
+    # 1) Raster renderer opacity + blendMode changes must alter _layer_opacity and fingerprint
+    r_lyr = QgsRasterLayer(
+        "type=xyz&url=https://earthengine.googleapis.com/v1/projects/x/maps/y/tiles/%7Bz%7D/%7Bx%7D/%7By%7D",
+        "WorldCover Test",
+        "wms",
+    )
+    if r_lyr.isValid() and r_lyr.renderer() is not None:
+        r_lyr.renderer().setOpacity(1.0)
+        assert abs(_layer_opacity(r_lyr) - 1.0) < 1e-6
+        fp_r0 = _compute_render_fingerprint(ext, crs, None, [r_lyr])
+
+        r_lyr.renderer().setOpacity(0.55)
+        assert abs(_layer_opacity(r_lyr) - 0.55) < 1e-6
+        fp_r1 = _compute_render_fingerprint(ext, crs, None, [r_lyr])
+        assert fp_r1 != fp_r0
+
+        r_lyr.setBlendMode(QPainter.CompositionMode.CompositionMode_Multiply)
+        fp_r2 = _compute_render_fingerprint(ext, crs, None, [r_lyr])
+        assert fp_r2 != fp_r1
+
+    # 2) Vector blendMode and label fieldName changes (while labelsEnabled stays True) must alter fingerprint
+    v_lyr = QgsVectorLayer("Point?crs=EPSG:4326&field=name:string&field=code:string", "Towns", "memory")
+    assert v_lyr.isValid()
+
+    s1 = QgsPalLayerSettings()
+    s1.fieldName = "name"
+    v_lyr.setLabeling(QgsVectorLayerSimpleLabeling(s1))
+    v_lyr.setLabelsEnabled(True)
+    fp_v0 = _compute_render_fingerprint(ext, crs, None, [v_lyr])
+
+    v_lyr.setBlendMode(QPainter.CompositionMode.CompositionMode_Multiply)
+    fp_v1 = _compute_render_fingerprint(ext, crs, None, [v_lyr])
+    assert fp_v1 != fp_v0
+
+    s2 = QgsPalLayerSettings()
+    s2.fieldName = "code"
+    v_lyr.setLabeling(QgsVectorLayerSimpleLabeling(s2))
+    v_lyr.setLabelsEnabled(True)
+    fp_v2 = _compute_render_fingerprint(ext, crs, None, [v_lyr])
+    assert fp_v2 != fp_v1
+
+
 
 
 
