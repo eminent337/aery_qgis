@@ -194,6 +194,11 @@ _PATTERNS: list[tuple[str, "re.Pattern[str]", str]] = [
         "Pass a plain file path '/path/out.gpkg' as OUTPUT plus LAYER_NAME='table' (not 'path.gpkg|layername=...' or 'ogr:dbname=...'), or use export_layer(..., table_name=..., append=True).",
     ),
     (
+        "qgstextbuffer_typo",
+        re.compile(r".*cannot import name 'QgsTextBuffer'.*", re.I),
+        "Use QgsTextBufferSettings (from qgis.core import QgsTextBufferSettings), not QgsTextBuffer, or use set_layer_style(..., label_field=...).",
+    ),
+    (
         "layout_scalebar_setmap",
         re.compile(r".*QgsLayoutItemScaleBar.*has no attribute 'setMap'.*", re.I),
         "Use scalebar.setLinkedMap(map_item) instead of setMap(), or call the multi_map_layout tool.",

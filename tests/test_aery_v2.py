@@ -8016,8 +8016,9 @@ def test_terralab_parity_visual_inspection_and_multimodal_unpack(qgis_app, tmp_p
         proj.addMapLayer(osm_mock)
         ly = QgsPrintLayout(proj)
         ly.initializeDefaults()
+        from qgis.core import Qgis
         leg = QgsLayoutItemLegend(ly)
-        leg.setAutoUpdateModel(True)
+        leg.setSyncMode(Qgis.LegendSyncMode.AllProjectLayers)
         leg.attemptMove(QgsLayoutPoint(10, 10, QgsUnitTypes.LayoutUnit.LayoutMillimeters))
         leg.attemptResize(QgsLayoutSize(60, 40, QgsUnitTypes.LayoutUnit.LayoutMillimeters))
         ly.addLayoutItem(leg)
@@ -10188,6 +10189,7 @@ def test_gpkg_v3_safety_wrapper_and_new_error_classifier_hints(qgis_app, tmp_pat
     assert "QgsVectorLayer" in classify_from_string("AttributeError: 'str' object has no attribute 'featureCount'")["hint"]
     assert "from osgeo import gdal" in classify_from_string("ModuleNotFoundError: No module named 'gdal'")["hint"]
     assert ".mean" in classify_from_string("AttributeError: 'QgsRasterBandStats' object has no attribute 'meanValue'")["hint"]
+    assert "QgsTextBufferSettings" in classify_from_string("ImportError: cannot import name 'QgsTextBuffer' from 'qgis.core'")["hint"]
 
     # Execute both GPKG export scenarios through QGISCodeExecutor's live writeAsVectorFormatV3 wrapper
     gpkg_path = str(tmp_path / "safe_test.gpkg")
