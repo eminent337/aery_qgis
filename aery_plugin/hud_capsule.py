@@ -1200,7 +1200,7 @@ class AeryFloatingHud(QWidget):
         self._history_btn.setObjectName("AeryMapHistoryBtn")
         self._history_btn.setFixedSize(22, 22)
         self._history_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._history_btn.setToolTip("Map history & chats")
+        self._history_btn.setToolTip("Chat history")
         hist_icon = _load_svg_icon("icon_history.svg")
         if not hist_icon.isNull():
             self._history_btn.setIcon(hist_icon)
@@ -1827,7 +1827,7 @@ class AeryFloatingHud(QWidget):
             self._append_bubble("error", f"Tool registry error: {exc}")
 
     def open_history_popup(self) -> None:
-        """Open the Map History & Chats popover anchored beneath the header button."""
+        """Open the Chat History popover anchored beneath the header button."""
         from aery_plugin.hud_widgets import MapHistoryPopup
 
         project_dir = getattr(self.agent, "_project_dir", "") if self.agent is not None else ""
@@ -1843,9 +1843,6 @@ class AeryFloatingHud(QWidget):
 
         if self._history_popup is None:
             pop = MapHistoryPopup(project_dir=project_dir, active_session_id=active_sid, parent=self)
-            pop.restore_requested.connect(self._on_undo_checkpoint)
-            pop.checkpoint_deleted.connect(self._on_delete_checkpoint)
-            pop.save_checkpoint_requested.connect(self._on_save_checkpoint)
             pop.session_selected.connect(self._on_resume_session)
             pop.session_deleted.connect(self._on_delete_session)
             self._history_popup = pop

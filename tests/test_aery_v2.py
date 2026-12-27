@@ -6923,7 +6923,7 @@ def test_ui_map_history_popup_new_chat_and_wide_toggle(qgis_app, tmp_path, monke
     from unittest.mock import MagicMock
     from PyQt6.QtCore import QEvent, QPointF, Qt
     from PyQt6.QtGui import QKeyEvent, QMouseEvent
-    from PyQt6.QtWidgets import QMainWindow, QMessageBox, QPushButton, QWidget
+    from PyQt6.QtWidgets import QLabel, QMainWindow, QMessageBox, QPushButton, QWidget
     from aery_plugin.hud_capsule import AeryFloatingHud, CAPSULE_WIDTH
     from aery_plugin.hud_widgets import MapHistoryPopup, ResultArtifactsTray
     from aery_plugin.tool_project_ops import _checkpoint_delete, _checkpoint_save
@@ -6996,51 +6996,67 @@ def test_ui_map_history_popup_new_chat_and_wide_toggle(qgis_app, tmp_path, monke
         fake_agent.reset.assert_called()
         fake_agent.start_session.assert_called_with(str(tmp_path))
 
-        # MapHistoryPopup: no Restore button, hint shown, double-click restore & Del delete with approval
-        ck = _checkpoint_save(label="before edit")
-        cid = ck["id"]
-        ck_path = ck["path"]
-        assert os.path.isdir(ck_path)
+        # MapHistoryPopup: Chat history only, empty 0-message chats hidden, Open/Delete wired, lazy session + resume_session
+        from aery_plugin.agent import Agent
+        from aery_plugin.session import append_message, create_session
 
-        pop = MapHistoryPopup(project_dir=str(tmp_path), active_session_id="s-1")
+        sess_dir = str(tmp_path / "sess_proj")
+        # Empty session file should be filtered out from the popup
+        create_session(sess_dir)
+        saved_sid = create_session(sess_dir)
+        append_message(sess_dir, saved_sid, {"role": "user", "content": "Map flood zone"})
+        append_message(sess_dir, saved_sid, {"role": "assistant", "content": "Done mapping."})
+
+        pop = MapHistoryPopup(project_dir=sess_dir, active_session_id="other-active")
         try:
-            assert pop._tab == "map"
-            assert not any(b.text() == "Restore" for b in pop.findChildren(QPushButton))
-            assert "Double-click to restore" in pop._hint_lbl.text()
-            assert "Del to delete" in pop._hint_lbl.text()
-            assert len(pop._checkpoint_rows) >= 1
-            row = next(r for r in pop._checkpoint_rows if r.checkpoint_id == cid)
+            assert pop._tab == "chats"
+            btn_texts = [b.text() for b in pop.findChildren(QPushButton)]
+            assert "Map history" not in btn_texts
+            assert "+ Save checkpoint now" not in btn_texts
+            assert "Open" not in btn_texts
+            assert "×" in btn_texts
+            assert pop._hint_lbl.text() == "Double-click to open · × to delete"
+            assert len(pop._chat_rows) == 1
+            assert "(empty chat)" not in [l.text() for l in pop.findChildren(QLabel)]
 
-            restored: list[str] = []
+            selected: list[str] = []
             deleted: list[str] = []
-            pop.restore_requested.connect(restored.append)
-            pop.checkpoint_deleted.connect(lambda _cid: (deleted.append(_cid), _checkpoint_delete(_cid)))
+            pop.session_selected.connect(selected.append)
+            pop.session_deleted.connect(deleted.append)
 
-            # Double-click denied -> no restore
-            monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.No)
             dbl = QMouseEvent(
                 QEvent.Type.MouseButtonDblClick, QPointF(10, 10), QPointF(10, 10),
                 Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
             )
-            row.mouseDoubleClickEvent(dbl)
-            assert restored == []
+            pop._chat_rows[0].mouseDoubleClickEvent(dbl)
+            assert selected == [saved_sid]
 
-            # Double-click approved -> restores
+            monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.No)
+            del_btn = next(b for b in pop.findChildren(QPushButton) if b.text() == "×")
+            del_btn.click()
+            assert deleted == []
+
             monkeypatch.setattr(QMessageBox, "question", lambda *a, **kw: QMessageBox.StandardButton.Yes)
-            row.mouseDoubleClickEvent(dbl)
-            assert restored == [cid]
-
-            # Select and press Del -> deletes checkpoint with approval
-            pop.select_checkpoint(cid)
-            del_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Delete, Qt.KeyboardModifier.NoModifier)
-            pop.keyPressEvent(del_ev)
-            assert deleted == [cid]
-            assert not os.path.exists(ck_path)
-
-            pop.set_tab("chats")
-            assert pop._tab == "chats"
+            del_btn.click()
+            assert deleted == [saved_sid]
         finally:
             pop.close()
+
+        # Lazy session creation: start_session allocates an ID without writing an empty .jsonl until a message is persisted
+        lazy_dir = str(tmp_path / "lazy_proj")
+        real_ag = Agent(executor=None, iface=None, auto_checkpoint=False, auto_persist_memory=False)
+        lazy_sid = real_ag.start_session(lazy_dir)
+        lazy_file = os.path.join(lazy_dir, ".aery", "sessions", f"{lazy_sid}.jsonl")
+        assert not os.path.exists(lazy_file)
+        real_ag._persist_message({"role": "user", "content": "Hello"})
+        assert os.path.isfile(lazy_file)
+
+        # resume_session restores saved messages into agent state
+        real_ag.reset()
+        assert real_ag.get_history() == []
+        resumed = real_ag.resume_session(lazy_dir, lazy_sid)
+        assert len(resumed) == 1 and resumed[0]["content"] == "Hello"
+        assert real_ag._session_id == lazy_sid
     finally:
         hud.close()
 

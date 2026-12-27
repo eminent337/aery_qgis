@@ -1116,8 +1116,71 @@ class _CheckpointRow(QFrame):
         super().mouseDoubleClickEvent(event)
 
 
+class _ChatSessionRow(QFrame):
+    """Clickable chat history row supporting double-click to open and × to delete."""
+
+    open_requested = pyqtSignal(str)
+    delete_requested = pyqtSignal(str)
+
+    def __init__(
+        self,
+        session_id: str,
+        prompt: str,
+        when: str,
+        msgs: int,
+        is_cur: bool,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.session_id = session_id
+        self._is_cur = is_cur
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setObjectName("AeryChatSessionRow")
+        self.setStyleSheet(
+            f"#AeryChatSessionRow {{ background:{BG_SURFACE if is_cur else BG_INPUT}; "
+            f"border:1px solid {BORDER_STRONG if is_cur else BORDER}; border-radius:7px; }}"
+            f"#AeryChatSessionRow:hover {{ background:{BG_SURFACE}; border-color:{BORDER_STRONG}; }}"
+        )
+        rl = QHBoxLayout(self)
+        rl.setContentsMargins(7, 5, 6, 5)
+        rl.setSpacing(4)
+
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(1)
+        t = QLabel(prompt[:38])
+        t.setToolTip(prompt)
+        t.setStyleSheet(
+            f"color:{ACCENT if is_cur else TEXT_MAIN}; font-size:9.5px; "
+            f"font-weight:{700 if is_cur else 600}; border:none; background:transparent;"
+        )
+        sub = QLabel(f"{when} · {msgs} msgs")
+        sub.setStyleSheet(f"color:{TEXT_MUTED}; font-size:8.5px; border:none; background:transparent;")
+        col.addWidget(t)
+        col.addWidget(sub)
+        rl.addLayout(col, 1)
+
+        dbtn = QPushButton("×")
+        dbtn.setFixedSize(20, 20)
+        dbtn.setToolTip("Delete chat")
+        dbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+        dbtn.setStyleSheet(
+            f"QPushButton {{ background:transparent; color:{TEXT_MUTED}; border:none; font-size:11px; }}"
+            f"QPushButton:hover {{ color:{DANGER}; }}"
+        )
+        dbtn.clicked.connect(lambda _c=False, _sid=session_id: self.delete_requested.emit(_sid))
+        rl.addWidget(dbtn, 0)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.open_requested.emit(self.session_id)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
+
 class MapHistoryPopup(QFrame):
-    """Floating popover with 'Map history' checkpoints and 'Chats' session switcher."""
+    """Floating popover listing saved chat history sessions for the project."""
 
     restore_requested = pyqtSignal(str)
     checkpoint_deleted = pyqtSignal(str)
@@ -1135,9 +1198,8 @@ class MapHistoryPopup(QFrame):
         self.setObjectName("AeryMapHistoryPopup")
         self._project_dir = project_dir
         self._active_session_id = active_session_id
-        self._tab = "map"
-        self._selected_checkpoint_id = ""
-        self._checkpoint_rows: list[_CheckpointRow] = []
+        self._tab = "chats"
+        self._chat_rows: list[_ChatSessionRow] = []
         self.setFixedSize(276, 336)
         self.setStyleSheet(
             f"#AeryMapHistoryPopup {{ background:{BG_CARD}; border:1px solid {BORDER}; border-radius:11px; }}"
@@ -1147,32 +1209,12 @@ class MapHistoryPopup(QFrame):
         root.setContentsMargins(8, 8, 8, 7)
         root.setSpacing(6)
 
-        # Segmented switcher
-        seg = QFrame()
-        seg.setStyleSheet(f"background:{BG_SURFACE}; border:1px solid {BORDER}; border-radius:7px;")
-        sl = QHBoxLayout(seg)
-        sl.setContentsMargins(2, 2, 2, 2)
-        sl.setSpacing(2)
-        self._map_tab_btn = QPushButton("Map history")
-        self._chat_tab_btn = QPushButton("Chats")
-        for b in (self._map_tab_btn, self._chat_tab_btn):
-            b.setFixedHeight(24)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            sl.addWidget(b, 1)
-        self._map_tab_btn.clicked.connect(lambda: self.set_tab("map"))
-        self._chat_tab_btn.clicked.connect(lambda: self.set_tab("chats"))
-        root.addWidget(seg)
-
-        self._save_ckpt_btn = QPushButton("+ Save checkpoint now")
-        self._save_ckpt_btn.setFixedHeight(26)
-        self._save_ckpt_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._save_ckpt_btn.setStyleSheet(
-            f"QPushButton {{ background:{ACCENT_SOFT}; color:{ACCENT}; border:1px solid {BORDER_STRONG}; "
-            f"border-radius:6px; font-family:{FONT_SANS}; font-size:9.5px; font-weight:700; }}"
-            f"QPushButton:hover {{ background:{ACCENT}; color:#ffffff; }}"
+        hdr = QLabel("CHAT HISTORY")
+        hdr.setStyleSheet(
+            f"color:{TEXT_MUTED}; font-family:{FONT_MONO}; font-size:8.5px; font-weight:700; "
+            f"letter-spacing:0.6px; padding:0 2px; background:transparent; border:none;"
         )
-        self._save_ckpt_btn.clicked.connect(self._on_save_checkpoint)
-        root.addWidget(self._save_ckpt_btn)
+        root.addWidget(hdr)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -1186,7 +1228,7 @@ class MapHistoryPopup(QFrame):
         scroll.setWidget(self._list_host)
         root.addWidget(scroll, 1)
 
-        self._hint_lbl = QLabel("Double-click to restore · Del to delete")
+        self._hint_lbl = QLabel("Double-click to open · × to delete")
         self._hint_lbl.setObjectName("AeryHistoryHint")
         self._hint_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._hint_lbl.setStyleSheet(
@@ -1195,7 +1237,7 @@ class MapHistoryPopup(QFrame):
         )
         root.addWidget(self._hint_lbl)
 
-        self.set_tab("map")
+        self.refresh()
 
     def set_context(self, project_dir: str = "", active_session_id: str = "") -> None:
         self._project_dir = project_dir
@@ -1203,121 +1245,17 @@ class MapHistoryPopup(QFrame):
         self.refresh()
 
     def set_tab(self, tab: str) -> None:
-        self._tab = "chats" if tab == "chats" else "map"
-        active_qss = (
-            f"QPushButton {{ background:{BG_CARD}; color:{TEXT_MAIN}; border:none; "
-            f"border-radius:5px; font-family:{FONT_SANS}; font-size:9.5px; font-weight:700; }}"
-        )
-        idle_qss = (
-            f"QPushButton {{ background:transparent; color:{TEXT_MUTED}; border:none; "
-            f"border-radius:5px; font-family:{FONT_SANS}; font-size:9.5px; font-weight:600; }}"
-            f"QPushButton:hover {{ color:{TEXT_MAIN}; }}"
-        )
-        self._map_tab_btn.setStyleSheet(active_qss if self._tab == "map" else idle_qss)
-        self._chat_tab_btn.setStyleSheet(active_qss if self._tab == "chats" else idle_qss)
-        self._save_ckpt_btn.setVisible(self._tab == "map")
-        self._hint_lbl.setText(
-            "Double-click to restore · Del to delete"
-            if self._tab == "map"
-            else "Click Open to resume · × to delete"
-        )
+        self._tab = "chats"
         self.refresh()
 
-    def keyPressEvent(self, event) -> None:
-        if self._tab == "map" and event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
-            row = next((r for r in self._checkpoint_rows if r.checkpoint_id == self._selected_checkpoint_id), None)
-            if row is not None:
-                self._confirm_delete_checkpoint(row.checkpoint_id, row.label)
-                event.accept()
-                return
-        super().keyPressEvent(event)
-
-    def select_checkpoint(self, checkpoint_id: str) -> None:
-        self._selected_checkpoint_id = str(checkpoint_id or "")
-        for r in self._checkpoint_rows:
-            r.set_selected(r.checkpoint_id == self._selected_checkpoint_id)
-
-    def _confirm_restore_checkpoint(self, cid: str, label: str, n_layers: int) -> None:
-        ans = QMessageBox.question(
-            self,
-            "Restore checkpoint?",
-            f"Restore '{label}' ({n_layers} layers)?\nUnsaved map changes will be replaced.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if ans == QMessageBox.StandardButton.Yes:
-            self.restore_requested.emit(cid)
-            self.hide()
-
-    def _confirm_delete_checkpoint(self, cid: str, label: str) -> None:
-        ans = QMessageBox.question(
-            self,
-            "Delete checkpoint?",
-            f"Permanently delete checkpoint '{label}'?\nThis cannot be undone.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if ans == QMessageBox.StandardButton.Yes:
-            if self._selected_checkpoint_id == cid:
-                self._selected_checkpoint_id = ""
-            self.checkpoint_deleted.emit(cid)
-            self.refresh()
-
     def refresh(self) -> None:
-        self._checkpoint_rows = []
+        self._chat_rows = []
         while self._list_lay.count():
             item = self._list_lay.takeAt(0)
             if item.widget() is not None:
                 item.widget().deleteLater()
-        if self._tab == "map":
-            self._populate_checkpoints()
-        else:
-            self._populate_chats()
+        self._populate_chats()
         self._list_lay.addStretch(1)
-
-    def _on_save_checkpoint(self) -> None:
-        self.save_checkpoint_requested.emit()
-        self.refresh()
-
-    def _populate_checkpoints(self) -> None:
-        entries: list[dict[str, Any]] = []
-        try:
-            from aery_plugin.tool_project_ops import _checkpoint_root
-            root = _checkpoint_root()
-            for d in sorted(os.listdir(root), reverse=True):
-                mp = os.path.join(root, d, "manifest.json")
-                if os.path.isfile(mp):
-                    with open(mp, "r", encoding="utf-8") as fh:
-                        m = json.load(fh)
-                    m["_mtime"] = os.path.getmtime(mp)
-                    entries.append(m)
-        except Exception:
-            entries = []
-
-        if not entries:
-            self._selected_checkpoint_id = ""
-            empty = QLabel("No checkpoints yet.\nAery saves one automatically before changes.")
-            empty.setWordWrap(True)
-            empty.setStyleSheet(f"color:{TEXT_MUTED}; font-size:9.5px; padding:14px 6px; background:transparent;")
-            self._list_lay.addWidget(empty)
-            return
-
-        valid_ids = {str(m.get("id") or "") for m in entries[:30]}
-        if self._selected_checkpoint_id not in valid_ids:
-            self._selected_checkpoint_id = str(entries[0].get("id") or "")
-
-        for m in entries[:30]:
-            cid = str(m.get("id") or "")
-            label = str(m.get("label") or cid)
-            n_layers = int(m.get("layer_count") or 0)
-            when = _relative_time(float(m.get("_mtime") or 0))
-            row = _CheckpointRow(cid, label, when, n_layers, parent=self._list_host)
-            row.selected.connect(self.select_checkpoint)
-            row.restore_requested.connect(self._confirm_restore_checkpoint)
-            row.delete_requested.connect(self._confirm_delete_checkpoint)
-            row.set_selected(cid == self._selected_checkpoint_id)
-            self._checkpoint_rows.append(row)
-            self._list_lay.addWidget(row)
 
     def _populate_chats(self) -> None:
         if not self._project_dir:
@@ -1331,6 +1269,11 @@ class MapHistoryPopup(QFrame):
             sessions = list_sessions(self._project_dir)
         except Exception:
             sessions = []
+
+        sessions = [
+            s for s in sessions
+            if int(s.get("message_count") or 0) > 0 or str(s.get("first_prompt") or "").strip()
+        ]
 
         if not sessions:
             empty = QLabel("No saved chats for this project yet.")
@@ -1346,53 +1289,11 @@ class MapHistoryPopup(QFrame):
             when = _relative_time(float(s.get("timestamp") or 0))
             msgs = int(s.get("message_count") or 0)
 
-            card = QFrame()
-            card.setStyleSheet(
-                f"QFrame {{ background:{BG_SURFACE if is_cur else BG_INPUT}; "
-                f"border:1px solid {BORDER_STRONG if is_cur else BORDER}; border-radius:7px; }}"
-            )
-            rl = QHBoxLayout(card)
-            rl.setContentsMargins(7, 5, 6, 5)
-            rl.setSpacing(4)
-
-            col = QVBoxLayout()
-            col.setContentsMargins(0, 0, 0, 0)
-            col.setSpacing(1)
-            t = QLabel(prompt[:32])
-            t.setToolTip(prompt)
-            t.setStyleSheet(
-                f"color:{ACCENT if is_cur else TEXT_MAIN}; font-size:9.5px; "
-                f"font-weight:{700 if is_cur else 600}; border:none; background:transparent;"
-            )
-            sub = QLabel(f"{when} · {msgs} msgs")
-            sub.setStyleSheet(f"color:{TEXT_MUTED}; font-size:8.5px; border:none; background:transparent;")
-            col.addWidget(t)
-            col.addWidget(sub)
-            rl.addLayout(col, 1)
-
-            if not is_cur:
-                rbtn = QPushButton("Open")
-                rbtn.setFixedHeight(20)
-                rbtn.setCursor(Qt.CursorShape.PointingHandCursor)
-                rbtn.setStyleSheet(
-                    f"QPushButton {{ background:{BG_CARD}; color:{ACCENT}; border:1px solid {BORDER_STRONG}; "
-                    f"border-radius:4px; padding:0 5px; font-size:8.5px; font-weight:700; }}"
-                    f"QPushButton:hover {{ background:{ACCENT}; color:#ffffff; }}"
-                )
-                rbtn.clicked.connect(lambda _c=False, _sid=sid: (self.session_selected.emit(_sid), self.hide()))
-                rl.addWidget(rbtn, 0)
-
-            dbtn = QPushButton("×")
-            dbtn.setFixedSize(20, 20)
-            dbtn.setToolTip("Delete chat")
-            dbtn.setCursor(Qt.CursorShape.PointingHandCursor)
-            dbtn.setStyleSheet(
-                f"QPushButton {{ background:transparent; color:{TEXT_MUTED}; border:none; font-size:11px; }}"
-                f"QPushButton:hover {{ color:{DANGER}; }}"
-            )
-            dbtn.clicked.connect(lambda _c=False, _sid=sid: self._confirm_delete(sid=_sid))
-            rl.addWidget(dbtn, 0)
-            self._list_lay.addWidget(card)
+            row = _ChatSessionRow(sid, prompt, when, msgs, is_cur, parent=self._list_host)
+            row.open_requested.connect(lambda _sid: (self.session_selected.emit(_sid), self.hide()))
+            row.delete_requested.connect(self._confirm_delete)
+            self._chat_rows.append(row)
+            self._list_lay.addWidget(row)
 
     def _confirm_delete(self, sid: str) -> None:
         ans = QMessageBox.question(

@@ -95,6 +95,15 @@ def append_message(project_dir: str, session_id: str, msg: dict) -> bool:
     sanitized["_ts"] = time.time()
 
     try:
+        if not os.path.exists(path):
+            header = {
+                "type": "session_start",
+                "session_id": session_id,
+                "timestamp": time.time(),
+                "project_dir": project_dir,
+            }
+            with open(path, "w") as f:
+                f.write(json.dumps(header) + "\n")
         with open(path, "a") as f:
             f.write(json.dumps(sanitized) + "\n")
         return True

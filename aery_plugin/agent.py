@@ -572,10 +572,10 @@ class Agent(QObject):
                 pass
 
     def start_session(self, project_dir: str) -> str:
-        from aery_plugin.session import create_session
+        import uuid
         with self._lock:
             self._project_dir = project_dir
-            self._session_id = create_session(project_dir)
+            self._session_id = uuid.uuid4().hex[:12]
             self._last_viewport = None
             self._last_layer_context = None
             if self._is_gui_thread():
@@ -587,6 +587,28 @@ class Agent(QObject):
             else:
                 self._initial_layer_ids = set()
         return self._session_id
+
+    def resume_session(self, project_dir: str, session_id: str) -> list[dict]:
+        """Load a saved project chat session into active agent state."""
+        from aery_plugin.session import load_session
+        self.cancel()
+        loaded = load_session(project_dir, session_id)
+        msgs = [
+            m for m in loaded
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant", "tool")
+        ]
+        with self._lock:
+            if self._thread and self._thread.isRunning():
+                self._thread.quit()
+                self._thread.wait(500)
+            self._project_dir = project_dir
+            self._session_id = session_id
+            self._messages = list(msgs)
+            self._active_plan = ""
+            self._last_viewport = None
+            self._last_layer_context = None
+            self.permissions.reset_session()
+            return list(self._messages)
 
     def get_history(self) -> list[dict]:
         with self._lock:
@@ -609,11 +631,8 @@ class Agent(QObject):
                 except Exception:
                     pass
             if self._project_dir:
-                try:
-                    from aery_plugin.session import create_session
-                    self._session_id = create_session(self._project_dir)
-                except Exception:
-                    pass
+                import uuid
+                self._session_id = uuid.uuid4().hex[:12]
 
     def _persist_message(self, msg: dict) -> None:
         if not self._project_dir or not self._session_id:
