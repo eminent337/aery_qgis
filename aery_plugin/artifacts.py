@@ -37,7 +37,7 @@ _LAYER_TOOLS = frozenset({
     "publish_geoserver", "set_layer_style", "run_qgis_code",
     "fetch_osm_features", "geocode_place", "analyze_hydrology",
     "analyze_network_access", "analyze_terrain_advanced", "create_hillshade_layer",
-    "draw_polygon_layer", "fetch_place_boundary",
+    "draw_polygon_layer", "fetch_place_boundary", "run_processing_model",
 })
 _LAYER_ONLY_FILE_TOOLS = frozenset({
     "fetch_place_boundary", "fetch_osm_features", "load_layer",
@@ -45,7 +45,8 @@ _LAYER_ONLY_FILE_TOOLS = frozenset({
 })
 _FILE_SCAN_TOOLS = frozenset({
     "export_layer", "export_webmap", "multi_map_layout", "georeference_image",
-    "create_report_artifact", "export_processing_model", "project_hygiene",
+    "create_report_artifact", "export_processing_model", "build_processing_model",
+    "run_processing_model", "project_hygiene",
     "analyze_hydrology", "analyze_network_access", "analyze_terrain_advanced",
     "run_qgis_code", "run_processing_algorithm", "run_qgis_algorithms_by_id",
     "chain_processing_algorithms",

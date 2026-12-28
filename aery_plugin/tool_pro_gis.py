@@ -14,6 +14,7 @@ import urllib.parse
 from typing import Any, Optional
 
 _OPEN_3D_CANVASES: list[Any] = []
+_OPEN_MODEL_DESIGNERS: list[Any] = []
 _ACTIVE_HILLSHADE_TASKS: list[Any] = []
 
 
@@ -771,20 +772,592 @@ def open_qgis_3d_terrain(
     }
 
 
+def _ensure_qgis_processing_importable():
+    """Import QGIS's ``processing`` plugin module, adding standard plugin dirs if needed."""
+    import sys
+
+    for p in ("/usr/share/qgis/python/plugins", "/usr/local/share/qgis/python/plugins"):
+        if os.path.isdir(p) and p not in sys.path:
+            sys.path.insert(0, p)
+    import processing  # type: ignore
+
+    return processing
+
+
+def _resolve_model_output_path(model_name: str, output_path: str = "") -> str:
+    from qgis.core import QgsProject
+
+    clean_name = str(model_name or "Aery Workflow").strip() or "Aery Workflow"
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", clean_name).strip("_") or "aery_workflow"
+    if output_path and str(output_path).strip():
+        out_path = str(output_path).strip()
+        if not out_path.lower().endswith(".model3"):
+            out_path += ".model3"
+    else:
+        proj_file = QgsProject.instance().fileName()
+        base_dir = os.path.join(os.path.dirname(proj_file), "models") if proj_file else tempfile.gettempdir()
+        out_path = os.path.join(base_dir, f"{slug}.model3")
+    parent_dir = os.path.dirname(os.path.abspath(out_path))
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+    return out_path
+
+
+def _resolve_existing_model_path(model_path: str) -> str:
+    from qgis.core import QgsProject
+
+    raw = str(model_path or "").strip()
+    if not raw:
+        raise ValueError("model_path is required.")
+    candidates = [raw]
+    if not raw.lower().endswith(".model3"):
+        candidates.append(f"{raw}.model3")
+    proj_file = QgsProject.instance().fileName()
+    if proj_file:
+        models_dir = os.path.join(os.path.dirname(proj_file), "models")
+        candidates.append(os.path.join(models_dir, raw))
+        if not raw.lower().endswith(".model3"):
+            candidates.append(os.path.join(models_dir, f"{raw}.model3"))
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return os.path.abspath(cand)
+    raise FileNotFoundError(f"Could not find QGIS .model3 file matching '{raw}'.")
+
+
+def _open_model_in_designer(model_path: str, iface=None) -> bool:
+    """Open a saved ``.model3`` file in QGIS's native Model Designer window if GUI is available."""
+    if not model_path or not os.path.isfile(model_path):
+        return False
+    try:
+        from qgis.PyQt.QtWidgets import QApplication
+
+        if QApplication.instance() is None:
+            return False
+    except Exception:
+        return False
+
+    parent = None
+    if iface is not None and hasattr(iface, "mainWindow") and callable(iface.mainWindow):
+        try:
+            parent = iface.mainWindow()
+        except Exception:
+            parent = None
+
+    try:
+        from qgis.gui import QgsModelDesignerDialog
+
+        dlg = QgsModelDesignerDialog(parent)
+        dlg.loadModel(model_path)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+        _OPEN_MODEL_DESIGNERS.append(dlg)
+        if len(_OPEN_MODEL_DESIGNERS) > 8:
+            del _OPEN_MODEL_DESIGNERS[:-8]
+        return True
+    except Exception:
+        pass
+
+    try:
+        from qgis.core import QgsProcessingModelAlgorithm
+
+        _ensure_qgis_processing_importable()
+        from processing.modeler.ModelerDialog import ModelerDialog  # type: ignore
+
+        alg = QgsProcessingModelAlgorithm()
+        if not alg.fromFile(model_path):
+            return False
+        dlg = ModelerDialog.create(alg)
+        if dlg is not None:
+            dlg.show()
+            dlg.raise_()
+            dlg.activateWindow()
+            _OPEN_MODEL_DESIGNERS.append(dlg)
+            if len(_OPEN_MODEL_DESIGNERS) > 8:
+                del _OPEN_MODEL_DESIGNERS[:-8]
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _build_model_input_param(spec: dict[str, Any]):
+    """Build a ``QgsProcessingParameterDefinition`` from a JSON input spec."""
+    from qgis.core import (
+        QgsProcessingParameterBoolean,
+        QgsProcessingParameterCrs,
+        QgsProcessingParameterExtent,
+        QgsProcessingParameterField,
+        QgsProcessingParameterNumber,
+        QgsProcessingParameterRasterLayer,
+        QgsProcessingParameterString,
+        QgsProcessingParameterVectorLayer,
+    )
+
+    name = str(spec.get("name") or "").strip()
+    if not name:
+        raise ValueError("Every model input requires a non-empty 'name'.")
+    desc = str(spec.get("description") or name.replace("_", " ").title()).strip()
+    kind = str(spec.get("type") or "vector").strip().lower()
+    optional = bool(spec.get("optional", False))
+    default = spec.get("default")
+
+    if kind in ("vector", "vector_layer", "layer"):
+        return QgsProcessingParameterVectorLayer(name, desc, defaultValue=default, optional=optional)
+    if kind in ("raster", "raster_layer"):
+        return QgsProcessingParameterRasterLayer(name, desc, defaultValue=default, optional=optional)
+    if kind in ("number", "float", "double"):
+        return QgsProcessingParameterNumber(
+            name,
+            desc,
+            QgsProcessingParameterNumber.Type.Double,
+            defaultValue=float(default) if default is not None else 0.0,
+            optional=optional,
+        )
+    if kind in ("int", "integer"):
+        return QgsProcessingParameterNumber(
+            name,
+            desc,
+            QgsProcessingParameterNumber.Type.Integer,
+            defaultValue=int(default) if default is not None else 0,
+            optional=optional,
+        )
+    if kind in ("string", "text", "str"):
+        return QgsProcessingParameterString(
+            name,
+            desc,
+            defaultValue=str(default) if default is not None else "",
+            optional=optional,
+        )
+    if kind in ("boolean", "bool"):
+        return QgsProcessingParameterBoolean(
+            name,
+            desc,
+            defaultValue=bool(default) if default is not None else False,
+            optional=optional,
+        )
+    if kind == "field":
+        parent_layer = str(spec.get("parent_layer") or spec.get("layer_param") or "")
+        return QgsProcessingParameterField(
+            name,
+            desc,
+            defaultValue=str(default) if default is not None else None,
+            parentLayerParameterName=parent_layer,
+            optional=optional,
+        )
+    if kind == "crs":
+        return QgsProcessingParameterCrs(
+            name,
+            desc,
+            defaultValue=str(default) if default is not None else "EPSG:4326",
+            optional=optional,
+        )
+    if kind == "extent":
+        return QgsProcessingParameterExtent(
+            name,
+            desc,
+            defaultValue=str(default) if default is not None else None,
+            optional=optional,
+        )
+    raise ValueError(
+        f"Unsupported model input type '{kind}' for '{name}'. "
+        "Use vector, raster, number, int, string, boolean, field, crs, or extent."
+    )
+
+
+def _compute_step_depths(step_ids: list[str], deps_by_id: dict[str, list[str]]) -> dict[str, int]:
+    """Compute topological column depth for clean non-overlapping Model Designer layout."""
+    memo: dict[str, int] = {}
+    visiting: set[str] = set()
+    known = set(step_ids)
+
+    def _depth(sid: str) -> int:
+        if sid in memo:
+            return memo[sid]
+        if sid in visiting:
+            return 0
+        visiting.add(sid)
+        d = 0
+        for dep in deps_by_id.get(sid, []):
+            if dep in known:
+                d = max(d, _depth(dep) + 1)
+        visiting.discard(sid)
+        memo[sid] = d
+        return d
+
+    for sid in step_ids:
+        _depth(sid)
+    return memo
+
+
+def build_qgis_model3(
+    model_name: str,
+    steps: list[dict[str, Any]],
+    inputs: Optional[list[dict[str, Any]]] = None,
+    output_path: str = "",
+    group_name: str = "AeryQGIS",
+    open_in_designer: bool = False,
+    iface=None,
+) -> dict[str, Any]:
+    """Build, validate, save, and optionally open a real wired QGIS ``.model3`` workflow."""
+    from qgis.core import (
+        QgsApplication,
+        QgsProcessingModelAlgorithm,
+        QgsProcessingModelChildAlgorithm,
+        QgsProcessingModelChildDependency,
+        QgsProcessingModelChildParameterSource,
+        QgsProcessingModelOutput,
+        QgsProcessingModelParameter,
+    )
+    from qgis.PyQt.QtCore import QPointF
+
+    if not steps or not isinstance(steps, list):
+        raise ValueError("Provide at least one step in `steps`.")
+
+    clean_name = str(model_name or "Aery Workflow").strip() or "Aery Workflow"
+    out_path = _resolve_model_output_path(clean_name, output_path)
+    registry = QgsApplication.processingRegistry()
+    has_registry = bool(registry and len(registry.algorithms()) > 0)
+
+    model = QgsProcessingModelAlgorithm(clean_name, str(group_name or "AeryQGIS"))
+
+    # 1. Declare model inputs in column 0
+    declared_inputs: set[str] = set()
+    input_names: list[str] = []
+    for idx, spec in enumerate(inputs or []):
+        if not isinstance(spec, dict):
+            continue
+        pdef = _build_model_input_param(spec)
+        pname = pdef.name()
+        if pname in declared_inputs:
+            raise ValueError(f"Duplicate model input name '{pname}'.")
+        comp = QgsProcessingModelParameter(pname)
+        comp.setPosition(QPointF(120.0, 100.0 + idx * 110.0))
+        model.addModelParameter(pdef, comp)
+        declared_inputs.add(pname)
+        input_names.append(pname)
+
+    # 2. Assign stable step IDs and collect dependencies for layout
+    step_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            raise ValueError(f"Step {idx + 1} must be an object.")
+        alg_id = str(step.get("algorithm_id") or step.get("algorithm") or "").strip()
+        if not alg_id:
+            raise ValueError(f"Step {idx + 1} is missing 'algorithm_id'.")
+        if has_registry and registry.algorithmById(alg_id) is None:
+            raise ValueError(
+                f"Unknown QGIS processing algorithm '{alg_id}' in step {idx + 1}. "
+                "Verify algorithm IDs with discover_qgis_algorithms first."
+            )
+        raw_id = str(step.get("id") or f"{re.sub(r'[^a-zA-Z0-9_]+', '_', alg_id)}_{idx + 1}").strip()
+        cid = raw_id
+        if cid in seen_ids:
+            cid = f"{raw_id}_{idx + 1}"
+        seen_ids.add(cid)
+        step_ids.append(cid)
+
+    known_step_ids = set(step_ids)
+    deps_by_id: dict[str, list[str]] = {}
+    for idx, step in enumerate(steps):
+        cid = step_ids[idx]
+        deps: list[str] = []
+        raw_deps = step.get("dependencies") or []
+        if isinstance(raw_deps, list):
+            for d in raw_deps:
+                ds = str(d).strip()
+                if ds and ds not in deps:
+                    if ds not in known_step_ids:
+                        raise ValueError(f"Step '{cid}' depends on unknown step '{ds}'.")
+                    deps.append(ds)
+        for pv in (step.get("parameters") or {}).values():
+            if isinstance(pv, dict) and pv.get("from_step"):
+                ds = str(pv["from_step"]).strip()
+                if ds not in known_step_ids:
+                    raise ValueError(f"Step '{cid}' references unknown step '{ds}'.")
+                if ds not in deps:
+                    deps.append(ds)
+            elif isinstance(pv, str) and pv.startswith("$step:"):
+                ref = pv[len("$step:"):].split(".", 1)[0].strip()
+                if ref not in known_step_ids:
+                    raise ValueError(f"Step '{cid}' references unknown step '{ref}'.")
+                if ref not in deps:
+                    deps.append(ref)
+        deps_by_id[cid] = deps
+
+    depths = _compute_step_depths(step_ids, deps_by_id)
+    row_counts: dict[int, int] = {}
+    any_declared_output = False
+    children_info: list[tuple[Any, float, float, dict[str, Any]]] = []
+
+    # 3. Build child algorithms with wired parameter sources & clean layout
+    for idx, step in enumerate(steps):
+        cid = step_ids[idx]
+        alg_id = str(step.get("algorithm_id") or step.get("algorithm") or "").strip()
+        child = QgsProcessingModelChildAlgorithm(alg_id)
+        child.setChildId(cid)
+        child.setDescription(str(step.get("description") or f"Step {idx + 1}: {alg_id}"))
+
+        depth = depths.get(cid, 0)
+        row = row_counts.get(depth, 0)
+        row_counts[depth] = row + 1
+        sx = 400.0 + depth * 290.0
+        sy = 100.0 + row * 130.0
+        child.setPosition(QPointF(sx, sy))
+
+        explicit_deps = step.get("dependencies") or []
+        if isinstance(explicit_deps, list) and explicit_deps:
+            child.setDependencies(
+                [QgsProcessingModelChildDependency(str(d).strip()) for d in explicit_deps if str(d).strip()]
+            )
+
+        raw_params = step.get("parameters") or {}
+        if isinstance(raw_params, dict):
+            for pk, pv in raw_params.items():
+                if pv is None or str(pk).upper() == "OUTPUT":
+                    continue
+                if isinstance(pv, dict):
+                    if "model_input" in pv:
+                        iname = str(pv["model_input"]).strip()
+                        if iname not in declared_inputs:
+                            raise ValueError(
+                                f"Step '{cid}' parameter '{pk}' references undeclared model input '{iname}'."
+                            )
+                        src = QgsProcessingModelChildParameterSource.fromModelParameter(iname)
+                    elif "from_step" in pv:
+                        sid = str(pv["from_step"]).strip()
+                        oname = str(pv.get("output") or "OUTPUT").strip() or "OUTPUT"
+                        src = QgsProcessingModelChildParameterSource.fromChildOutput(sid, oname)
+                    elif "expression" in pv:
+                        src = QgsProcessingModelChildParameterSource.fromExpression(str(pv["expression"]))
+                    else:
+                        src = QgsProcessingModelChildParameterSource.fromStaticValue(pv)
+                elif isinstance(pv, str) and pv.startswith("$input:"):
+                    iname = pv[len("$input:"):].strip()
+                    if iname not in declared_inputs:
+                        raise ValueError(
+                            f"Step '{cid}' parameter '{pk}' references undeclared model input '{iname}'."
+                        )
+                    src = QgsProcessingModelChildParameterSource.fromModelParameter(iname)
+                elif isinstance(pv, str) and pv.startswith("$step:"):
+                    body = pv[len("$step:"):].strip()
+                    if "." in body:
+                        sid, oname = body.split(".", 1)
+                    else:
+                        sid, oname = body, "OUTPUT"
+                    src = QgsProcessingModelChildParameterSource.fromChildOutput(sid.strip(), oname.strip() or "OUTPUT")
+                else:
+                    src = QgsProcessingModelChildParameterSource.fromStaticValue(pv)
+                child.addParameterSources(str(pk), [src])
+
+        raw_outputs = step.get("outputs") or {}
+        model_outputs: dict[str, Any] = {}
+        if isinstance(raw_outputs, dict) and raw_outputs:
+            for oidx, (child_out_name, out_label) in enumerate(raw_outputs.items()):
+                label_str = str(out_label or child_out_name).strip()
+                out_slug = re.sub(r"[^a-zA-Z0-9_]+", "_", label_str.lower()).strip("_") or f"out_{idx + 1}"
+                out = QgsProcessingModelOutput(out_slug, label_str)
+                out.setChildId(cid)
+                out.setChildOutputName(str(child_out_name))
+                out.setPosition(QPointF(sx + 270.0, sy + oidx * 80.0))
+                model_outputs[out_slug] = out
+            child.setModelOutputs(model_outputs)
+            any_declared_output = True
+
+        children_info.append((child, sx, sy, step))
+        model.addChildAlgorithm(child)
+
+    # Auto-declare terminal output(s) when no step declared any output
+    if not any_declared_output and children_info:
+        last_child, lx, ly, _ = children_info[-1]
+        out_name = "output"
+        out = QgsProcessingModelOutput(out_name, f"{clean_name} Output")
+        out.setChildId(last_child.childId())
+        out.setChildOutputName("OUTPUT")
+        out.setPosition(QPointF(lx + 270.0, ly))
+        last_child.setModelOutputs({out_name: out})
+        model.setChildAlgorithm(last_child)
+
+    model.updateDestinationParameters()
+    val_ok, val_issues = model.validate()
+    if not model.toFile(out_path) or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
+        raise RuntimeError(f"QGIS failed to write .model3 file to '{out_path}'.")
+
+    # Verify round-trip reload
+    reloaded = QgsProcessingModelAlgorithm()
+    reloaded_ok = bool(reloaded.fromFile(out_path))
+    if not reloaded_ok:
+        raise RuntimeError(f"Saved .model3 file '{out_path}' failed round-trip reload.")
+
+    dest_params = [p.name() for p in reloaded.destinationParameterDefinitions()]
+    opened = _open_model_in_designer(out_path, iface=iface) if open_in_designer else False
+
+    return {
+        "success": True,
+        "model_name": clean_name,
+        "path": out_path,
+        "bytes": os.path.getsize(out_path),
+        "step_count": len(reloaded.childAlgorithms()),
+        "input_parameters": input_names,
+        "destination_parameters": dest_params,
+        "validation_ok": bool(val_ok),
+        "validation_issues": [str(x) for x in (val_issues or [])],
+        "opened_in_designer": opened,
+    }
+
+
+def run_qgis_model3(
+    model_path: str,
+    parameters: Optional[dict[str, Any]] = None,
+    load_outputs: bool = True,
+    output_dir: str = "",
+    auto_order: bool = True,
+    iface=None,
+) -> dict[str, Any]:
+    """Execute a saved QGIS ``.model3`` file and optionally mount its outputs onto the map canvas."""
+    import time
+    from qgis.core import (
+        QgsMapLayer,
+        QgsProcessing,
+        QgsProcessingContext,
+        QgsProcessingFeedback,
+        QgsProcessingModelAlgorithm,
+        QgsProcessingParameterMapLayer,
+        QgsProcessingParameterRasterDestination,
+        QgsProcessingParameterRasterLayer,
+        QgsProcessingParameterVectorLayer,
+        QgsProject,
+        QgsRasterLayer,
+        QgsVectorLayer,
+    )
+
+    t0 = time.monotonic()
+    resolved_path = _resolve_existing_model_path(model_path)
+    model = QgsProcessingModelAlgorithm()
+    if not model.fromFile(resolved_path):
+        raise RuntimeError(f"Failed to load QGIS model from '{resolved_path}'.")
+
+    processing = _ensure_qgis_processing_importable()
+    proj = QgsProject.instance()
+    run_params: dict[str, Any] = {}
+    user_params = dict(parameters or {})
+
+    # Resolve layer names/ids for layer parameters
+    param_defs = {p.name(): p for p in model.parameterDefinitions()}
+    for pk, pv in user_params.items():
+        pdef = param_defs.get(pk)
+        if (
+            isinstance(pv, str)
+            and pdef is not None
+            and isinstance(
+                pdef,
+                (QgsProcessingParameterVectorLayer, QgsProcessingParameterRasterLayer, QgsProcessingParameterMapLayer),
+            )
+            and not os.path.exists(pv)
+        ):
+            match = proj.mapLayer(pv)
+            if match is None:
+                named = proj.mapLayersByName(pv)
+                match = named[0] if named else None
+            run_params[pk] = match if match is not None else pv
+        else:
+            run_params[pk] = pv
+
+    # Populate missing destination parameters
+    if output_dir and str(output_dir).strip():
+        os.makedirs(str(output_dir).strip(), exist_ok=True)
+    for dest in model.destinationParameterDefinitions():
+        dname = dest.name()
+        if dname in run_params:
+            continue
+        if output_dir and str(output_dir).strip():
+            ext = ".tif" if isinstance(dest, QgsProcessingParameterRasterDestination) else ".gpkg"
+            run_params[dname] = os.path.join(str(output_dir).strip(), f"{dname}{ext}")
+        else:
+            run_params[dname] = QgsProcessing.TEMPORARY_OUTPUT
+
+    ctx = QgsProcessingContext()
+    ctx.setProject(proj)
+    fb = QgsProcessingFeedback()
+    results = processing.run(model, run_params, context=ctx, feedback=fb)
+
+    loaded_layers: list[dict[str, Any]] = []
+    serialized_outputs: dict[str, Any] = {}
+    if isinstance(results, dict):
+        for rk, rv in results.items():
+            if rv is None:
+                continue
+            lyr = None
+            if load_outputs:
+                if isinstance(rv, QgsMapLayer):
+                    lyr = rv
+                elif isinstance(rv, str) and rv:
+                    lyr = ctx.takeResultLayer(rv)
+                    if lyr is None and os.path.isfile(rv):
+                        ext = os.path.splitext(rv)[1].lower()
+                        if ext in (".tif", ".tiff", ".img", ".vrt", ".asc"):
+                            cand = QgsRasterLayer(rv, rk)
+                        else:
+                            cand = QgsVectorLayer(rv, rk, "ogr")
+                        if cand.isValid():
+                            lyr = cand
+                if lyr is not None and lyr.isValid():
+                    if not lyr.name():
+                        lyr.setName(str(rk))
+                    proj.addMapLayer(lyr)
+                    info: dict[str, Any] = {
+                        "name": lyr.name(),
+                        "id": lyr.id(),
+                        "output_key": rk,
+                    }
+                    if isinstance(lyr, QgsVectorLayer):
+                        info["type"] = "vector"
+                        info["feature_count"] = int(lyr.featureCount())
+                    elif isinstance(lyr, QgsRasterLayer):
+                        info["type"] = "raster"
+                        info["width"] = int(lyr.width())
+                        info["height"] = int(lyr.height())
+                    loaded_layers.append(info)
+            serialized_outputs[rk] = lyr.name() if isinstance(lyr, QgsMapLayer) else str(rv)
+
+    if auto_order and loaded_layers:
+        try:
+            reorder_layers_cartographically(mode="auto", iface=iface)
+        except Exception:
+            pass
+    if iface is not None and hasattr(iface, "mapCanvas"):
+        try:
+            iface.mapCanvas().refresh()
+        except Exception:
+            pass
+
+    return {
+        "success": True,
+        "model_name": model.displayName() or model.name(),
+        "model_path": resolved_path,
+        "outputs": serialized_outputs,
+        "loaded_layers": loaded_layers,
+        "duration_ms": int((time.monotonic() - t0) * 1000),
+    }
+
+
 def export_qgis_model3(
     model_name: str,
     output_path: str = "",
     steps: Optional[list[dict[str, Any]]] = None,
     group_name: str = "AeryQGIS",
+    open_in_designer: bool = False,
     iface=None,
 ) -> dict[str, Any]:
-    """Export processing steps (explicit or recorded from this session) as a QGIS ``.model3`` file."""
+    """Export processing steps (explicit or recorded from this session) as a wired QGIS ``.model3`` file."""
     from qgis.core import (
         QgsProcessingModelAlgorithm,
         QgsProcessingModelChildAlgorithm,
         QgsProcessingModelChildParameterSource,
-        QgsProject,
+        QgsProcessingModelOutput,
     )
+    from qgis.PyQt.QtCore import QPointF
 
     steps_used = list(steps) if steps else []
     if not steps_used:
@@ -800,42 +1373,75 @@ def export_qgis_model3(
         )
 
     clean_name = str(model_name or "Aery Workflow").strip() or "Aery Workflow"
-    slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", clean_name).strip("_") or "aery_workflow"
-    if output_path and str(output_path).strip():
-        out_path = str(output_path).strip()
-        if not out_path.lower().endswith(".model3"):
-            out_path += ".model3"
-    else:
-        proj_file = QgsProject.instance().fileName()
-        base_dir = os.path.join(os.path.dirname(proj_file), "models") if proj_file else tempfile.gettempdir()
-        out_path = os.path.join(base_dir, f"{slug}.model3")
-
-    parent_dir = os.path.dirname(os.path.abspath(out_path))
-    if parent_dir:
-        os.makedirs(parent_dir, exist_ok=True)
+    out_path = _resolve_model_output_path(clean_name, output_path)
 
     model = QgsProcessingModelAlgorithm(clean_name, str(group_name or "AeryQGIS"))
+    output_producers: dict[str, tuple[str, str]] = {}
+    step_ids: list[str] = []
+    deps_by_id: dict[str, list[str]] = {}
+    built_steps: list[tuple[Any, dict[str, Any]]] = []
+
     for idx, step in enumerate(steps_used):
         alg_id = str(step.get("algorithm_id") or step.get("algorithm") or "").strip()
         if not alg_id:
             continue
-        child = QgsProcessingModelChildAlgorithm(alg_id)
         cid = f"{re.sub(r'[^a-zA-Z0-9_]+', '_', alg_id)}_{idx + 1}"
+        child = QgsProcessingModelChildAlgorithm(alg_id)
         child.setChildId(cid)
         child.setDescription(str(step.get("description") or f"Step {idx + 1}: {alg_id}"))
         raw_params = step.get("parameters") or {}
+        deps: list[str] = []
         if isinstance(raw_params, dict):
             for pk, pv in raw_params.items():
                 if pv is None or str(pk).upper() == "OUTPUT":
                     continue
-                if isinstance(pv, (str, int, float, bool)):
+                if isinstance(pv, str) and pv in output_producers:
+                    prev_cid, prev_out = output_producers[pv]
+                    src = QgsProcessingModelChildParameterSource.fromChildOutput(prev_cid, prev_out)
+                    if prev_cid not in deps:
+                        deps.append(prev_cid)
+                    child.addParameterSources(str(pk), [src])
+                elif isinstance(pv, (str, int, float, bool)):
                     src = QgsProcessingModelChildParameterSource.fromStaticValue(pv)
                     child.addParameterSources(str(pk), [src])
-        model.addChildAlgorithm(child)
+        raw_outs = step.get("outputs") or {}
+        if isinstance(raw_outs, dict):
+            for out_key, out_val in raw_outs.items():
+                if isinstance(out_val, str) and out_val.strip():
+                    output_producers[out_val] = (cid, str(out_key))
+        step_ids.append(cid)
+        deps_by_id[cid] = deps
+        built_steps.append((child, step))
 
+    depths = _compute_step_depths(step_ids, deps_by_id)
+    row_counts: dict[int, int] = {}
+    last_placed: Optional[tuple[Any, float, float]] = None
+    for idx, (child, _step) in enumerate(built_steps):
+        cid = child.childId()
+        depth = depths.get(cid, idx)
+        row = row_counts.get(depth, 0)
+        row_counts[depth] = row + 1
+        sx = 260.0 + depth * 280.0
+        sy = 100.0 + row * 120.0
+        child.setPosition(QPointF(sx, sy))
+        model.addChildAlgorithm(child)
+        last_placed = (child, sx, sy)
+
+    if last_placed is not None:
+        last_child, lx, ly = last_placed
+        out = QgsProcessingModelOutput("output", f"{clean_name} Output")
+        out.setChildId(last_child.childId())
+        out.setChildOutputName("OUTPUT")
+        out.setPosition(QPointF(lx + 260.0, ly))
+        last_child.setModelOutputs({"output": out})
+        model.setChildAlgorithm(last_child)
+
+    model.updateDestinationParameters()
     ok = model.toFile(out_path)
     if not ok or not os.path.isfile(out_path) or os.path.getsize(out_path) == 0:
         raise RuntimeError(f"QGIS failed to export .model3 file to '{out_path}'.")
+
+    opened = _open_model_in_designer(out_path, iface=iface) if open_in_designer else False
 
     return {
         "success": True,
@@ -843,6 +1449,7 @@ def export_qgis_model3(
         "path": out_path,
         "step_count": len(model.childAlgorithms()),
         "bytes": os.path.getsize(out_path),
+        "opened_in_designer": opened,
     }
 
 
@@ -1054,8 +1661,8 @@ def register_pro_gis_tools(registry: Any) -> None:
     registry.register({
         "name": "export_processing_model",
         "description": (
-            "Export executed session processing steps (or an explicit steps list) as a reusable QGIS "
-            "Graphical Modeler (.model3) file."
+            "Export executed session processing steps (or an explicit steps list) as a reusable, "
+            "auto-wired QGIS Model Designer (.model3) file."
         ),
         "parameters": {
             "type": "object",
@@ -1068,10 +1675,67 @@ def register_pro_gis_tools(registry: Any) -> None:
                     "items": {"type": "object"},
                 },
                 "group_name": {"type": "string", "default": "AeryQGIS"},
+                "open_in_designer": {"type": "boolean", "description": "Open the saved .model3 in QGIS's native Model Designer window.", "default": False},
             },
             "required": ["model_name"],
         },
         "execute": _run_helper("export_qgis_model3", {}, has_iface=True),
+    })
+
+    registry.register({
+        "name": "build_processing_model",
+        "description": (
+            "Build, validate, lay out, and save a real wired QGIS Model Designer (.model3) workflow "
+            "with declared inputs, wired child outputs, and optional open_in_designer=true."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "model_name": {"type": "string", "description": "Human-readable model name."},
+                "inputs": {
+                    "type": "array",
+                    "description": "Declared model inputs: [{name, type: vector|raster|number|int|string|boolean|field|crs|extent, description, default, optional}].",
+                    "items": {"type": "object"},
+                },
+                "steps": {
+                    "type": "array",
+                    "description": (
+                        "Ordered workflow steps: [{id, algorithm_id, description, parameters, dependencies, outputs}]. "
+                        "Reference inputs via '$input:<name>' or {model_input: '<name>'}, upstream outputs via "
+                        "'$step:<id>.<out>' or {from_step: '<id>', output: '<out>'}, or expressions via {expression: '...'}."
+                    ),
+                    "items": {"type": "object"},
+                },
+                "output_path": {"type": "string", "default": ""},
+                "group_name": {"type": "string", "default": "AeryQGIS"},
+                "open_in_designer": {"type": "boolean", "default": False},
+            },
+            "required": ["model_name", "steps"],
+        },
+        "execute": _run_helper("build_qgis_model3", {}, has_iface=True),
+    })
+
+    registry.register({
+        "name": "run_processing_model",
+        "description": (
+            "Execute a saved QGIS Model Designer (.model3) file via QGIS Processing, mount its "
+            "output layers onto the map canvas, and auto-order layers."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "model_path": {"type": "string", "description": "Path or filename of the .model3 model."},
+                "parameters": {
+                    "type": "object",
+                    "description": "Model input values keyed by parameter name (open layer names/ids resolve automatically).",
+                },
+                "load_outputs": {"type": "boolean", "default": True},
+                "output_dir": {"type": "string", "description": "Optional directory to write outputs (defaults to temporary layers).", "default": ""},
+                "auto_order": {"type": "boolean", "default": True},
+            },
+            "required": ["model_path"],
+        },
+        "execute": _run_helper("run_qgis_model3", {}, has_iface=True),
     })
 
     registry.register({

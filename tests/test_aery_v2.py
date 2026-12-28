@@ -396,7 +396,7 @@ def test_curated_tool_registry_surface():
 
     reg = ToolRegistry(executor=None, iface=None, agent=None)
     names = set(reg._tools.keys())
-    assert len(names) == 59
+    assert len(names) == 61
     assert names == CURATED_QGIS_TOOLS
 
     for required in (
@@ -6138,7 +6138,7 @@ def test_wave3_auto_checkpoint_and_auto_persist_hooks(qgis_app, tmp_path):
     from aery_plugin.prompts import build_system_prompt
     from aery_plugin.tool_policy import CURATED_QGIS_TOOLS
 
-    assert len(CURATED_QGIS_TOOLS) == 59
+    assert len(CURATED_QGIS_TOOLS) == 61
     assert len(build_system_prompt("test", "2 layers loaded")) < 6000
 
     proj = QgsProject.instance()
@@ -7095,7 +7095,7 @@ def test_ui_sidebar_settings_dialog_organization(qgis_app, tmp_path):
         assert fake_tools._permission_mode == "plan"
 
         dlg._select_page_index(4)
-        assert "59 curated tools" in dlg._tools_summary_lbl.text()
+        assert "61 curated tools" in dlg._tools_summary_lbl.text()
 
         # Backward-compat _tabs navigation
         dlg._tabs.setCurrentIndex(1)
@@ -10987,8 +10987,167 @@ def test_purpose_layer_grouping_and_safe_retirement(qgis_app):
     proj.clear()
 
     # Standing invariants untouched
-    assert len(CURATED_QGIS_TOOLS) == 59
+    assert len(CURATED_QGIS_TOOLS) == 61
     assert len(build_system_prompt("test", "2 layers loaded")) < 6000
+
+
+def test_model_designer_build_run_open_and_auto_wired_export(qgis_app, tmp_path):
+    """End-to-end QGIS Model Designer (.model3) build, validate, open, run, and auto-wired export."""
+    import os
+    import pytest
+    from qgis.core import (
+        Qgis,
+        QgsFeature,
+        QgsGeometry,
+        QgsPointXY,
+        QgsProcessingModelAlgorithm,
+        QgsProcessingModelChildParameterSource,
+        QgsProject,
+        QgsVectorLayer,
+    )
+    from aery_plugin.prompts import build_system_prompt
+    from aery_plugin.tool_policy import CURATED_QGIS_TOOLS
+    from aery_plugin.tool_pro_gis import (
+        _OPEN_MODEL_DESIGNERS,
+        build_qgis_model3,
+        export_qgis_model3,
+        run_qgis_model3,
+    )
+    from aery_plugin.tools import ToolRegistry
+
+    # 1. Registry + policy + prompt budget
+    reg = ToolRegistry(None, None)
+    reg_names = {t["function"]["name"] for t in reg.list_tools()}
+    assert "build_processing_model" in reg_names
+    assert "run_processing_model" in reg_names
+    assert "build_processing_model" in CURATED_QGIS_TOOLS
+    assert "run_processing_model" in CURATED_QGIS_TOOLS
+    assert len(CURATED_QGIS_TOOLS) == 61
+    assert len(build_system_prompt("test", "2 layers loaded")) < 6000
+
+    # 2. Unknown algorithm rejected upfront
+    with pytest.raises(ValueError, match="Unknown QGIS processing algorithm"):
+        build_qgis_model3(
+            model_name="Bad Model",
+            steps=[{"algorithm_id": "native:does_not_exist_xyz", "parameters": {}}],
+            output_path=str(tmp_path / "bad.model3"),
+        )
+
+    # 3. Build wired 2-step model (buffer -> dissolve) with inputs, outputs, layout, and Designer open
+    model_path = str(tmp_path / "buffer_dissolve.model3")
+    built = build_qgis_model3(
+        model_name="Buffer And Dissolve",
+        inputs=[
+            {"name": "input_layer", "type": "vector", "description": "Input Points"},
+            {"name": "buffer_dist", "type": "number", "description": "Buffer Distance", "default": 0.01},
+        ],
+        steps=[
+            {
+                "id": "buf",
+                "algorithm_id": "native:buffer",
+                "description": "Buffer input points",
+                "parameters": {
+                    "INPUT": "$input:input_layer",
+                    "DISTANCE": {"model_input": "buffer_dist"},
+                    "SEGMENTS": 8,
+                },
+            },
+            {
+                "id": "dis",
+                "algorithm_id": "native:dissolve",
+                "description": "Dissolve overlapping buffers",
+                "parameters": {
+                    "INPUT": "$step:buf.OUTPUT",
+                },
+                "outputs": {"OUTPUT": "Dissolved Buffer"},
+            },
+        ],
+        output_path=model_path,
+        open_in_designer=True,
+    )
+    assert built["success"] is True
+    assert os.path.isfile(model_path)
+    assert built["bytes"] > 0
+    assert built["step_count"] == 2
+    assert built["validation_ok"] is True
+    assert built["destination_parameters"]
+    assert built["opened_in_designer"] is True
+    for dlg in list(_OPEN_MODEL_DESIGNERS):
+        try:
+            dlg.close()
+        except Exception:
+            pass
+    _OPEN_MODEL_DESIGNERS.clear()
+
+    # Check non-overlapping layout and child wiring on reloaded model
+    reloaded = QgsProcessingModelAlgorithm()
+    assert reloaded.fromFile(model_path)
+    buf_child = reloaded.childAlgorithm("buf")
+    dis_child = reloaded.childAlgorithm("dis")
+    assert buf_child.position().x() < dis_child.position().x()
+    dis_sources = dis_child.parameterSources().get("INPUT", [])
+    assert dis_sources
+    assert dis_sources[0].source() == Qgis.ProcessingModelChildParameterSource.ChildOutput
+    assert dis_sources[0].outputChildId() == "buf"
+
+    # 4. Run saved .model3 against real QGIS memory layer (2 overlapping points -> 1 dissolved polygon)
+    proj = QgsProject.instance()
+    proj.clear()
+    vl = QgsVectorLayer("Point?crs=EPSG:4326", "Test Points", "memory")
+    pr = vl.dataProvider()
+    f1 = QgsFeature()
+    f1.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(0.0, 0.0)))
+    f2 = QgsFeature()
+    f2.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(0.005, 0.0)))
+    assert pr.addFeatures([f1, f2])
+    proj.addMapLayer(vl)
+
+    try:
+        ran = run_qgis_model3(
+            model_path=model_path,
+            parameters={"input_layer": "Test Points", "buffer_dist": 0.01},
+            load_outputs=True,
+            auto_order=False,
+        )
+        assert ran["success"] is True
+        assert ran["loaded_layers"]
+        out_info = ran["loaded_layers"][0]
+        assert out_info["type"] == "vector"
+        assert out_info["feature_count"] == 1
+        assert proj.mapLayer(out_info["id"]) is not None
+    finally:
+        proj.clear()
+
+    # 5. Upgraded export_qgis_model3 auto-wires upstream -> downstream steps and lays out nodes
+    exp_path = str(tmp_path / "exported_wired.model3")
+    exported = export_qgis_model3(
+        model_name="Exported Wired Workflow",
+        output_path=exp_path,
+        steps=[
+            {
+                "algorithm_id": "native:buffer",
+                "parameters": {"INPUT": "source_pts", "DISTANCE": 50},
+                "outputs": {"OUTPUT": "memory:buf_out"},
+            },
+            {
+                "algorithm_id": "native:dissolve",
+                "parameters": {"INPUT": "memory:buf_out"},
+                "outputs": {"OUTPUT": "memory:dis_out"},
+            },
+        ],
+    )
+    assert exported["success"] is True
+    assert exported["step_count"] == 2
+    exp_model = QgsProcessingModelAlgorithm()
+    assert exp_model.fromFile(exp_path)
+    children = list(exp_model.childAlgorithms().values())
+    assert len(children) == 2
+    xs = sorted(c.position().x() for c in children)
+    assert xs[0] < xs[1]
+    dis_c = next(c for c in children if c.algorithmId() == "native:dissolve")
+    srcs = dis_c.parameterSources().get("INPUT", [])
+    assert srcs and srcs[0].source() == Qgis.ProcessingModelChildParameterSource.ChildOutput
+    assert exp_model.destinationParameterDefinitions()
 
 
 
