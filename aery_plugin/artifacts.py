@@ -46,7 +46,7 @@ _LAYER_ONLY_FILE_TOOLS = frozenset({
 _FILE_SCAN_TOOLS = frozenset({
     "export_layer", "export_webmap", "multi_map_layout", "georeference_image",
     "create_report_artifact", "export_processing_model", "build_processing_model",
-    "run_processing_model", "project_hygiene",
+    "run_processing_model", "run_sarlab_pipeline", "project_hygiene",
     "analyze_hydrology", "analyze_network_access", "analyze_terrain_advanced",
     "run_qgis_code", "run_processing_algorithm", "run_qgis_algorithms_by_id",
     "chain_processing_algorithms",

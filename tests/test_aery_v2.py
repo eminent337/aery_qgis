@@ -396,7 +396,7 @@ def test_curated_tool_registry_surface():
 
     reg = ToolRegistry(executor=None, iface=None, agent=None)
     names = set(reg._tools.keys())
-    assert len(names) == 61
+    assert len(names) == 62
     assert names == CURATED_QGIS_TOOLS
 
     for required in (
@@ -6138,7 +6138,7 @@ def test_wave3_auto_checkpoint_and_auto_persist_hooks(qgis_app, tmp_path):
     from aery_plugin.prompts import build_system_prompt
     from aery_plugin.tool_policy import CURATED_QGIS_TOOLS
 
-    assert len(CURATED_QGIS_TOOLS) == 61
+    assert len(CURATED_QGIS_TOOLS) == 62
     assert len(build_system_prompt("test", "2 layers loaded")) < 6000
 
     proj = QgsProject.instance()
@@ -7095,7 +7095,7 @@ def test_ui_sidebar_settings_dialog_organization(qgis_app, tmp_path):
         assert fake_tools._permission_mode == "plan"
 
         dlg._select_page_index(4)
-        assert "61 curated tools" in dlg._tools_summary_lbl.text()
+        assert "62 curated tools" in dlg._tools_summary_lbl.text()
 
         # Backward-compat _tabs navigation
         dlg._tabs.setCurrentIndex(1)
@@ -10987,7 +10987,7 @@ def test_purpose_layer_grouping_and_safe_retirement(qgis_app):
     proj.clear()
 
     # Standing invariants untouched
-    assert len(CURATED_QGIS_TOOLS) == 61
+    assert len(CURATED_QGIS_TOOLS) == 62
     assert len(build_system_prompt("test", "2 layers loaded")) < 6000
 
 
@@ -11022,7 +11022,7 @@ def test_model_designer_build_run_open_and_auto_wired_export(qgis_app, tmp_path)
     assert "run_processing_model" in reg_names
     assert "build_processing_model" in CURATED_QGIS_TOOLS
     assert "run_processing_model" in CURATED_QGIS_TOOLS
-    assert len(CURATED_QGIS_TOOLS) == 61
+    assert len(CURATED_QGIS_TOOLS) == 62
     assert len(build_system_prompt("test", "2 layers loaded")) < 6000
 
     # 2. Unknown algorithm rejected upfront
@@ -11148,6 +11148,96 @@ def test_model_designer_build_run_open_and_auto_wired_export(qgis_app, tmp_path)
     srcs = dis_c.parameterSources().get("INPUT", [])
     assert srcs and srcs[0].source() == Qgis.ProcessingModelChildParameterSource.ChildOutput
     assert exp_model.destinationParameterDefinitions()
+
+
+def test_run_sarlab_pipeline_registered_and_graceful_when_missing(monkeypatch):
+    import sys
+    from aery_plugin.prompts import build_system_prompt
+    from aery_plugin.tool_policy import CURATED_QGIS_TOOLS
+    from aery_plugin.tool_pro_gis import run_sarlab_pipeline
+    from aery_plugin.tools import ToolRegistry
+
+    reg = ToolRegistry(None, None)
+    reg_names = {t["function"]["name"] for t in reg.list_tools()}
+    assert "run_sarlab_pipeline" in reg_names
+    assert "run_sarlab_pipeline" in CURATED_QGIS_TOOLS
+    assert len(CURATED_QGIS_TOOLS) == 62
+    assert len(build_system_prompt("test", "2 layers loaded")) < 6000
+
+    monkeypatch.setitem(sys.modules, "sarlab", None)
+    res = run_sarlab_pipeline(preset="info")
+    assert res["success"] is False
+    assert "install_hint" in res
+
+
+def test_run_sarlab_pipeline_mounts_flood_vector_and_insar_raster_in_qgis(qgis_app, tmp_path, monkeypatch):
+    import sys
+    import numpy as np
+    from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
+
+    sarlab_src = "/home/aryee/Desktop/Aerynel/packages/sarlab/src"
+    if sarlab_src not in sys.path:
+        monkeypatch.syspath_prepend(sarlab_src)
+    import sarlab
+    from aery_plugin.tool_pro_gis import run_sarlab_pipeline
+
+    # Create synthetic SAR backscatter GeoTIFF with clear open-water patch
+    rng = np.random.default_rng(7)
+    clean = np.full((64, 64), 0.12, dtype=np.float64)
+    clean[16:48, 16:48] = 0.004
+    noisy = np.maximum(clean * rng.gamma(4.0, 0.25, clean.shape), 1e-4)
+    tif_path = str(tmp_path / "sar_scene.tif")
+    sarlab.write_geotiff(
+        sarlab.RasterProduct(array=noisy, transform=(-0.1, 0.001, 0.0, 5.7, 0.0, -0.001), crs="EPSG:4326"),
+        tif_path,
+    )
+
+    proj = QgsProject.instance()
+    proj.clear()
+    src_lyr = QgsRasterLayer(tif_path, "My_SAR_Scene")
+    assert src_lyr.isValid()
+    proj.addMapLayer(src_lyr)
+
+    # 1. Info preset
+    info = run_sarlab_pipeline(preset="info")
+    assert info["success"] is True
+    assert info["capabilities"]["engine"] == "sarlab"
+
+    # 2. Flood mapping by QGIS layer name -> mounts GeoJSON vector layer
+    flood = run_sarlab_pipeline(
+        preset="sar-flood",
+        input_layer="My_SAR_Scene",
+        output_dir=str(tmp_path / "flood_out"),
+        output_name="flood_extent",
+    )
+    assert flood["success"] is True
+    assert len(flood["loaded_layers"]) == 1
+    assert flood["loaded_layers"][0]["kind"] == "vector"
+    fl = proj.mapLayer(flood["loaded_layers"][0]["id"])
+    assert isinstance(fl, QgsVectorLayer) and fl.isValid() and fl.featureCount() >= 1
+
+    # 3. InSAR unwrap by QGIS layer name -> mounts GeoTIFF raster layer
+    yy, xx = np.mgrid[0:64, 0:64]
+    bowl_mm = -40.0 * np.exp(-(((xx - 32) ** 2 + (yy - 32) ** 2) / 200.0))
+    vel_path = str(tmp_path / "def_bowl.tif")
+    sarlab.write_geotiff(
+        sarlab.RasterProduct(array=bowl_mm, transform=(-0.1, 0.001, 0.0, 5.7, 0.0, -0.001), crs="EPSG:4326"),
+        vel_path,
+    )
+    vel_lyr = QgsRasterLayer(vel_path, "Deform_Bowl")
+    proj.addMapLayer(vel_lyr)
+    unw = run_sarlab_pipeline(
+        preset="insar-unwrap",
+        input_layer="Deform_Bowl",
+        output_dir=str(tmp_path / "insar_out"),
+        output_name="unwrapped_bowl",
+    )
+    assert unw["success"] is True
+    assert len(unw["loaded_layers"]) == 1
+    assert unw["loaded_layers"][0]["kind"] == "raster"
+    ul = proj.mapLayer(unw["loaded_layers"][0]["id"])
+    assert isinstance(ul, QgsRasterLayer) and ul.isValid()
+    proj.clear()
 
 
 

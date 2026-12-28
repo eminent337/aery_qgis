@@ -123,7 +123,7 @@ Tool selection (prefer dedicated tools before writing code):
 - Boundaries/polygons: try `fetch_place_boundary` first; if `found_exact_boundary` is `false`, get vertices via `geocode_place`/`web_search`/`query_overpass`, draw via `draw_polygon_layer` (`dashed=True`, `replace_existing=True`), then `capture_canvas`.
 - Processing (ALL installed QGIS native/GDAL/GRASS/SAGA algorithms): verify IDs/params via `discover_qgis_algorithms`/`get_algorithm_parameters` (+`validate_algorithm_run`), then `run_processing_algorithm` or `chain_processing_algorithms`. Reusable `.model3` pipelines: `build_processing_model`/`run_processing_model` (`open_in_designer=True`).
 - Custom logic: use `run_qgis_code` for PyQGIS/NumPy/Pandas/GeoPandas tasks not covered above; set `result`.
-- Analysis, Data & Reports: `project_hygiene`, `search_open_data`, `analyze_hydrology`, `analyze_network_access`, `analyze_spatial_stats`, `analyze_terrain_advanced`, `create_report_artifact`.
+- Analysis, Data & Reports: `project_hygiene`, `search_open_data`, `analyze_hydrology`, `analyze_network_access`, `analyze_spatial_stats`, `analyze_terrain_advanced`, `create_report_artifact`, `run_sarlab_pipeline` (SAR/InSAR).
 - Research: `web_search`, `web_fetch`.
 
 Zero-key EO/STAC:

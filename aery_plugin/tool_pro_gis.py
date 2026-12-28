@@ -1739,6 +1739,40 @@ def register_pro_gis_tools(registry: Any) -> None:
     })
 
     registry.register({
+        "name": "run_sarlab_pipeline",
+        "description": (
+            "Run zero-SNAP native SAR & InSAR processing via optional 'sarlab' Python library "
+            "(calibration, speckle filter, flood mapping, CCD, complex interferogram, Baran-Goldstein, "
+            "SNAPHU MCF / Weighted-PCG phase unwrapping, atmospheric correction, LOS decomposition, PS extraction). "
+            "Resolves open QGIS layers by name/id and mounts output GeoTIFF/GeoJSON layers onto the canvas."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "preset": {
+                    "type": "string",
+                    "description": "Quick preset: 'info', 'sar-calibrate-speckle', 'sar-flood', 'sar-ccd', 'insar-unwrap', 'los-decompose', 'ps-extract'.",
+                    "default": "",
+                },
+                "input_layer": {"type": "string", "description": "Primary QGIS layer name/id or file path/URL.", "default": ""},
+                "secondary_layer": {"type": "string", "description": "Optional secondary layer/path (for sar-ccd, los-decompose, 2-scene InSAR).", "default": ""},
+                "dem_layer": {"type": "string", "description": "Optional DEM layer/path (for Topo-Phase-Removal or Doin atmospheric correction).", "default": ""},
+                "steps": {
+                    "type": "array",
+                    "description": "Optional custom operator steps: [{id, operator, sources, params}].",
+                    "items": {"type": "object"},
+                },
+                "graph_xml": {"type": "string", "description": "Optional raw GraphXML workflow string.", "default": ""},
+                "params": {"type": "object", "description": "Optional parameter overrides for preset nodes."},
+                "output_dir": {"type": "string", "description": "Optional output directory.", "default": ""},
+                "output_name": {"type": "string", "description": "Optional output filename stem.", "default": ""},
+                "load_outputs": {"type": "boolean", "default": True},
+            },
+        },
+        "execute": _run_helper("run_sarlab_pipeline", {}, has_iface=True),
+    })
+
+    registry.register({
         "name": "load_ogc_layer",
         "description": (
             "Load a live or materialized OGC web service layer (WMS, WMTS, WFS, OGC API Features, "
@@ -2507,3 +2541,243 @@ def create_hillshade_layer(
     if not ok:
         raise RuntimeError(f"Hillshade generation failed: {err}")
     return _mount_and_style()
+
+
+def _resolve_qgis_layer_path(ref: str) -> str:
+    """Resolve an open QGIS layer name/id to a filesystem/GDAL path, or return ref unchanged."""
+    text = str(ref or "").strip()
+    if not text:
+        return ""
+    from qgis.core import QgsProject
+
+    proj = QgsProject.instance()
+    if proj is not None:
+        by_id = proj.mapLayer(text)
+        if by_id is not None:
+            return str(by_id.source()).split("|", 1)[0]
+        for lyr in proj.mapLayers().values():
+            if lyr.name() == text:
+                return str(lyr.source()).split("|", 1)[0]
+        low = text.lower()
+        for lyr in proj.mapLayers().values():
+            if lyr.name().lower() == low:
+                return str(lyr.source()).split("|", 1)[0]
+    return text
+
+
+def run_sarlab_pipeline(
+    preset: str = "",
+    input_layer: str = "",
+    secondary_layer: str = "",
+    dem_layer: str = "",
+    steps: Optional[list[dict[str, Any]]] = None,
+    graph_xml: str = "",
+    params: Optional[dict[str, Any]] = None,
+    output_dir: str = "",
+    output_name: str = "",
+    load_outputs: bool = True,
+    iface: Any = None,
+) -> dict[str, Any]:
+    """Run zero-SNAP native SAR & InSAR graphs via optional ``sarlab`` and mount outputs in QGIS."""
+    try:
+        import sarlab
+    except ImportError:
+        return {
+            "success": False,
+            "error": (
+                "Optional dependency 'sarlab' is not installed in QGIS Python. "
+                "Install with: pip install sarlab  (or pip install 'git+https://github.com/eminent337/sarlab.git')"
+            ),
+            "install_hint": "pip install sarlab snaphu",
+        }
+
+    preset_key = str(preset or "").strip().lower()
+    if preset_key == "info":
+        return {
+            "success": True,
+            "engine": "sarlab",
+            "sarlab_version": getattr(sarlab, "__version__", "unknown"),
+            "capabilities": sarlab.capabilities(),
+        }
+
+    import os
+    import tempfile
+    import time
+    from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
+
+    overrides = dict(params or {})
+    p_in = _resolve_qgis_layer_path(input_layer)
+    s_in = _resolve_qgis_layer_path(secondary_layer)
+    d_in = _resolve_qgis_layer_path(dem_layer)
+
+    if graph_xml and graph_xml.strip():
+        graph = sarlab.Graph.from_xml(graph_xml)
+    elif steps:
+        graph = sarlab.Graph("qgis_sarlab_custom")
+        prev_id: Optional[str] = None
+        for idx, st in enumerate(steps):
+            nid = str(st.get("id") or f"n{idx}")
+            op = str(st.get("operator") or "").strip()
+            if not op:
+                raise ValueError(f"Step {idx} is missing 'operator'.")
+            srcs = st.get("sources")
+            if srcs is None:
+                srcs = [prev_id] if prev_id and op.lower() != "read" else []
+            st_params = dict(st.get("params") or {})
+            if op.lower() == "read":
+                for k in ("scenePath", "file", "path", "productPath"):
+                    if st_params.get(k):
+                        st_params[k] = _resolve_qgis_layer_path(str(st_params[k]))
+            graph.add(nid, op, sources=list(srcs), **st_params)
+            prev_id = nid
+    else:
+        if not p_in:
+            raise ValueError("input_layer is required when running a sarlab preset.")
+        out_stem = str(output_name or preset_key.replace("-", "_") or "sarlab_output")
+        graph = sarlab.Graph(f"qgis_{preset_key or 'sarlab'}")
+        if preset_key == "sar-calibrate-speckle":
+            graph.add("r", "Read", scenePath=p_in)
+            graph.add("c", "Calibration", sources=["r"], outputSigmaBand=overrides.get("outputSigmaBand", "dB"))
+            graph.add("s", "Speckle-Filter", sources=["c"], filter=overrides.get("filter", "Refined Lee"), windowSize=int(overrides.get("windowSize", 5)))
+            graph.add("t", "Terrain-Correction", sources=["s"], outputCrs=overrides.get("outputCrs", "EPSG:4326"))
+            graph.add("w", "Write", sources=["t"], fileName=out_stem)
+        elif preset_key == "sar-flood":
+            graph.add("r", "Read", scenePath=p_in)
+            graph.add("c", "Calibration", sources=["r"], outputSigmaBand="dB")
+            graph.add("s", "Speckle-Filter", sources=["c"], filter=overrides.get("filter", "Refined Lee"), windowSize=int(overrides.get("windowSize", 5)))
+            graph.add(
+                "f",
+                "SAR-Flood-Detection",
+                sources=["s"],
+                thresholdMethod=overrides.get("thresholdMethod", "otsu"),
+                minSizePx=int(overrides.get("minSizePx", 8)),
+                despeckle=bool(overrides.get("despeckle", True)),
+            )
+            graph.add("w", "Write", sources=["f"], fileName=out_stem)
+        elif preset_key == "sar-ccd":
+            if not s_in:
+                raise ValueError("preset='sar-ccd' requires both input_layer and secondary_layer.")
+            graph.add("r1", "Read", scenePath=p_in)
+            graph.add("r2", "Read", scenePath=s_in)
+            graph.add(
+                "ccd",
+                "SAR-Coherent-Change",
+                sources=["r1", "r2"],
+                gammaThreshold=float(overrides.get("gammaThreshold", 0.6)),
+                coherenceWindow=int(overrides.get("coherenceWindow", 7)),
+                minSizePx=int(overrides.get("minSizePx", 12)),
+            )
+            graph.add("w", "Write", sources=["ccd"], fileName=out_stem)
+        elif preset_key == "insar-unwrap":
+            graph.add("r1", "Read", scenePath=p_in)
+            ifg_srcs = ["r1"]
+            if s_in:
+                graph.add("r2", "Read", scenePath=s_in)
+                ifg_srcs.append("r2")
+            graph.add("ifg", "Interferogram", sources=ifg_srcs, coherenceWindow=int(overrides.get("coherenceWindow", 5)))
+            prev = "ifg"
+            if d_in:
+                graph.add("dem", "Read", scenePath=d_in)
+                graph.add(
+                    "topo",
+                    "Topo-Phase-Removal",
+                    sources=[prev, "dem"],
+                    perpBaselineM=float(overrides.get("perpBaselineM", 100.0)),
+                )
+                prev = "topo"
+            graph.add(
+                "gld",
+                "GoldsteinFilter",
+                sources=[prev],
+                alpha=float(overrides.get("alpha", 0.75)),
+                adaptive=bool(overrides.get("adaptive", True)),
+                fftSize=int(overrides.get("fftSize", 64)),
+            )
+            graph.add(
+                "unw",
+                "Phase-Unwrap",
+                sources=["gld"],
+                mode=str(overrides.get("mode", "auto")),
+                outputUnits=str(overrides.get("outputUnits", "mm")),
+            )
+            atmo_srcs = ["unw", "dem"] if d_in else ["unw"]
+            graph.add("atm", "Atmospheric-Correction", sources=atmo_srcs, method=str(overrides.get("atmoMethod", "auto")))
+            graph.add("w", "Write", sources=["atm"], fileName=out_stem)
+        elif preset_key == "los-decompose":
+            if not s_in:
+                raise ValueError("preset='los-decompose' requires both input_layer (ascending) and secondary_layer (descending).")
+            graph.add("asc", "Read", scenePath=p_in)
+            graph.add("desc", "Read", scenePath=s_in)
+            graph.add(
+                "los",
+                "LOS-Decomposition",
+                sources=["asc", "desc"],
+                outputComponent=str(overrides.get("outputComponent", "vertical")),
+            )
+            graph.add("w", "Write", sources=["los"], fileName=out_stem)
+        elif preset_key == "ps-extract":
+            graph.add("r", "Read", scenePath=p_in)
+            graph.add("ifg", "Interferogram", sources=["r"], coherenceWindow=int(overrides.get("coherenceWindow", 5)))
+            graph.add("unw", "Phase-Unwrap", sources=["ifg"], mode=str(overrides.get("mode", "auto")), outputUnits=str(overrides.get("outputUnits", "mm")))
+            graph.add(
+                "ps",
+                "PS-Extraction",
+                sources=["unw"],
+                coherenceThreshold=float(overrides.get("coherenceThreshold", 0.7)),
+                maxPoints=int(overrides.get("maxPoints", 5000)),
+            )
+            graph.add("w", "Write", sources=["ps"], fileName=out_stem)
+        else:
+            raise ValueError(
+                f"Unknown sarlab preset '{preset}'. Choose from: info, sar-calibrate-speckle, sar-flood, sar-ccd, insar-unwrap, los-decompose, ps-extract — or pass steps/graph_xml."
+            )
+
+    issues = graph.validate()
+    if issues:
+        raise ValueError(f"Invalid sarlab graph: {'; '.join(issues)}")
+
+    if output_dir and str(output_dir).strip():
+        out_dir = os.path.abspath(str(output_dir).strip())
+    else:
+        proj_home = QgsProject.instance().homePath() if QgsProject.instance() is not None else ""
+        base_dir = proj_home if proj_home and os.path.isdir(proj_home) else tempfile.gettempdir()
+        out_dir = os.path.join(base_dir, f"aery_sarlab_{int(time.time())}")
+    os.makedirs(out_dir, exist_ok=True)
+
+    res = graph.run(output_dir=out_dir)
+    loaded_layers: list[dict[str, Any]] = []
+    if load_outputs:
+        proj = QgsProject.instance()
+        for out in res.get("outputs", []):
+            p = str(out.get("path") or "")
+            if not p or not os.path.exists(p):
+                continue
+            lyr_name = os.path.splitext(os.path.basename(p))[0]
+            if out.get("output_kind") == "vector":
+                vl = QgsVectorLayer(p, lyr_name, "ogr")
+                if vl.isValid():
+                    proj.addMapLayer(vl)
+                    loaded_layers.append({"name": vl.name(), "id": vl.id(), "kind": "vector", "path": p, "feature_count": vl.featureCount()})
+            else:
+                rl = QgsRasterLayer(p, lyr_name)
+                if rl.isValid():
+                    proj.addMapLayer(rl)
+                    loaded_layers.append({"name": rl.name(), "id": rl.id(), "kind": "raster", "path": p})
+        if loaded_layers:
+            try:
+                auto_order_layers(iface=None)
+            except Exception:
+                pass
+            if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
+                iface.mapCanvas().refresh()
+
+    return {
+        "success": True,
+        "engine": "sarlab",
+        "sarlab_version": getattr(sarlab, "__version__", "unknown"),
+        "nodes_executed": res["nodes_executed"],
+        "node_details": res["node_details"],
+        "outputs": res["outputs"],
+        "loaded_layers": loaded_layers,
+        "graph_xml": graph.to_xml(),
+    }

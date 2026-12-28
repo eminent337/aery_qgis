@@ -15,7 +15,7 @@ ALWAYS_DESTRUCTIVE_TOOLS = frozenset({
     "pip_install",
 })
 
-# Full working QGIS + EO + GEE toolset (61 tools; legacy unsafe/meta bloat stays excluded).
+# Full working QGIS + EO + GEE + SAR/InSAR toolset (62 tools; legacy unsafe/meta bloat stays excluded).
 CURATED_QGIS_TOOLS = frozenset({
     # Inspection (5)
     "get_project_context",
@@ -47,6 +47,7 @@ CURATED_QGIS_TOOLS = frozenset({
     "export_processing_model",
     "build_processing_model",
     "run_processing_model",
+    "run_sarlab_pipeline",
     "export_layer",
     "multi_map_layout",
     "save_map_theme",

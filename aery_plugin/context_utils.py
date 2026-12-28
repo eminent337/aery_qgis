@@ -734,8 +734,8 @@ _FERMENT_TOOL_GROUPS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] =
     ),
     (
         "Spatial Analysis & Processing",
-        ("buffer", "clip", "intersect", "union", "dissolve", "reproject", "flood", "hydrolog", "watershed", "stream", "isochrone", "network", "route", "hotspot", "moran", "stat", "terrain", "query", "area", "length", "reclass", "model", "workflow", "pipeline", "model3", "modeler", "designer"),
-        ("run_processing_algorithm", "chain_processing_algorithms", "build_processing_model", "run_processing_model", "export_processing_model", "analyze_hydrology", "analyze_network_access", "analyze_spatial_stats", "analyze_terrain_advanced", "query_features", "run_qgis_code"),
+        ("buffer", "clip", "intersect", "union", "dissolve", "reproject", "flood", "hydrolog", "watershed", "stream", "isochrone", "network", "route", "hotspot", "moran", "stat", "terrain", "query", "area", "length", "reclass", "model", "workflow", "pipeline", "model3", "modeler", "designer", "sar", "insar", "unwrap", "sarlab", "interferogram", "speckle"),
+        ("run_processing_algorithm", "chain_processing_algorithms", "build_processing_model", "run_processing_model", "export_processing_model", "run_sarlab_pipeline", "analyze_hydrology", "analyze_network_access", "analyze_spatial_stats", "analyze_terrain_advanced", "query_features", "run_qgis_code"),
     ),
     (
         "Cartography, Visual QA & Deliverables",
