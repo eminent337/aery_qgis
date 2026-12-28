@@ -11150,7 +11150,7 @@ def test_model_designer_build_run_open_and_auto_wired_export(qgis_app, tmp_path)
     assert exp_model.destinationParameterDefinitions()
 
 
-def test_run_sarlab_pipeline_registered_and_graceful_when_missing(monkeypatch):
+def test_run_sarlab_pipeline_registered_and_graceful_when_missing(tmp_path, monkeypatch):
     import sys
     from aery_plugin.prompts import build_system_prompt
     from aery_plugin.tool_policy import CURATED_QGIS_TOOLS
@@ -11158,16 +11158,117 @@ def test_run_sarlab_pipeline_registered_and_graceful_when_missing(monkeypatch):
     from aery_plugin.tools import ToolRegistry
 
     reg = ToolRegistry(None, None)
-    reg_names = {t["function"]["name"] for t in reg.list_tools()}
-    assert "run_sarlab_pipeline" in reg_names
+    reg_tools = {t["function"]["name"]: t["function"] for t in reg.list_tools()}
+    assert "run_sarlab_pipeline" in reg_tools
+    assert "auto_install" in reg_tools["run_sarlab_pipeline"]["parameters"]["properties"]
     assert "run_sarlab_pipeline" in CURATED_QGIS_TOOLS
     assert len(CURATED_QGIS_TOOLS) == 62
     assert len(build_system_prompt("test", "2 layers loaded")) < 6000
 
+    monkeypatch.setenv("AERY_QGIS_PACKAGES_DIR", str(tmp_path / "empty_pkgs"))
     monkeypatch.setitem(sys.modules, "sarlab", None)
     res = run_sarlab_pipeline(preset="info")
     assert res["success"] is False
+    assert res["needs_install"] is True
     assert "install_hint" in res
+
+
+def test_run_sarlab_pipeline_auto_install_policy_and_isolated_target(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from types import SimpleNamespace
+    from aery_plugin.agent_permissions import PermissionManager
+    from aery_plugin.tool_policy import evaluate_tool_permission
+    from aery_plugin.tool_pro_gis import _resolve_python_executable, run_sarlab_pipeline
+
+    # Policy checks: normal calls allowed; auto_install=True always asks in default/acceptEdits/always_allow
+    assert evaluate_tool_permission("run_sarlab_pipeline", {"preset": "info"})["behavior"] == "allow"
+
+    ask_default = evaluate_tool_permission("run_sarlab_pipeline", {"preset": "info", "auto_install": True})
+    assert ask_default["behavior"] == "ask"
+    assert ask_default["risk_level"] == "high"
+    assert "package_install" in ask_default["risk_categories"]
+
+    ask_edits = evaluate_tool_permission(
+        "run_sarlab_pipeline",
+        {"preset": "info", "auto_install": True},
+        mode="acceptEdits",
+    )
+    assert ask_edits["behavior"] == "ask"
+
+    perms = PermissionManager()
+    perms.mark_tool_always_allowed("run_sarlab_pipeline")
+    ask_always = evaluate_tool_permission(
+        "run_sarlab_pipeline",
+        {"preset": "info", "auto_install": True},
+        permissions=perms,
+    )
+    assert ask_always["behavior"] == "ask"
+
+    perms.mark_tool_approved("run_sarlab_pipeline")
+    assert (
+        evaluate_tool_permission(
+            "run_sarlab_pipeline",
+            {"preset": "info", "auto_install": True},
+            permissions=perms,
+        )["behavior"]
+        == "allow"
+    )
+
+    # _resolve_python_executable must never return the GUI binary /usr/bin/qgis
+    monkeypatch.setattr(sys, "executable", "/usr/bin/qgis")
+    resolved_py = _resolve_python_executable()
+    assert resolved_py and "qgis" not in os.path.basename(resolved_py).lower()
+    assert os.path.basename(resolved_py).lower().startswith("python")
+
+    # Isolated offline mocked on-demand install
+    pkgs_dir = tmp_path / "pkgs"
+    monkeypatch.setenv("AERY_QGIS_PACKAGES_DIR", str(pkgs_dir))
+
+    # Hide any already-loaded or sys.path-reachable sarlab for this test only
+    monkeypatch.delitem(sys.modules, "sarlab", raising=False)
+    for k in list(sys.modules):
+        if k.startswith("sarlab."):
+            monkeypatch.delitem(sys.modules, k, raising=False)
+    clean_path = [p for p in sys.path if "sarlab" not in p.lower() and p != str(pkgs_dir)]
+    monkeypatch.setattr(sys, "path", clean_path)
+    monkeypatch.setitem(sys.modules, "sarlab", None)
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, capture_output=True, text=True, timeout=180):
+        calls.append(list(cmd))
+        if "sarlab" in cmd:
+            target = cmd[cmd.index("--target") + 1]
+            pkg = os.path.join(target, "sarlab")
+            os.makedirs(pkg, exist_ok=True)
+            with open(os.path.join(pkg, "__init__.py"), "w", encoding="utf-8") as fh:
+                fh.write(
+                    '__version__ = "0.1.0"\n'
+                    'def capabilities():\n'
+                    '    return {"engine": "sarlab"}\n'
+                )
+        return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # auto_install=False must not invoke pip
+    missing = run_sarlab_pipeline(preset="info", auto_install=False)
+    assert missing["success"] is False
+    assert missing["needs_install"] is True
+    assert calls == []
+
+    # auto_install=True installs into pkgs_dir, appends pkgs_dir (not index 0), and loads sarlab
+    installed = run_sarlab_pipeline(preset="info", auto_install=True)
+    assert installed["success"] is True
+    assert installed["installed_on_demand"] is True
+    assert installed["sarlab_version"] == "0.1.0"
+    assert installed["packages_dir"] == str(pkgs_dir)
+    assert any("--target" in c and str(pkgs_dir) in c and "sarlab" in c for c in calls)
+    assert str(pkgs_dir) in sys.path
+    assert sys.path.index(str(pkgs_dir)) != 0
+
 
 
 def test_run_sarlab_pipeline_mounts_flood_vector_and_insar_raster_in_qgis(qgis_app, tmp_path, monkeypatch):

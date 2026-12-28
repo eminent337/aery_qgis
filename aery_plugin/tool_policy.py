@@ -247,24 +247,29 @@ def evaluate_tool_permission(
     ):
         return {"behavior": "allow"}
 
-    # acceptEdits auto-approves safe edits but never destructive tools or code.
+    is_sarlab_install = (
+        tool_name == "run_sarlab_pipeline"
+        and bool((params or {}).get("auto_install"))
+    )
+
+    # acceptEdits auto-approves safe edits but never destructive tools, code, or package installs.
     if mode == "acceptEdits":
         destructive_code = (
             tool_name == "run_qgis_code" and bool(classify_code_risks(code or ""))
         )
-        if tool_name not in ALWAYS_DESTRUCTIVE_TOOLS and not destructive_code:
+        if tool_name not in ALWAYS_DESTRUCTIVE_TOOLS and not destructive_code and not is_sarlab_install:
             return {"behavior": "allow"}
 
     # Persistent Always Allow granted for this specific tool. Never bypass
-    # ALWAYS_DESTRUCTIVE_TOOLS or any HIGH_RISK_CATEGORIES in run_qgis_code
-    # (destructive_project_change, filesystem_delete, shell_execution).
+    # ALWAYS_DESTRUCTIVE_TOOLS, sarlab auto_install, or any HIGH_RISK_CATEGORIES
+    # in run_qgis_code (destructive_project_change, filesystem_delete, shell_execution).
     if (
         permissions is not None
         and hasattr(permissions, "is_tool_always_allowed")
         and permissions.is_tool_always_allowed(tool_name)
     ):
         if tool_name != "run_qgis_code":
-            if tool_name not in ALWAYS_DESTRUCTIVE_TOOLS:
+            if tool_name not in ALWAYS_DESTRUCTIVE_TOOLS and not is_sarlab_install:
                 return {"behavior": "allow"}
         else:
             risks = classify_code_risks(code or "")
@@ -301,6 +306,24 @@ def evaluate_tool_permission(
             "risk_level": risk_level,
             "risk_categories": cats,
             "risks": risks,
+        }
+
+    if is_sarlab_install:
+        if (
+            permissions is not None
+            and hasattr(permissions, "is_risk_session_allowed")
+            and permissions.is_risk_session_allowed("run_sarlab_pipeline", ["package_install"])
+        ):
+            return {"behavior": "allow"}
+        return {
+            "behavior": "ask",
+            "tool_name": tool_name,
+            "description": (
+                "Install optional 'sarlab' package from PyPI into isolated plugin folder "
+                "(~/.aery-qgis/packages)"
+            ),
+            "risk_level": "high",
+            "risk_categories": ["package_install"],
         }
 
     if tool_name in ALWAYS_DESTRUCTIVE_TOOLS:

@@ -1744,7 +1744,8 @@ def register_pro_gis_tools(registry: Any) -> None:
             "Run zero-SNAP native SAR & InSAR processing via optional 'sarlab' Python library "
             "(calibration, speckle filter, flood mapping, CCD, complex interferogram, Baran-Goldstein, "
             "SNAPHU MCF / Weighted-PCG phase unwrapping, atmospheric correction, LOS decomposition, PS extraction). "
-            "Resolves open QGIS layers by name/id and mounts output GeoTIFF/GeoJSON layers onto the canvas."
+            "Resolves open QGIS layers by name/id, mounts output GeoTIFF/GeoJSON layers onto the canvas, "
+            "and can install 'sarlab' on demand into ~/.aery-qgis/packages when auto_install=True (approval-gated)."
         ),
         "parameters": {
             "type": "object",
@@ -1767,6 +1768,14 @@ def register_pro_gis_tools(registry: Any) -> None:
                 "output_dir": {"type": "string", "description": "Optional output directory.", "default": ""},
                 "output_name": {"type": "string", "description": "Optional output filename stem.", "default": ""},
                 "load_outputs": {"type": "boolean", "default": True},
+                "auto_install": {
+                    "type": "boolean",
+                    "description": (
+                        "When True and 'sarlab' is missing, install it on demand from PyPI into "
+                        "the isolated plugin folder (~/.aery-qgis/packages). Requires user approval."
+                    ),
+                    "default": False,
+                },
             },
         },
         "execute": _run_helper("run_sarlab_pipeline", {}, has_iface=True),
@@ -2565,6 +2574,184 @@ def _resolve_qgis_layer_path(ref: str) -> str:
     return text
 
 
+def _sarlab_packages_dir() -> str:
+    """Return the isolated plugin site-packages directory (never called at import time)."""
+    import os
+
+    raw = os.environ.get("AERY_QGIS_PACKAGES_DIR") or os.path.join(
+        os.path.expanduser("~"), ".aery-qgis", "packages"
+    )
+    return os.path.abspath(os.path.expanduser(raw))
+
+
+def _resolve_python_executable() -> str:
+    """Locate a real Python interpreter even when QGIS sets sys.executable to the GUI binary."""
+    import os
+    import shutil
+    import sys
+
+    exe = str(getattr(sys, "executable", "") or "")
+    if exe and os.path.exists(exe) and os.path.basename(exe).lower().startswith("python"):
+        return exe
+    if exe:
+        exe_dir = os.path.dirname(exe)
+        for name in ("python3", "python", "python3.exe", "python.exe"):
+            cand = os.path.join(exe_dir, name)
+            if os.path.isfile(cand):
+                return cand
+    return shutil.which("python3") or shutil.which("python") or ""
+
+
+def _install_sarlab_on_demand(target_dir: str, include_snaphu: bool = True) -> dict[str, Any]:
+    """Install 'sarlab' (and optional 'snaphu' wheel) from PyPI into ``target_dir``."""
+    import importlib.util
+    import os
+    import subprocess
+    import sys
+
+    py = _resolve_python_executable()
+    if not py:
+        return {"ok": False, "error": "Could not locate a Python interpreter to run pip."}
+
+    os.makedirs(target_dir, exist_ok=True)
+    core_deps = ("numpy", "scipy", "rasterio", "h5py")
+    all_core_present = all(importlib.util.find_spec(dep) is not None for dep in core_deps)
+
+    cmd = [
+        py, "-m", "pip", "install",
+        "--disable-pip-version-check",
+        "--no-input",
+        "--upgrade",
+        "--target", target_dir,
+    ]
+    if all_core_present:
+        cmd.append("--no-deps")
+    cmd.append("sarlab")
+
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[-800:], "command": cmd}
+
+    if proc.returncode != 0:
+        err_text = (proc.stderr or "") + ("\n" + proc.stdout if proc.stdout else "")
+        return {"ok": False, "error": err_text.strip()[-800:] or f"pip exited {proc.returncode}", "command": cmd}
+
+    snaphu_ok = False
+    if include_snaphu and sys.version_info < (3, 14) and importlib.util.find_spec("snaphu") is None:
+        sn_cmd = [
+            py, "-m", "pip", "install",
+            "--disable-pip-version-check",
+            "--no-input",
+            "--only-binary=:all:",
+            "--target", target_dir,
+            "snaphu",
+        ]
+        try:
+            sn_proc = subprocess.run(sn_cmd, capture_output=True, text=True, timeout=90)
+            snaphu_ok = sn_proc.returncode == 0
+        except Exception:
+            snaphu_ok = False
+
+    return {
+        "ok": True,
+        "target_dir": target_dir,
+        "no_deps": all_core_present,
+        "snaphu_installed": snaphu_ok,
+    }
+
+
+def _ensure_sarlab_loaded(
+    auto_install: bool = False,
+) -> tuple[Any, Optional[dict[str, Any]], dict[str, Any]]:
+    """Lazily import 'sarlab', checking ~/.aery-qgis/packages and optionally installing on demand."""
+    import importlib
+    import os
+    import sys
+
+    try:
+        import sarlab
+        return sarlab, None, {"installed_now": False}
+    except ImportError:
+        pass
+
+    pkg_dir = _sarlab_packages_dir()
+    if os.path.isdir(pkg_dir):
+        if pkg_dir not in sys.path:
+            # Append (never insert at 0) so QGIS's bundled numpy/scipy ABI is never shadowed.
+            sys.path.append(pkg_dir)
+        importlib.invalidate_caches()
+        try:
+            import sarlab
+            return sarlab, None, {"installed_now": False, "packages_dir": pkg_dir}
+        except ImportError:
+            pass
+
+    if not auto_install:
+        return (
+            None,
+            {
+                "success": False,
+                "needs_install": True,
+                "package": "sarlab",
+                "target_dir": pkg_dir,
+                "error": (
+                    "Optional dependency 'sarlab' is not installed. "
+                    "Call run_sarlab_pipeline(..., auto_install=True) to install it on demand "
+                    "into the isolated plugin folder (requires user approval)."
+                ),
+                "install_hint": f"pip install --target {pkg_dir} sarlab",
+            },
+            {},
+        )
+
+    inst = _install_sarlab_on_demand(pkg_dir)
+    if not inst.get("ok"):
+        return (
+            None,
+            {
+                "success": False,
+                "needs_install": True,
+                "package": "sarlab",
+                "target_dir": pkg_dir,
+                "error": f"On-demand install of 'sarlab' failed: {inst.get('error', 'unknown error')}",
+                "install_hint": f"pip install --target {pkg_dir} sarlab",
+            },
+            {},
+        )
+
+    if pkg_dir not in sys.path:
+        sys.path.append(pkg_dir)
+    if "sarlab" in sys.modules and sys.modules.get("sarlab") is None:
+        del sys.modules["sarlab"]
+    importlib.invalidate_caches()
+    try:
+        import sarlab
+    except ImportError as exc:
+        return (
+            None,
+            {
+                "success": False,
+                "needs_install": True,
+                "package": "sarlab",
+                "target_dir": pkg_dir,
+                "error": f"Installed 'sarlab' into {pkg_dir} but failed to import it: {exc}",
+                "install_hint": f"pip install --target {pkg_dir} sarlab",
+            },
+            {},
+        )
+
+    return (
+        sarlab,
+        None,
+        {
+            "installed_now": True,
+            "packages_dir": pkg_dir,
+            "snaphu_installed": bool(inst.get("snaphu_installed", False)),
+        },
+    )
+
+
 def run_sarlab_pipeline(
     preset: str = "",
     input_layer: str = "",
@@ -2576,29 +2763,27 @@ def run_sarlab_pipeline(
     output_dir: str = "",
     output_name: str = "",
     load_outputs: bool = True,
+    auto_install: bool = False,
     iface: Any = None,
 ) -> dict[str, Any]:
     """Run zero-SNAP native SAR & InSAR graphs via optional ``sarlab`` and mount outputs in QGIS."""
-    try:
-        import sarlab
-    except ImportError:
-        return {
-            "success": False,
-            "error": (
-                "Optional dependency 'sarlab' is not installed in QGIS Python. "
-                "Install with: pip install sarlab  (or pip install 'git+https://github.com/eminent337/sarlab.git')"
-            ),
-            "install_hint": "pip install sarlab snaphu",
-        }
+    sarlab, err, install_meta = _ensure_sarlab_loaded(auto_install=bool(auto_install))
+    if err is not None:
+        return err
 
     preset_key = str(preset or "").strip().lower()
     if preset_key == "info":
-        return {
+        payload: dict[str, Any] = {
             "success": True,
             "engine": "sarlab",
             "sarlab_version": getattr(sarlab, "__version__", "unknown"),
             "capabilities": sarlab.capabilities(),
         }
+        if install_meta.get("installed_now"):
+            payload["installed_on_demand"] = True
+            payload["packages_dir"] = install_meta["packages_dir"]
+            payload["snaphu_installed"] = install_meta.get("snaphu_installed", False)
+        return payload
 
     import os
     import tempfile
@@ -2771,7 +2956,7 @@ def run_sarlab_pipeline(
             if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
                 iface.mapCanvas().refresh()
 
-    return {
+    payload = {
         "success": True,
         "engine": "sarlab",
         "sarlab_version": getattr(sarlab, "__version__", "unknown"),
@@ -2781,3 +2966,8 @@ def run_sarlab_pipeline(
         "loaded_layers": loaded_layers,
         "graph_xml": graph.to_xml(),
     }
+    if install_meta.get("installed_now"):
+        payload["installed_on_demand"] = True
+        payload["packages_dir"] = install_meta["packages_dir"]
+        payload["snaphu_installed"] = install_meta.get("snaphu_installed", False)
+    return payload
