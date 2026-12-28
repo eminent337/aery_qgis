@@ -11276,7 +11276,7 @@ def test_run_sarlab_pipeline_mounts_flood_vector_and_insar_raster_in_qgis(qgis_a
     import numpy as np
     from qgis.core import QgsProject, QgsRasterLayer, QgsVectorLayer
 
-    sarlab_src = "/home/aryee/Desktop/Aerynel/packages/sarlab/src"
+    sarlab_src = "/home/aryee/Desktop/sarlab/src"
     if sarlab_src not in sys.path:
         monkeypatch.syspath_prepend(sarlab_src)
     import sarlab
@@ -11339,6 +11339,30 @@ def test_run_sarlab_pipeline_mounts_flood_vector_and_insar_raster_in_qgis(qgis_a
     ul = proj.mapLayer(unw["loaded_layers"][0]["id"])
     assert isinstance(ul, QgsRasterLayer) and ul.isValid()
     proj.clear()
+
+
+def test_model_designer_silent_by_default_and_chip_opener(tmp_path, monkeypatch):
+    import inspect
+    from aery_plugin import hud_widgets, tool_pro_gis
+    from aery_plugin.prompts import build_system_prompt
+
+    sig = inspect.signature(tool_pro_gis.build_qgis_model3)
+    assert sig.parameters["open_in_designer"].default is False
+
+    prompt = build_system_prompt("test", "2 layers loaded")
+    assert len(prompt) < 6000
+    assert "open_in_designer=True" not in prompt
+
+    model_file = tmp_path / "demo.model3"
+    model_file.write_text("<Option/>", encoding="utf-8")
+    called = []
+    monkeypatch.setattr(
+        tool_pro_gis,
+        "_open_model_in_designer",
+        lambda path, iface=None: (called.append(path), True)[1],
+    )
+    assert hud_widgets.open_model_designer(str(model_file), iface=None) is True
+    assert called == [str(model_file)]
 
 
 

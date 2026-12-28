@@ -386,6 +386,19 @@ def open_print_layout(layout_name: str, iface=None) -> bool:
         return False
 
 
+def open_model_designer(path: str, iface=None) -> bool:
+    """Open a ``.model3`` file directly inside QGIS's native Model Designer."""
+    clean = os.path.expanduser(str(path or "").strip())
+    if not clean or not os.path.exists(clean):
+        return False
+    try:
+        from aery_plugin.tool_pro_gis import _open_model_in_designer
+        return bool(_open_model_in_designer(clean, iface=iface))
+    except Exception as exc:
+        logger.debug("hud_widgets: open_model_designer failed: %s", exc)
+        return False
+
+
 def focus_map_view(layer_name: str = "", iface=None) -> bool:
     """Bring the QGIS map view forward, optionally activating and zooming to a layer."""
     try:
@@ -567,6 +580,13 @@ class FileOutputRow(QFrame):
             act_lay.addWidget(btn, 0)
             return btn
 
+        if ext.lower() == ".model3":
+            _make_icon_btn(
+                "AeryFileModelDesignerBtn",
+                "icon_external_link.svg",
+                "Open in QGIS Model Designer",
+                lambda: open_model_designer(self.path, self.iface),
+            )
         if ext.lower() in _LOADABLE_EXTS:
             _make_icon_btn(
                 "AeryFileAddBtn",
@@ -630,7 +650,10 @@ class FileOutputRow(QFrame):
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(event.pos()):
             if not (self._actions.isVisible() and self._actions.geometry().contains(event.pos())):
-                open_file_externally(self.path)
+                if os.path.splitext(self.path)[1].lower() == ".model3":
+                    open_model_designer(self.path, self.iface)
+                else:
+                    open_file_externally(self.path)
                 event.accept()
                 return
         super().mouseReleaseEvent(event)
