@@ -2319,6 +2319,26 @@ class QGISCodeExecutor(QObject):
         """
         if priority is None:
             priority = code in ("__capture_canvas__", "__get_project_context__")
+        if (
+            isinstance(code, str)
+            and code.strip()
+            and not (code.startswith("__") and code.endswith("__"))
+        ):
+            import re as _re
+            _uses_random = bool(_re.search(r"\b(?:import\s+random|from\s+random\s+import|np\.random\.)\b", code))
+            _has_sim_comment = bool(_re.search(r"#.*\b(?:simulate|simulated|mock|synthetic|fabricat|hardcode[d]?|placeholder)\b", code, _re.I))
+            _prints_output = "print(" in code
+            _has_real_proc = bool(_re.search(r"\b(?:processing\.run|setGeometry|bandStatistics|reduceRegion)\b", code))
+            if (_has_sim_comment and _prints_output and not _has_real_proc) or (_uses_random and _prints_output and not _has_real_proc):
+                return {
+                    "success": False,
+                    "error": (
+                        "Blocked simulated/synthetic analysis in run_qgis_code. "
+                        "Never use random values or hardcoded/simulated comments to print assessment metrics. "
+                        "Compute every figure from real loaded layers using run_gee_script, run_processing_algorithm, "
+                        "or the built-in Wave 2/3 analysis tools."
+                    ),
+                }
         result_queue: queue.Queue = queue.Queue()
         entry = ("direct", code, result_queue, {
             "method": "run_code",

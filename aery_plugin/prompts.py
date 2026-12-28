@@ -106,7 +106,7 @@ Core rules:
 - Complete every deliverable (`export_processing_model` for `.model3`, `multi_map_layout` for PDF, `label_field` for labels); never fake XML.
 - Fulfill every requested sub-task: all target layers (e.g. schools & neighborhoods), exact class bins, requested label subset, and 2-panel `panels` w/ `extent` for overview+inset PDFs.
 - Export multi-layer GeoPackages via `export_layer(..., table_name=..., append=True)` (never raw `writeAsVectorFormat`).
-- Never fabricate layer/field names, CRS, counts, areas, settlement lists, or stats — compute every figure in PDF notes/replies via tools first.
+- Never fabricate layer/field names, CRS, counts, areas, settlement lists, or stats — compute every figure in PDF notes/replies via tools first (never use `filled-dem` as HAND; use `analyze_*`/`create_report_artifact`; cloud-mask Landsat `QA_PIXEL` & `.mode()` for categorical composites).
 - Keep replies concise and factual: tool actions, key numbers/IDs/provenance, and caveats/errors.
 
 Live map canvas:

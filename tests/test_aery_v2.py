@@ -4410,7 +4410,10 @@ def test_project2_keta_webmap_swath_footprint_and_reorder_inversion_fixes(qgis_a
         html_path = os.path.join(wm_dir, "index.html")
         assert os.path.isfile(html_path)
         html_text = open(html_path, "r", encoding="utf-8").read()
-        assert "L.control.layers" in html_text
+        assert 'id="layerList"' in html_text
+        assert 'id="bmGrid"' in html_text
+        assert "op-slider" in html_text
+        assert "L.control.scale" in html_text
         assert "preferCanvas: true" in html_text
         assert "planetarycomputer.microsoft.com" in html_text
         assert "Hidden Draft Layer" not in html_text
@@ -10433,6 +10436,560 @@ def test_render_fingerprint_detects_raster_opacity_blend_mode_and_label_changes(
     v_lyr.setLabelsEnabled(True)
     fp_v2 = _compute_render_fingerprint(ext, crs, None, [v_lyr])
     assert fp_v2 != fp_v1
+
+
+def test_provider_switching_settings_and_model_switcher_uses_real_id_key(qgis_app, tmp_path, monkeypatch):
+    """Settings dialog and ModelSwitcherPopup must honor active['id'], switch providers live, guard disconnected browsing, and fall back on logout."""
+    import json
+    from unittest.mock import MagicMock
+    from PyQt6.QtWidgets import QPushButton
+    from aery_plugin import oauth_helper
+    from aery_plugin.hud_widgets import ModelSwitcherPopup
+    from aery_plugin.provider_settings import AerySettingsDialog
+
+    models_map = {
+        "kilo": [("kilo-auto/free", "Kilo Auto Free"), ("qwen/qwen3-coder", "Qwen3 Coder")],
+        "google-antigravity": [("gemini-3-flash", "Gemini 3 Flash"), ("claude-sonnet-4", "Claude Sonnet 4")],
+    }
+    monkeypatch.setattr(oauth_helper, "_oauth_models", lambda pid: list(models_map.get(pid, [])))
+
+    # 1) Only Antigravity connected with real {"id": ...} dict -> Settings & ModelSwitcher open on Antigravity (not Kilo)
+    auth_state = {"google-antigravity": {"access": "tok-antigrav"}}
+    active_state = {"id": "google-antigravity", "name": "Google Antigravity", "model": "gemini-3-flash"}
+    set_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(oauth_helper, "_load_auth", lambda: dict(auth_state))
+    monkeypatch.setattr(oauth_helper, "get_active_provider", lambda: dict(active_state) if active_state else None)
+    monkeypatch.setattr(
+        oauth_helper,
+        "set_active_provider",
+        lambda pid, mid="": (
+            set_calls.append((pid, mid)),
+            active_state.update({"id": pid, "model": mid or models_map[pid][0][0]}),
+        ),
+    )
+
+    fake_agent = MagicMock()
+    dlg = AerySettingsDialog(project_dir=str(tmp_path), initial_tab="ai", agent=fake_agent)
+    try:
+        assert dlg._prov_combo.currentData() == "google-antigravity"
+        assert dlg._model_combo.findData("gemini-3-flash") >= 0
+        assert dlg._model_combo.currentData() == "gemini-3-flash"
+
+        # 3) Switching to disconnected Kilo does NOT overwrite active provider
+        set_calls.clear()
+        dlg._prov_combo.setCurrentIndex(dlg._prov_combo.findData("kilo"))
+        assert set_calls == []
+        assert active_state["id"] == "google-antigravity"
+
+        # 2) With both connected, switching back to Antigravity immediately activates it and reinitializes agent
+        auth_state["kilo"] = {"access": "tok-kilo"}
+        active_state.update({"id": "kilo", "model": "kilo-auto/free"})
+        set_calls.clear()
+        fake_agent.reinitialize.reset_mock()
+        dlg._prov_combo.setCurrentIndex(dlg._prov_combo.findData("google-antigravity"))
+        assert set_calls == [("google-antigravity", "gemini-3-flash")]
+        fake_agent.reinitialize.assert_called_once()
+    finally:
+        dlg.close()
+
+    # 4) ModelSwitcherPopup honors active["id"] and switches viewing tab to active provider
+    pop = ModelSwitcherPopup()
+    try:
+        pop._viewing_provider = "kilo"
+        active_state.update({"id": "google-antigravity", "model": "gemini-3-flash"})
+        pop.refresh()
+        assert pop._viewing_provider == "google-antigravity"
+        opts = pop.findChildren(QPushButton, "AeryModelOptionBtn")
+        active_opt = next(b for b in opts if b.property("model_id") == "gemini-3-flash")
+        assert active_opt.text().startswith("✓")
+    finally:
+        pop.close()
+
+    # 5) Real auth.set_active_provider replaces stale model when model="" and logout falls back to connected provider
+    monkeypatch.undo()
+    monkeypatch.setattr(oauth_helper, "AGENT_DIR", str(tmp_path))
+    monkeypatch.setattr(oauth_helper, "_oauth_models", lambda pid: list(models_map.get(pid, [])))
+    settings_file = tmp_path / "settings.json"
+    settings_file.write_text(json.dumps({"defaultProvider": "kilo", "defaultModel": "kilo-auto/free"}))
+
+    oauth_helper.set_active_provider("google-antigravity", "")
+    saved = json.loads(settings_file.read_text())
+    assert saved["defaultProvider"] == "google-antigravity"
+    assert saved["defaultModel"] == "gemini-3-flash"
+
+    settings_file.write_text(json.dumps({"defaultProvider": "kilo", "defaultModel": "kilo-auto/free"}))
+
+    class _DummyVault:
+        def delete_oauth_tokens(self, pid):
+            return True
+
+        def delete_profile_secret(self, pid, key):
+            return False
+
+    monkeypatch.setattr(oauth_helper, "get_vault", lambda _ns: _DummyVault())
+    monkeypatch.setattr(
+        oauth_helper,
+        "get_all_providers",
+        lambda: [
+            {"id": "kilo", "connected": False, "models": ["kilo-auto/free"]},
+            {"id": "google-antigravity", "connected": True, "models": ["gemini-3-flash"]},
+        ],
+    )
+    oauth_helper.logout_provider("kilo")
+    saved_after = json.loads(settings_file.read_text())
+    assert saved_after["defaultProvider"] == "google-antigravity"
+    assert saved_after["defaultModel"] == "gemini-3-flash"
+
+
+def test_settings_dialog_dropdowns_are_in_window_light_and_clickable(qgis_app, tmp_path, monkeypatch):
+    """Settings dropdowns use in-window _DialogDropdown (no dark native Wayland popup) and switch providers & models on click."""
+    from unittest.mock import MagicMock
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtWidgets import QComboBox, QPushButton
+    from aery_plugin import oauth_helper
+    from aery_plugin.provider_settings import AerySettingsDialog, _DialogDropdown
+
+    models_map = {
+        "kilo": [("kilo-auto/free", "Kilo Auto Free"), ("qwen/qwen3-coder", "Qwen3 Coder")],
+        "google-antigravity": [("gemini-3-flash", "Gemini 3 Flash"), ("claude-sonnet-4", "Claude Sonnet 4")],
+    }
+    auth_state = {"kilo": {"access": "tok-k"}, "google-antigravity": {"access": "tok-g"}}
+    active_state = {"id": "kilo", "name": "Kilo Gateway", "model": "kilo-auto/free"}
+    set_calls: list[tuple[str, str]] = []
+
+    monkeypatch.setattr(oauth_helper, "_oauth_models", lambda pid: list(models_map.get(pid, [])))
+    monkeypatch.setattr(oauth_helper, "_load_auth", lambda: dict(auth_state))
+    monkeypatch.setattr(oauth_helper, "get_active_provider", lambda: dict(active_state))
+    monkeypatch.setattr(
+        oauth_helper,
+        "set_active_provider",
+        lambda pid, mid="": (
+            set_calls.append((pid, mid)),
+            active_state.update({"id": pid, "model": mid or models_map[pid][0][0]}),
+        ),
+    )
+
+    dlg = AerySettingsDialog(project_dir=str(tmp_path), initial_tab="ai", agent=MagicMock())
+    try:
+        dlg.show()
+        qgis_app.processEvents()
+
+        # 1) Both dropdowns are in-window _DialogDropdowns, NOT native QComboBox
+        assert isinstance(dlg._prov_combo, _DialogDropdown)
+        assert isinstance(dlg._model_combo, _DialogDropdown)
+        assert not isinstance(dlg._prov_combo, QComboBox)
+        assert not isinstance(dlg._model_combo, QComboBox)
+
+        # 2) Clicking provider button opens light-themed in-window child frame (no Qt.WindowType.Popup)
+        dlg._prov_combo._btn.click()
+        qgis_app.processEvents()
+        assert dlg._prov_combo.isPopupVisible() is True
+        p_popup = dlg._prov_combo._popup
+        assert p_popup is not None
+        assert not bool(p_popup.windowFlags() & Qt.WindowType.Popup)
+        assert "#ffffff" in p_popup.styleSheet().lower()
+
+        # 3) Clicking Antigravity option selects it, closes dropdown, repopulates models, saves switch
+        set_calls.clear()
+        g_opt = next(
+            b for b in p_popup.findChildren(QPushButton, "AeryDropdownOption")
+            if b.property("option_data") == "google-antigravity"
+        )
+        g_opt.click()
+        qgis_app.processEvents()
+        assert dlg._prov_combo.isPopupVisible() is False
+        assert dlg._prov_combo.currentData() == "google-antigravity"
+        assert dlg._model_combo.findData("claude-sonnet-4") >= 0
+        assert ("google-antigravity", "gemini-3-flash") in set_calls
+
+        # 4) Clicking model dropdown opens light-themed menu and selecting claude-sonnet-4 persists it
+        set_calls.clear()
+        dlg._model_combo._btn.click()
+        qgis_app.processEvents()
+        assert dlg._model_combo.isPopupVisible() is True
+        m_popup = dlg._model_combo._popup
+        assert m_popup is not None
+        assert not bool(m_popup.windowFlags() & Qt.WindowType.Popup)
+        c_opt = next(
+            b for b in m_popup.findChildren(QPushButton, "AeryDropdownOption")
+            if b.property("option_data") == "claude-sonnet-4"
+        )
+        c_opt.click()
+        qgis_app.processEvents()
+        assert dlg._model_combo.isPopupVisible() is False
+        assert dlg._model_combo.currentData() == "claude-sonnet-4"
+        assert set_calls == [("google-antigravity", "claude-sonnet-4")]
+    finally:
+        dlg.close()
+
+
+def test_antigravity_live_discovery_refresh_and_wire_mapping(tmp_path, monkeypatch):
+    """Antigravity discovery matches main Aery/agy: aidev_client UA, tiered synthesis, denylist, live cache refresh, and wire mapping."""
+    import io
+    import json
+    import urllib.request
+    from aery_plugin.core.ai import auth
+    from aery_plugin.llm_client import AntigravityClient
+
+    # 1) User-Agent matches agy aidev_client signature
+    ua = auth._antigravity_user_agent()
+    assert "aidev_client" in ua
+    assert "cl=" in ua
+    assert "auth_method=consumer" in ua
+
+    # 2) Static fallback list contains current active models (not legacy 2.5 / 3-flash)
+    static_ids = {mid for mid, _name in auth.ANTIGRAVITY_MODELS}
+    assert "gemini-3.8-flash-high" in static_ids
+    assert "gemini-4-neon-high" in static_ids
+    assert "claude-sonnet-5-5-high" in static_ids
+    assert "gemini-2.5-flash" not in static_ids
+    assert "gemini-3-flash" not in static_ids
+
+    # 3) fetch_antigravity_models synthesizes tiered variants, respects agentModelSorts, filters denylist/deprecated/internal
+    seen_reqs: list[tuple[str, dict, str]] = []
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    def _fake_urlopen(req, timeout=10):
+        url = req.full_url
+        body = json.loads(req.data.decode()) if req.data else {}
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        seen_reqs.append((url, body, hdrs.get("user-agent", "")))
+        if "loadCodeAssist" in url:
+            return _FakeResp(json.dumps({"cloudaicompanionProject": {"id": "resolved-proj"}}).encode())
+        if "fetchAvailableModels" in url:
+            return _FakeResp(json.dumps({
+                "models": {
+                    "gemini-3.8-flash-tiered": {"displayName": "Gemini 3.8 Flash", "supportsThinking": True},
+                    "gemini-4-neon": {"displayName": "Gemini 4 Neon", "supportsThinking": True},
+                    "claude-sonnet-4-6": {"displayName": "Claude Sonnet 4.6", "supportsThinking": True},
+                    "gemini-3-flash": {"displayName": "Old Flash"},
+                    "gemini-2.5-pro": {"displayName": "Old Pro"},
+                    "tab_flash_internal": {"displayName": "Tab Internal"},
+                    "chat_12345": {"displayName": "Chat Internal"},
+                    "secret-internal": {"displayName": "Internal", "isInternal": True},
+                    "old-deprecated": {"displayName": "Deprecated"},
+                },
+                "agentModelSorts": [{"groups": [{"modelIds": ["claude-sonnet-4-6"]}]}],
+                "deprecatedModelIds": {"old-deprecated": {}},
+            }).encode())
+        if "api.kilo.ai/api/gateway/models" in url:
+            return _FakeResp(json.dumps({
+                "data": [
+                    {"id": "kilo-auto/free", "name": "Kilo Auto Free", "isFree": True},
+                    {"id": "paid/model", "name": "Paid Model", "isFree": False},
+                ]
+            }).encode())
+        raise RuntimeError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    models = auth.fetch_antigravity_models(json.dumps({"token": "tok-abc", "projectId": "init-proj"}))
+    mids = [m[0] for m in models]
+    assert "gemini-3.8-flash-high" in mids
+    assert "gemini-3.8-flash-medium" in mids
+    assert "gemini-3.8-flash-low" in mids
+    assert "gemini-4-neon-high" in mids
+    assert "gemini-4-neon-xhigh" in mids
+    assert "claude-sonnet-4-6" in mids
+    for bad in ("gemini-3-flash", "gemini-2.5-pro", "tab_flash_internal", "chat_12345", "secret-internal", "old-deprecated"):
+        assert bad not in mids
+    fam_req = next(r for r in seen_reqs if "fetchAvailableModels" in r[0])
+    assert fam_req[1] == {"project": "resolved-proj"}
+    assert "aidev_client" in fam_req[2]
+
+    # 4) refresh_antigravity_models & refresh_kilo_models write live caches read by _oauth_models
+    monkeypatch.setattr(auth, "AGENT_DIR", str(tmp_path))
+    monkeypatch.setattr(auth, "_load_auth", lambda: {
+        "google-antigravity": {"access": json.dumps({"token": "tok-abc", "projectId": "resolved-proj"})},
+        "kilo": {"access": "tok-k"},
+    })
+    refreshed_ag = auth.refresh_antigravity_models(force=True)
+    assert any(mid == "gemini-3.8-flash-high" for mid, _ in refreshed_ag)
+    assert (tmp_path / "antigravity_models.json").is_file()
+    assert auth._oauth_models("google-antigravity") == refreshed_ag
+
+    refreshed_kilo = auth.refresh_kilo_models(force=True)
+    assert refreshed_kilo == [("kilo-auto/free", "Kilo Auto Free")]
+    assert (tmp_path / "kilo_models.json").is_file()
+    assert auth._oauth_models("kilo") == [("kilo-auto/free", "Kilo Auto Free")]
+
+    # 5) AntigravityClient._build_payload maps gemini-3.8-flash-high -> gemini-3.8-flash-tiered + thinkingLevel
+    client = AntigravityClient(api_key="tok", project_id="proj-1")
+    p_flash = client._build_payload([{"role": "user", "content": "hi"}], model="gemini-3.8-flash-high")
+    assert p_flash["model"] == "gemini-3.8-flash-tiered"
+    assert p_flash["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "HIGH"
+
+    p_neon = client._build_payload([{"role": "user", "content": "hi"}], model="gemini-4-neon-medium")
+    assert p_neon["model"] == "gemini-4-neon-medium"
+    assert p_neon["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "MEDIUM"
+
+
+def test_aoi_capture_geodesic_radius_polygon_and_prompt_injection(qgis_app):
+    """4-mode geodesic AOI capture produces accurate WGS84 circles/polygons and injects into Agent."""
+    import math
+    import pytest
+    from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsProject, QgsVectorLayer
+    from aery_plugin.agent import Agent
+    from aery_plugin.aoi_capture import capture_aoi, format_aoi_context
+
+    # 1) Geodesic radius AOI (London, 1500m)
+    aoi_r = capture_aoi("radius", center=(-0.1276, 51.5072), radius_m=1500.0)
+    assert aoi_r["mode"] == "radius"
+    assert aoi_r["radius_m"] == 1500.0
+    ring = aoi_r["geometry_geojson"]["coordinates"][0]
+    assert len(ring) >= 73  # 72 segments + closing vertex
+    expected_area = math.pi * (1.5 ** 2)
+    assert abs(aoi_r["area_km2"] - expected_area) / expected_area < 0.05
+    txt = format_aoi_context(aoi_r)
+    assert "User-Pinned Analysis Area" in txt
+    assert "1500" in txt
+    assert "BBox (EPSG:4326)" in txt
+
+    # 2) Unknown mode rejected
+    with pytest.raises(ValueError):
+        capture_aoi("invalid_mode")
+
+    # 3) Selected polygon AOI
+    proj = QgsProject.instance()
+    proj.clear()
+    poly = QgsVectorLayer("Polygon?crs=EPSG:4326", "Study_District", "memory")
+    assert poly.isValid()
+    pr = poly.dataProvider()
+    f = QgsFeature()
+    f.setGeometry(QgsGeometry.fromPolygonXY([[
+        QgsPointXY(-0.2, 51.4), QgsPointXY(-0.1, 51.4),
+        QgsPointXY(-0.1, 51.5), QgsPointXY(-0.2, 51.5),
+        QgsPointXY(-0.2, 51.4),
+    ]]))
+    pr.addFeatures([f])
+    poly.updateExtents()
+    proj.addMapLayer(poly)
+
+    with pytest.raises(ValueError, match="Select one or more polygon"):
+        capture_aoi("polygon", polygon_layer=poly)
+
+    poly.selectAll()
+    aoi_p = capture_aoi("polygon", polygon_layer=poly)
+    assert aoi_p["mode"] == "polygon"
+    assert aoi_p["feature_count"] == 1
+    assert aoi_p["layer_name"] == "Study_District"
+    assert aoi_p["area_km2"] > 0
+
+    # 4) Agent context injection
+    agent = Agent()
+    agent.set_active_aoi(aoi_r)
+    assert agent.get_active_aoi()["mode"] == "radius"
+    prefix = agent._build_turn_context_prefix("find parks")
+    assert "User-Pinned Analysis Area" in prefix
+    assert "Point + 1500 m radius" in prefix
+    agent.set_active_aoi(None)
+    assert agent.get_active_aoi() is None
+    proj.clear()
+
+
+def test_grade_run_outcome_and_outcome_banner(qgis_app):
+    """Honest outcome grader distinguishes complete/partial/attention and banner keeps issues visible."""
+    from aery_plugin.hud_widgets import OutcomeGradeBanner
+    from aery_plugin.tool_project_ops import grade_run_outcome
+
+    ok = grade_run_outcome(
+        {"layer_count": 3, "project_crs": "EPSG:4326", "warnings": [], "layers": []},
+        mutated=True,
+    )
+    assert ok["grade"] == "complete"
+    assert ok["label"] == "Verified complete"
+    assert ok["issues"] == []
+
+    partial = grade_run_outcome(
+        {
+            "layer_count": 3,
+            "project_crs": "EPSG:4326",
+            "warnings": ["Layer 'Roads' is covered by opaque 'DEM'"],
+            "layers": [{"name": "Roads", "visible": True, "empty": False}],
+        },
+        ungrounded_numbers=["42.5 km²"],
+        tool_errors=1,
+        mutated=True,
+    )
+    assert partial["grade"] == "partial"
+    assert partial["label"] == "Completed with gaps"
+    assert len(partial["issues"]) == 2
+    assert any("Self-corrected 1 tool error" in d for d in partial["details"])
+
+    attn = grade_run_outcome(
+        {
+            "layer_count": 2,
+            "project_crs": "EPSG:32630",
+            "warnings": [],
+            "layers": [{"name": "Flood", "visible": True, "empty": True}],
+        },
+        visual_defects=["Near-black background (96%)"],
+        mutated=True,
+    )
+    assert attn["grade"] == "attention"
+    assert attn["label"] == "Needs attention"
+    assert len(attn["issues"]) == 2
+
+    banner = OutcomeGradeBanner(partial)
+    banner.show()
+    qgis_app.processEvents()
+    assert not banner._details_box.isVisible()
+    assert all(lbl.isVisible() for lbl in banner._issues_labels)
+    banner._details_btn.setChecked(True)
+    qgis_app.processEvents()
+    assert banner._details_box.isVisible()
+    assert "▾" in banner._details_btn.text()
+    banner.close()
+
+
+def test_action_question_card_and_plan_approval_card(qgis_app):
+    """Structured ActionQuestionCard, PlanApprovalCard, and HUD _handle_question work cleanly."""
+    from aery_plugin import qgis_executor
+    from aery_plugin.hud_capsule import AeryFloatingHud
+    from aery_plugin.hud_widgets import ActionQuestionCard, PlanApprovalCard
+
+    # 1) Single-select radio card
+    submitted = []
+    q_single = ActionQuestionCard(
+        quest_id="q1",
+        question="Which CRS should we use?",
+        options=["EPSG:4326", {"label": "EPSG:32630", "description": "UTM Zone 30N"}],
+        multi_select=False,
+        on_submit=lambda qid, ans: submitted.append((qid, ans)),
+    )
+    q_single._option_widgets[1][0].setChecked(True)
+    q_single._submit()
+    assert submitted == [("q1", "EPSG:32630")]
+    assert not q_single._submit_btn.isEnabled()
+
+    # 2) Multi-select checkbox + custom text card
+    q_multi = ActionQuestionCard(
+        quest_id="q2",
+        question="Select layers to export:",
+        options=["Roads", "Rivers"],
+        multi_select=True,
+        on_submit=lambda qid, ans: submitted.append((qid, ans)),
+    )
+    q_multi._option_widgets[0][0].setChecked(True)
+    q_multi._free_text.setText("Buildings")
+    q_multi._submit()
+    assert submitted[-1] == ("q2", ["Roads", "Buildings"])
+
+    # 3) PlanApprovalCard approve & revise
+    plan_events = []
+    p_approve = PlanApprovalCard(
+        on_approve=lambda: plan_events.append("approved"),
+        on_revise=lambda fb: plan_events.append(("revise", fb)),
+    )
+    p_approve._approve()
+    assert plan_events == ["approved"]
+    assert not p_approve._approve_btn.isEnabled()
+
+    p_revise = PlanApprovalCard(
+        on_approve=lambda: plan_events.append("approved"),
+        on_revise=lambda fb: plan_events.append(("revise", fb)),
+    )
+    p_revise._toggle_revise_box()
+    p_revise._revise_input.setText("Use 500m buffer instead")
+    assert p_revise._send_rev_btn.isEnabled()
+    p_revise._send_revision()
+    assert plan_events[-1] == ("revise", "Use 500m buffer instead")
+
+    # 4) HUD _handle_question bridges __ask_user__
+    import queue
+    rq = queue.Queue()
+    qgis_executor._pending_questions["q-hud"] = (rq, "req-1")
+    hud = AeryFloatingHud(iface=None, agent=None)
+    try:
+        hud._handle_question({"questId": "q-hud", "question": "Proceed?", "options": ["Yes", "No"]})
+        cards = hud.findChildren(ActionQuestionCard)
+        assert len(cards) == 1
+        cards[0]._option_widgets[0][0].setChecked(True)
+        cards[0]._submit()
+        assert rq.get(timeout=1.0) == "Yes"
+    finally:
+        qgis_executor._pending_questions.pop("q-hud", None)
+        hud.close()
+
+
+def test_purpose_layer_grouping_and_safe_retirement(qgis_app):
+    """retire_layer_safely protects unsaved edits; organize_layers_by_purpose groups & cleans up."""
+    from qgis.core import QgsFeature, QgsGeometry, QgsPointXY, QgsProject, QgsVectorLayer
+    from aery_plugin.gis_guards import (
+        PURPOSE_GROUP_PROP,
+        drop_empty_purpose_groups,
+        organize_layers_by_purpose,
+        retire_layer_safely,
+    )
+    from aery_plugin.prompts import build_system_prompt
+    from aery_plugin.tool_policy import CURATED_QGIS_TOOLS
+    from aery_plugin.tool_project_ops import project_hygiene
+
+    proj = QgsProject.instance()
+    proj.clear()
+
+    # Result point layer
+    pts = QgsVectorLayer("Point?crs=EPSG:4326", "Flood_Shelters", "memory")
+    pts.dataProvider().addAttributes([])
+    pts.updateFields()
+    f1 = QgsFeature()
+    f1.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(0.0, 0.0)))
+    pts.dataProvider().addFeatures([f1])
+    proj.addMapLayer(pts)
+
+    # Boundary polygon layer -> classified as reference
+    bnd = QgsVectorLayer("Polygon?crs=EPSG:4326", "District_Boundary", "memory")
+    f2 = QgsFeature()
+    f2.setGeometry(QgsGeometry.fromPolygonXY([[
+        QgsPointXY(0, 0), QgsPointXY(1, 0), QgsPointXY(1, 1), QgsPointXY(0, 1), QgsPointXY(0, 0)
+    ]]))
+    bnd.dataProvider().addFeatures([f2])
+    proj.addMapLayer(bnd)
+
+    # Safe retirement blocks removing a layer with unsaved edits
+    assert pts.startEditing()
+    f_new = QgsFeature()
+    f_new.setGeometry(QgsGeometry.fromPointXY(QgsPointXY(0.5, 0.5)))
+    assert pts.addFeature(f_new)
+    assert pts.isEditable() and pts.isModified()
+
+    ok, msg = retire_layer_safely(proj, pts.id())
+    assert not ok
+    assert "unsaved edits" in msg.lower()
+    assert proj.mapLayer(pts.id()) is not None
+
+    pts.rollBack()
+    assert not pts.isModified()
+
+    # Purpose-based grouping via project_hygiene("organize_layers")
+    org = project_hygiene("organize_layers")
+    assert "Flood_Shelters" in org["results"]
+    assert "District_Boundary" in org["reference"]
+    assert pts.customProperty("aery/purpose") == "results"
+    assert bnd.customProperty("aery/purpose") == "reference"
+
+    # Empty purpose group gets dropped automatically
+    empty_grp = proj.layerTreeRoot().addGroup("Temp Aery")
+    empty_grp.setCustomProperty(PURPOSE_GROUP_PROP, "results")
+    dropped = drop_empty_purpose_groups(proj)
+    assert "Temp Aery" in dropped
+
+    # Once rolled back, safe retirement succeeds
+    pts_id = pts.id()
+    ok2, _msg2 = retire_layer_safely(proj, pts_id)
+    assert ok2
+    assert proj.mapLayer(pts_id) is None
+    proj.clear()
+
+    # Standing invariants untouched
+    assert len(CURATED_QGIS_TOOLS) == 59
+    assert len(build_system_prompt("test", "2 layers loaded")) < 6000
+
 
 
 

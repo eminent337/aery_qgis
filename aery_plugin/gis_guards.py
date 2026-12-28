@@ -1623,6 +1623,7 @@ def enforce_cartographic_layer_hygiene(
                     translucented.append(lyr.name())
 
         order = auto_order_layers(iface=iface)
+        drop_empty_purpose_groups(proj)
     except Exception:
         pass
 
@@ -1633,4 +1634,157 @@ def enforce_cartographic_layer_hygiene(
         "blended_hillshades": blended_hillshades,
         "hidden_duplicate_polygons": hidden_duplicate_polygons,
         "order": order,
+    }
+
+
+PURPOSE_GROUP_PROP = "aery/purpose_group"
+PURPOSE_GROUP_TITLES = {
+    "results": "Aery Results",
+    "reference": "Aery Reference",
+}
+
+
+def retire_layer_safely(project, layer_id: str, *, force: bool = False) -> tuple[bool, str]:
+    """Remove a layer from ``project`` unless it has unsaved user edits (unless ``force=True``)."""
+    layer = project.mapLayer(layer_id)
+    if layer is None:
+        return True, "already removed"
+    name = layer.name()
+    if (
+        not force
+        and hasattr(layer, "isEditable")
+        and layer.isEditable()
+        and hasattr(layer, "isModified")
+        and layer.isModified()
+    ):
+        return (
+            False,
+            f"Refused to remove '{name}': layer has unsaved edits in QGIS. Save or discard edits first.",
+        )
+    project.removeMapLayer(layer_id)
+    return True, f"Removed '{name}'"
+
+
+def drop_empty_purpose_groups(project=None) -> list[str]:
+    """Remove empty layer tree groups managed by Aery purpose organization."""
+    dropped: list[str] = []
+    try:
+        from qgis.core import QgsProject
+
+        proj = project if project is not None else QgsProject.instance()
+        root = proj.layerTreeRoot()
+        if root is None:
+            return dropped
+        for group in list(root.findGroups()):
+            if group.customProperty(PURPOSE_GROUP_PROP) and not group.children():
+                parent = group.parent()
+                if parent is not None:
+                    dropped.append(group.name())
+                    parent.removeChildNode(group)
+    except Exception:
+        pass
+    return dropped
+
+
+def classify_layer_purpose(layer, root=None) -> str:
+    """Classify a layer as ``'reference'`` (basemap/hidden/boundary) or ``'results'``."""
+    try:
+        if _is_basemap_layer(layer):
+            return "reference"
+        if root is not None and not _node_is_visible(root, layer.id()):
+            return "reference"
+        from qgis.core import Qgis, QgsVectorLayer
+
+        if isinstance(layer, QgsVectorLayer) and layer.geometryType() == Qgis.GeometryType.Polygon:
+            name_low = str(layer.name() or "").lower()
+            if any(w in name_low for w in _BOUNDARY_WORDS) and not any(
+                w in name_low for w in _CATCHMENT_WORDS
+            ):
+                return "reference"
+    except Exception:
+        pass
+    return "results"
+
+
+def _ensure_purpose_group(root, purpose: str):
+    for group in root.findGroups():
+        if group.customProperty(PURPOSE_GROUP_PROP) == purpose:
+            return group
+    title = PURPOSE_GROUP_TITLES[purpose]
+    insert_at = 0 if purpose == "results" else len(root.children())
+    group = root.insertGroup(insert_at, title)
+    group.setCustomProperty(PURPOSE_GROUP_PROP, purpose)
+    return group
+
+
+def organize_layers_by_purpose(
+    iface=None,
+    layer_ids: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    """Non-destructively organize layers into 'Aery Results' and 'Aery Reference' groups.
+
+    Only moves top-level layers (or layers already inside Aery purpose groups);
+    never disturbs layers placed inside custom user-created groups.
+    """
+    results_names: list[str] = []
+    reference_names: list[str] = []
+    dropped: list[str] = []
+    try:
+        from qgis.core import QgsLayerTreeLayer, QgsProject
+
+        proj = QgsProject.instance()
+        root = proj.layerTreeRoot()
+        if root is None:
+            return {"results": results_names, "reference": reference_names, "dropped_groups": dropped}
+
+        candidates: list[tuple[Any, Any]] = []
+        for lyr in proj.mapLayers().values():
+            if lyr is None or not lyr.isValid():
+                continue
+            if layer_ids is not None and lyr.id() not in layer_ids:
+                continue
+            node = root.findLayer(lyr.id())
+            if not isinstance(node, QgsLayerTreeLayer):
+                continue
+            parent = node.parent()
+            if parent is root or (
+                parent is not None and parent.customProperty(PURPOSE_GROUP_PROP) in PURPOSE_GROUP_TITLES
+            ):
+                candidates.append((lyr, node))
+
+        for lyr, node in candidates:
+            purpose = classify_layer_purpose(lyr, root=root)
+            lyr.setCustomProperty("aery/purpose", purpose)
+            target_group = _ensure_purpose_group(root, purpose)
+            cur_parent = node.parent()
+            if cur_parent is not target_group:
+                clone = node.clone()
+                target_group.addChildNode(clone)
+                if cur_parent is not None:
+                    cur_parent.removeChildNode(node)
+            if purpose == "results":
+                results_names.append(lyr.name())
+            else:
+                reference_names.append(lyr.name())
+
+        # Keep "Aery Results" above "Aery Reference" if both exist at top level
+        res_grp = next((g for g in root.findGroups() if g.customProperty(PURPOSE_GROUP_PROP) == "results"), None)
+        ref_grp = next((g for g in root.findGroups() if g.customProperty(PURPOSE_GROUP_PROP) == "reference"), None)
+        if res_grp is not None and ref_grp is not None:
+            children = list(root.children())
+            if res_grp in children and ref_grp in children and children.index(res_grp) > children.index(ref_grp):
+                clone = res_grp.clone()
+                root.insertChildNode(0, clone)
+                root.removeChildNode(res_grp)
+
+        dropped = drop_empty_purpose_groups(proj)
+        if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
+            iface.mapCanvas().refresh()
+    except Exception:
+        pass
+
+    return {
+        "results": results_names,
+        "reference": reference_names,
+        "dropped_groups": dropped,
     }

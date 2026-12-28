@@ -625,7 +625,10 @@ class ToolRegistry:
             "description": "Remove an EXISTING layer from the project.",
             "parameters": {
                 "type": "object",
-                "properties": {"layer_name": {"type": "string"}},
+                "properties": {
+                    "layer_name": {"type": "string"},
+                    "force": {"type": "boolean", "default": False, "description": "Set true only to discard unsaved edits when removing."},
+                },
                 "required": ["layer_name"],
             },
             "execute": self._execute_remove_layer,
@@ -1251,9 +1254,14 @@ result = "Visibility toggled"
         return await self._execute_qgis_code({"code": code})
 
     async def _execute_export_layer(self, params: dict) -> str:
-        layer_name, output_path = params["layer_name"], params["output_path"]
+        layer_name, output_path = params["layer_name"], str(params["output_path"] or "")
         driver = params.get("driver", "GeoPackage")
         table_name = str(params.get("table_name") or "").strip()
+        if "|layername=" in output_path:
+            _parts = output_path.split("|layername=", 1)
+            output_path = _parts[0].strip()
+            if not table_name and _parts[1].strip():
+                table_name = _parts[1].strip().split("|", 1)[0].strip()
         # Preserve existing GeoPackage tables when exporting named tables unless caller
         # explicitly asks to overwrite the whole file (append=False).
         if "append" in params and params["append"] is not None:
@@ -1322,8 +1330,10 @@ result = f"Exported to {{new_file or out_path}} (layer='{{_tbl_name}}')"
 
     async def _execute_remove_layer(self, params: dict) -> str:
         layer_name = params["layer_name"]
+        force = bool(params.get("force", False))
         code = f"""
 from qgis.core import QgsProject
+from aery_plugin.gis_guards import retire_layer_safely
 _target = {repr(str(layer_name or "").strip())}
 _proj = QgsProject.instance()
 _layers = list(_proj.mapLayers().values())
@@ -1337,7 +1347,9 @@ if layer is None:
     raise ValueError(f"Layer not found: {{_target}}")
 _removed_name = layer.name()
 _removed_source = str(layer.source() or "")
-_proj.removeMapLayer(layer.id())
+_ok, _msg = retire_layer_safely(_proj, layer.id(), force={force!r})
+if not _ok:
+    raise ValueError(_msg)
 if iface is not None and hasattr(iface, "mapCanvas") and iface.mapCanvas() is not None:
     iface.mapCanvas().refresh()
 result = f"Removed layer '{{_removed_name}}' from project (source file on disk untouched: {{_removed_source}})."

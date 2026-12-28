@@ -177,10 +177,94 @@ def _verify_run() -> dict[str, Any]:
     }
 
 
+def grade_run_outcome(
+    verify_result: Optional[dict[str, Any]],
+    visual_defects: Optional[list[str]] = None,
+    ungrounded_numbers: Optional[list[str]] = None,
+    tool_errors: int = 0,
+    mutated: bool = False,
+) -> dict[str, Any]:
+    """Grade a finished run honestly into 'complete', 'partial', or 'attention'.
+
+    Separates critical/gap issues (always shown on the HUD card) from routine
+    verification metadata (tucked into a collapsible Details drawer).
+    """
+    vr = verify_result if isinstance(verify_result, dict) else {}
+    layers = vr.get("layers") if isinstance(vr.get("layers"), list) else []
+    layer_count = int(vr.get("layer_count") if vr.get("layer_count") is not None else len(layers))
+    project_crs = str(vr.get("project_crs") or "")
+
+    critical = False
+    gap = False
+    issues: list[str] = []
+    seen: set[str] = set()
+
+    def _add(msg: str) -> None:
+        clean = str(msg or "").strip()
+        if clean and clean not in seen and len(issues) < 8:
+            seen.add(clean)
+            issues.append(clean)
+
+    for defect in visual_defects or []:
+        if str(defect or "").strip():
+            critical = True
+            _add(str(defect))
+
+    for entry in layers:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "layer")
+        if entry.get("missing_file"):
+            critical = True
+            _add(f"Layer '{name}' is missing its backing file: {entry['missing_file']}")
+        if entry.get("all_nodata"):
+            critical = True
+            _add(f"Raster '{name}' contains only NoData pixels.")
+        if entry.get("visible") and entry.get("empty"):
+            critical = True
+            _add(f"Visible layer '{name}' has 0 features.")
+
+    for w in vr.get("warnings") or []:
+        if str(w or "").strip():
+            gap = True
+            _add(str(w))
+
+    if ungrounded_numbers:
+        gap = True
+        nums = ", ".join(str(n) for n in list(ungrounded_numbers)[:5])
+        _add(f"Unverified figure(s) not seen in tool outputs: {nums}")
+
+    if critical:
+        grade = "attention"
+        label = "Needs attention"
+    elif gap:
+        grade = "partial"
+        label = "Completed with gaps"
+    else:
+        grade = "complete"
+        label = "Verified complete"
+
+    details: list[str] = [f"{layer_count} layer(s) in project"]
+    if project_crs:
+        details.append(f"Project CRS: {project_crs}")
+    if int(tool_errors or 0) > 0:
+        details.append(f"Self-corrected {int(tool_errors)} tool error(s)")
+
+    return {
+        "grade": grade,
+        "label": label,
+        "issues": issues,
+        "details": details,
+        "layer_count": layer_count,
+        "project_crs": project_crs,
+    }
+
+
 def build_pre_layout_crosscheck(
     user_request: str = "",
     active_plan: str = "",
     notes: str = "",
+    tools_used: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """Project-agnostic pre-layout cross-check comparing live QGIS state, deliverables, and notes to the request/plan."""
     import re
@@ -384,6 +468,29 @@ def build_pre_layout_crosscheck(
         if "label" in req_low and any(e.get("kind", "").startswith("vector/") for e in visible_layers_info):
             if not any_vis_vec_labeled:
                 _add_issue("Labels were requested, but no visible vector layer currently has labels enabled.")
+
+    if tools_used is not None and req_low:
+        _used = {str(t).strip().lower() for t in tools_used if str(t).strip()}
+        _coverage_rules = [
+            (
+                ("ndvi", "ndbi", "lulc", "land cover", "surface temperature", "lst", "sentinel", "landsat", "dynamic world"),
+                ("run_gee_script", "evaluate_gee_expression"),
+                "Brief asks for satellite/LULC/LST analysis, but no GEE tool (run_gee_script) was executed yet — run it or remove uncomputed EO claims.",
+            ),
+            (
+                ("hotspot", "hot spot", "getis", "gi*", "moran"),
+                ("analyze_spatial_stats",),
+                "Brief asks for hotspot/clustering statistics, but analyze_spatial_stats was not executed yet.",
+            ),
+            (
+                ("accessibility", "travel time", "isochrone", "service area"),
+                ("analyze_network_access",),
+                "Brief asks for accessibility/travel-time analysis, but analyze_network_access was not executed yet.",
+            ),
+        ]
+        for _kws, _expected_tools, _msg in _coverage_rules:
+            if any(_kw in req_low for _kw in _kws) and not (_used & set(_expected_tools)):
+                _add_issue(_msg)
 
     return {
         "status": "issues_found" if issues else "ready",
@@ -844,10 +951,13 @@ def project_hygiene(
         return _list_plugins(iface=iface)
     if act == "trigger_plugin_action":
         return _trigger_plugin_action(plugin_name=plugin_name, action_text=action_text, iface=iface)
+    if act == "organize_layers":
+        from aery_plugin.gis_guards import organize_layers_by_purpose
+        return organize_layers_by_purpose(iface=iface)
     raise ValueError(
         f"Unknown project_hygiene action '{action}'. Use one of: verify_run, diagnose, "
         "make_layers_permanent, checkpoint_save, checkpoint_undo, package_project, "
-        "repair_paths, list_plugins, trigger_plugin_action."
+        "repair_paths, list_plugins, trigger_plugin_action, organize_layers."
     )
 
 

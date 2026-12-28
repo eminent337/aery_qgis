@@ -440,11 +440,34 @@ _GIS_EXTRA_PATTERNS = [
 ]
 _PATTERNS.extend(_GIS_EXTRA_PATTERNS)
 
-_GIS_EXTRA_PATTERNS.append((
-    "qgis_api_mismatch",
-    __import__("re").compile(r".*has no attribute 'setMinimumMaximumEnhancement'.*", __import__("re").I),
-    "QGIS API version mismatch (setMinimumMaximumEnhancement removed in QGIS 4). This is a QGIS internal styling issue, not a data problem. Skip raster auto-styling and proceed with the workflow; the layer is still loaded correctly.",
-))
+# Prepend highly specific patterns ahead of generic catch-alls (name_error, attribute_error, etc.)
+_PATTERNS[:0] = [
+    (
+        "simulated_analysis_blocked",
+        __import__("re").compile(r".*Blocked simulated/synthetic analysis in run_qgis_code.*", __import__("re").I),
+        "Do NOT simulate, mock, or hardcode analysis statistics in run_qgis_code. Use real data and tools (run_gee_script, run_processing_algorithm, analyze_spatial_stats, analyze_hydrology, analyze_network) to compute every figure you report.",
+    ),
+    (
+        "gee_roi_undefined",
+        __import__("re").compile(r".*NameError:\s*name 'roi' is not defined.*", __import__("re").I),
+        "'roi' is only pre-injected in run_gee_script when you pass clip_layer='<boundary layer name>'. Re-call run_gee_script with clip_layer set, or define roi = ee.Geometry.Rectangle([w, s, e, n]).",
+    ),
+    (
+        "gee_project_not_found",
+        __import__("re").compile(r".*Project 'projects/[^']+' not found.*", __import__("re").I),
+        "Do not call ee.Initialize(project=...) manually in run_qgis_code — use the run_gee_script tool, which uses the user's authenticated GEE project automatically.",
+    ),
+    (
+        "fillsinks_not_found",
+        __import__("re").compile(r".*Algorithm 'native:fillsinks' not found.*", __import__("re").I),
+        "Use 'native:fillsinkswangliu' (parameter MIN_SLOPE, not MINSLOPE) or the built-in Wave 2 hydrology tool instead of 'native:fillsinks'.",
+    ),
+    (
+        "qgis_api_mismatch",
+        __import__("re").compile(r".*has no attribute 'setMinimumMaximumEnhancement'.*", __import__("re").I),
+        "QGIS API version mismatch (setMinimumMaximumEnhancement removed in QGIS 4). This is a QGIS internal styling issue, not a data problem. Skip raster auto-styling and proceed with the workflow; the layer is still loaded correctly.",
+    ),
+]
 RETRYABLE_CATEGORIES = frozenset({
     "algorithm_failed",
 })

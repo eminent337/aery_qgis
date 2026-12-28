@@ -417,6 +417,7 @@ def furniture_check(layout) -> dict[str, Any]:
     has_north_arrow = False
     has_credits = False
     basemaps_in_legend: list[str] = []
+    legend_layers_without_swatches: list[str] = []
     overlays: list[tuple[str, Any]] = []
 
     for it in layout.items():
@@ -431,10 +432,28 @@ def furniture_check(layout) -> dict[str, Any]:
                         if not node.isVisible():
                             continue
                         lyr = node.layer()
-                        if lyr is not None and _is_legend_basemap_layer(lyr):
-                            lname = lyr.name()
+                        if lyr is None:
+                            continue
+                        lname = lyr.name()
+                        if _is_legend_basemap_layer(lyr):
                             if lname not in basemaps_in_legend:
                                 basemaps_in_legend.append(lname)
+                        else:
+                            # Pre-rendered XYZ/WMS/GEE tile rasters show bare headings with no swatches
+                            try:
+                                _ptype = str(lyr.providerType() or "").lower()
+                                _src = str(lyr.source() or "").lower()
+                                _is_raster = False
+                                try:
+                                    from qgis.core import QgsMapLayerType
+                                    _is_raster = lyr.type() == QgsMapLayerType.RasterLayer
+                                except Exception:
+                                    _is_raster = int(lyr.type()) == 1
+                                if _is_raster and _ptype in ("wms", "xyz") and ("type=xyz" in _src or "earthengine" in _src or "tiles" in _src):
+                                    if lname not in legend_layers_without_swatches:
+                                        legend_layers_without_swatches.append(lname)
+                            except Exception:
+                                pass
             except Exception:
                 pass
         elif isinstance(it, QgsLayoutItemScaleBar):
@@ -508,6 +527,7 @@ def furniture_check(layout) -> dict[str, Any]:
         "missing": missing,
         "has_credits": has_credits,
         "basemaps_in_legend": basemaps_in_legend,
+        "legend_layers_without_swatches": legend_layers_without_swatches,
         "overlay_overlaps": overlay_overlaps,
     }
 
@@ -674,12 +694,22 @@ def render_look(
         from aery_plugin.executor_canvas import compute_dark_background_pct, encode_qimage_under_cap
         from aery_plugin.gis_guards import assess_layout_quality
         lqa = assess_layout_quality(layout, auto_clamp_offpage=False)
+        furn = furniture_check(layout)
+        _swatchless = furn.get("legend_layers_without_swatches") or []
+        if _swatchless:
+            _w = list(lqa.get("warnings") or [])
+            _w.append(
+                "Legend layers without color swatches (pre-rendered XYZ/WMS/GEE tiles): "
+                + ", ".join(_swatchless)
+                + ". Add a styled vector/local raster copy or a manual legend key/note."
+            )
+            lqa = {**lqa, "warnings": _w}
         dark_pct = compute_dark_background_pct(qimg)
         diag_ly: dict[str, Any] = {
             "target": "layout",
             "layout_name": layout.name(),
             "layout_qa": lqa,
-            "furniture": furniture_check(layout),
+            "furniture": furn,
             "dark_background_pct": dark_pct,
         }
         if dark_pct >= 60.0:

@@ -209,7 +209,7 @@ def _qa_has_defects(diag: dict) -> bool:
         return True
     furn = diag.get("furniture")
     if isinstance(furn, dict):
-        if furn.get("basemaps_in_legend") or furn.get("overlay_overlaps") or furn.get("missing"):
+        if furn.get("basemaps_in_legend") or furn.get("overlay_overlaps") or furn.get("missing") or furn.get("legend_layers_without_swatches"):
             return True
     return False
 
@@ -261,6 +261,11 @@ def _extract_qa_defect_summaries(diag: dict) -> list[str]:
             _add(f"Layout overlay overlap(s): {furn.get('overlay_overlaps')}")
         if furn.get("missing"):
             _add(f"Missing layout furniture: {furn.get('missing')}")
+        if furn.get("legend_layers_without_swatches"):
+            _add(
+                f"Legend layer(s) without color swatches (pre-rendered XYZ/WMS/GEE tiles): "
+                f"{furn.get('legend_layers_without_swatches')} — add a styled vector/local raster copy or a manual legend key/note."
+            )
     return out
 
 
@@ -405,6 +410,7 @@ class Agent(QObject):
         self._is_running = False
         self._steer_queue: list[str] = []
         self._active_plan: str = ""
+        self._active_aoi: Optional[dict[str, Any]] = None
         self._cancel_event: Optional[asyncio.Event] = None
         self._cancel_loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -763,8 +769,27 @@ class Agent(QObject):
         except Exception:
             return ""
 
+    def set_active_aoi(self, aoi: Optional[dict[str, Any]]) -> None:
+        """Pin a user-selected AOI dict (or None to clear) for subsequent turns."""
+        with self._lock:
+            self._active_aoi = dict(aoi) if isinstance(aoi, dict) and aoi.get("mode") else None
+
+    def get_active_aoi(self) -> Optional[dict[str, Any]]:
+        """Return a copy of the currently pinned AOI dict, if any."""
+        with self._lock:
+            return dict(self._active_aoi) if isinstance(self._active_aoi, dict) else None
+
     def _build_turn_context_prefix(self, user_message: str = "") -> str:
         sections: list[str] = []
+        aoi = self.get_active_aoi()
+        if aoi:
+            try:
+                from aery_plugin.aoi_capture import format_aoi_context
+                aoi_txt = format_aoi_context(aoi)
+                if aoi_txt:
+                    sections.append(aoi_txt)
+            except Exception:
+                pass
         snap = self._pending_turn_snapshot
         self._pending_turn_snapshot = None
         if snap is not None:
@@ -944,24 +969,32 @@ class Agent(QObject):
 
     def _capture_structural_audit(self) -> list[str]:
         """Run lightweight _verify_run() structural checks on the main GUI thread."""
-        if self.iface is None and self.executor is None:
+        vr = self._capture_full_verify_run()
+        if not isinstance(vr, dict):
             return []
+        return list((vr.get("warnings") or [])[:8])
+
+    def _capture_full_verify_run(self) -> Optional[dict[str, Any]]:
+        """Run full _verify_run() on the main GUI thread and return its structured dict."""
+        if self.iface is None and self.executor is None:
+            return None
         try:
             if not self._is_gui_thread():
                 if self.executor is None:
-                    return []
+                    return None
                 code = (
                     "import json\n"
                     "from aery_plugin.tool_project_ops import _verify_run\n"
-                    "result = json.dumps((_verify_run().get('warnings') or [])[:8])\n"
+                    "result = json.dumps(_verify_run())\n"
                 )
                 res = self._run_hook_on_main_thread(code, timeout=15, parse_json=True)
-                return list(res) if isinstance(res, list) else []
+                return res if isinstance(res, dict) else None
             from aery_plugin.tool_project_ops import _verify_run
-            return list((_verify_run().get("warnings") or [])[:8])
+            vr = _verify_run()
+            return vr if isinstance(vr, dict) else None
         except Exception as exc:
             logger.debug(f"structural audit skipped: {exc}")
-            return []
+            return None
 
     def _capture_visual_qa_canvas(self) -> Optional[tuple[str, dict]]:
         """Capture a live canvas image data URI + diagnostics on the main GUI thread."""
@@ -1112,15 +1145,80 @@ class Agent(QObject):
                         return content.split("\n\n[Ferment Scoping", 1)[0].strip()
         return str(fallback or "").split("\n\n[Ferment Scoping", 1)[0].strip()
 
+    def _check_reply_ungrounded_numbers(self, reply_text: str) -> list[str]:
+        """Flag unit-bearing metrics (%, °C, km²) in the final reply that never appeared in tool outputs."""
+        import re as _re
+        text = str(reply_text or "")
+        if not text:
+            return []
+        tool_blobs: list[str] = []
+        for msg in getattr(self, "_messages", []) or []:
+            if isinstance(msg, dict) and msg.get("role") == "tool":
+                c = msg.get("content", "")
+                if isinstance(c, str):
+                    tool_blobs.append(c)
+                elif isinstance(c, list):
+                    for part in c:
+                        if isinstance(part, dict) and part.get("type") == "text":
+                            tool_blobs.append(str(part.get("text", "")))
+        if not tool_blobs:
+            return []
+        tool_text = "\n".join(tool_blobs)
+        # Extract all numeric literals from tool outputs for tolerance matching (±0.15)
+        tool_nums: list[float] = []
+        for m in _re.finditer(r"(?<![A-Za-z0-9_])-?\d{1,3}(?:,\d{3})*(?:\.\d+)?|-?\d+(?:\.\d+)?", tool_text):
+            try:
+                tool_nums.append(abs(float(m.group(0).replace(",", ""))))
+            except ValueError:
+                pass
+        if not tool_nums:
+            return []
+        ungrounded: list[str] = []
+        seen: set[str] = set()
+        pat = _re.compile(r"([+\-]?\d+(?:,\d{3})*(?:\.\d+)?)\s*(%|°C|km²|sq\s*km|km2)(?=$|[\s,.;:!?)\]])", _re.I)
+        for m in pat.finditer(text):
+            raw_token = m.group(0).strip()
+            if raw_token in seen:
+                continue
+            try:
+                val = abs(float(m.group(1).replace(",", "")))
+            except ValueError:
+                continue
+            tol = max(0.15, val * 0.005)
+            if not any(abs(tn - val) <= tol for tn in tool_nums):
+                seen.add(raw_token)
+                ungrounded.append(raw_token)
+        return ungrounded[:10]
+
+    def _collect_tools_used(self) -> list[str]:
+        """Collect distinct tool names executed in the current session history."""
+        names: set[str] = set()
+        for msg in getattr(self, "_messages", []) or []:
+            if not isinstance(msg, dict):
+                continue
+            for tc in msg.get("tool_calls") or []:
+                if isinstance(tc, dict):
+                    fn = tc.get("function") or {}
+                    nm = str(fn.get("name") or "").strip()
+                    if nm:
+                        names.add(nm)
+            tname = str(msg.get("tool_name") or "").strip()
+            if tname:
+                names.add(tname)
+        return sorted(names)
+
     def _capture_pre_layout_crosscheck(
         self,
         user_request: str,
         active_plan: str,
         notes: str = "",
+        tools_used: Optional[list[str]] = None,
     ) -> Optional[dict]:
         """Run the AGY-style pre-layout cross-check on the main GUI thread."""
         if self.iface is None and self.executor is None:
             return None
+        if tools_used is None:
+            tools_used = self._collect_tools_used()
         try:
             if not self._is_gui_thread():
                 if self.executor is None:
@@ -1128,7 +1226,7 @@ class Agent(QObject):
                 code = (
                     "import json\n"
                     "from aery_plugin.tool_project_ops import build_pre_layout_crosscheck\n"
-                    f"_r = build_pre_layout_crosscheck(user_request={user_request!r}, active_plan={active_plan!r}, notes={notes!r})\n"
+                    f"_r = build_pre_layout_crosscheck(user_request={user_request!r}, active_plan={active_plan!r}, notes={notes!r}, tools_used={tools_used!r})\n"
                     "result = json.dumps(_r)\n"
                 )
                 raw = self._run_hook_on_main_thread(code, timeout=15, parse_json=True)
@@ -1138,6 +1236,7 @@ class Agent(QObject):
                 user_request=user_request,
                 active_plan=active_plan,
                 notes=notes,
+                tools_used=tools_used,
             )
         except Exception as exc:
             logger.debug(f"pre-layout cross-check skipped: {exc}")
@@ -1862,12 +1961,39 @@ class Agent(QObject):
                     self._persist_message({"role": "assistant", "content": full_text})
                     if _looks_like_plan and not _did_mutate:
                         self._active_plan = full_text[:1800]
+                        if on_event:
+                            on_event({"type": "plan_proposed", "plan": self._active_plan})
                     elif _did_mutate and not _asks_approval:
                         self._active_plan = ""
                 self._trim_messages()
             if _did_mutate:
                 self._maybe_enforce_cartographic_hygiene()
                 self._maybe_auto_persist_memory(on_event)
+            _ungrounded = self._check_reply_ungrounded_numbers(full_text)
+            if _ungrounded:
+                _note = (
+                    "\n\n> **Verification note:** The following figure(s) did not appear in this "
+                    "session's tool outputs and should be verified before publishing: "
+                    + ", ".join(_ungrounded)
+                    + "."
+                )
+                full_text = full_text + _note
+                if on_event:
+                    on_event({"type": "text_chunk", "text": _note})
+            if _did_mutate and on_event:
+                try:
+                    from aery_plugin.tool_project_ops import grade_run_outcome
+                    _vr = self._capture_full_verify_run()
+                    _outcome = grade_run_outcome(
+                        _vr,
+                        visual_defects=_pending_visual_defects,
+                        ungrounded_numbers=_ungrounded,
+                        tool_errors=error_corrections,
+                        mutated=True,
+                    )
+                    on_event({"type": "run_outcome", "outcome": _outcome})
+                except Exception as exc:
+                    logger.debug(f"run outcome grading skipped: {exc}")
             return full_text
 
           if _did_mutate:

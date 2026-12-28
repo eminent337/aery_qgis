@@ -1495,6 +1495,13 @@ class AntigravityClient(LLMClientBase):
                     contents.append({"role": "user", "parts": [{"text": "Tool result image:"}, *image_parts]})
         return contents, tool_id_to_name
 
+    @staticmethod
+    def _resolve_wire_model_id(model: str) -> str:
+        """Map client-facing tiered IDs to the wire model ID expected by Cloud Code Assist."""
+        if (model or "").startswith("gemini-3.8-flash"):
+            return "gemini-3.8-flash-tiered"
+        return model
+
     def _build_payload(self, messages: list[dict], model: str, max_tokens: int = 8192, **kwargs) -> dict:
         system_texts = [
             m.get("content", "")
@@ -1514,6 +1521,15 @@ class AntigravityClient(LLMClientBase):
             generation_config["temperature"] = temperature
         if max_tokens:
             generation_config["maxOutputTokens"] = max_tokens
+
+        low_model = (model or "").lower()
+        if "thinkingConfig" not in generation_config:
+            if low_model.endswith("-high") or low_model.endswith("-xhigh"):
+                generation_config["thinkingConfig"] = {"includeThoughts": True, "thinkingLevel": "HIGH"}
+            elif low_model.endswith("-medium"):
+                generation_config["thinkingConfig"] = {"includeThoughts": True, "thinkingLevel": "MEDIUM"}
+            elif low_model.endswith("-low"):
+                generation_config["thinkingConfig"] = {"includeThoughts": True, "thinkingLevel": "LOW"}
 
         request: dict = {"contents": contents}
         request["sessionId"] = self._derive_session_id(messages)
@@ -1546,9 +1562,10 @@ class AntigravityClient(LLMClientBase):
             }
 
         import uuid
+        wire_model = self._resolve_wire_model_id(model)
         return {
             "project": self.project_id,
-            "model": model,
+            "model": wire_model,
             "requestType": "agent",
             "userAgent": "antigravity",
             "requestId": f"agent-{uuid.uuid4()}",

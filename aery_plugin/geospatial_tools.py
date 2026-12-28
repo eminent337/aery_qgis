@@ -1783,20 +1783,96 @@ def export_webmap(output_dir: str, basemap: str = "osm",
                             "opacity": round(max(0.05, min(1.0, float(lyr.opacity()))), 3),
                         })
                 elif src and os.path.isfile(src):
+                    # Browsers cannot decode GeoTIFF (.tif) in <img>/L.imageOverlay.
+                    # Render each local raster with its live QGIS symbology to a transparent
+                    # RGBA PNG in EPSG:3857 with accurate WGS84 bounds.
+                    png_name = f"{safe_name}_{i}.png"
+                    png_path = os.path.join(data_dir, png_name)
+                    exported_png = False
+                    r_bounds = None
                     try:
-                        from osgeo import gdal
-                        ds = gdal.Open(src)
-                        if ds:
-                            tif_name = f"{safe_name}_{i}.tif"
-                            gdal.Translate(os.path.join(data_dir, tif_name), ds)
-                            layer_files.append({
-                                "name": lyr.name(),
-                                "kind": "tif",
-                                "file": f"{data_subdir}/{tif_name}",
-                                "bandcount": ds.RasterCount,
-                            })
-                    except ImportError:
-                        pass
+                        from PyQt6.QtCore import QSize
+                        from PyQt6.QtGui import QColor, QImage, QPainter
+                        from qgis.core import QgsMapRendererCustomPainterJob, QgsMapSettings
+                        merc = QgsCoordinateReferenceSystem("EPSG:3857")
+                        r_ext = QgsRectangle(lyr.extent())
+                        if not r_ext.isEmpty():
+                            r_ext_wgs = (
+                                QgsCoordinateTransform(lyr.crs(), wgs84, project.transformContext()).transformBoundingBox(r_ext)
+                                if lyr.crs().isValid() and lyr.crs() != wgs84
+                                else r_ext
+                            )
+                            r_ext_merc = (
+                                QgsCoordinateTransform(lyr.crs(), merc, project.transformContext()).transformBoundingBox(r_ext)
+                                if lyr.crs().isValid() and lyr.crs() != merc
+                                else r_ext
+                            )
+                            if r_ext_merc.width() > 0 and r_ext_merc.height() > 0:
+                                max_dim = 1600
+                                aspect = r_ext_merc.width() / r_ext_merc.height()
+                                if aspect >= 1.0:
+                                    w_px, h_px = max_dim, max(64, int(round(max_dim / aspect)))
+                                else:
+                                    h_px, w_px = max_dim, max(64, int(round(max_dim * aspect)))
+                                qimg = QImage(QSize(w_px, h_px), QImage.Format.Format_ARGB32_Premultiplied)
+                                qimg.fill(QColor(0, 0, 0, 0))
+                                ms = QgsMapSettings()
+                                ms.setLayers([lyr])
+                                ms.setDestinationCrs(merc)
+                                ms.setTransformContext(project.transformContext())
+                                ms.setExtent(r_ext_merc)
+                                ms.setOutputSize(QSize(w_px, h_px))
+                                ms.setBackgroundColor(QColor(0, 0, 0, 0))
+                                painter = QPainter(qimg)
+                                job = QgsMapRendererCustomPainterJob(ms, painter)
+                                job.start()
+                                job.waitForFinished()
+                                painter.end()
+                                if qimg.save(png_path, "PNG"):
+                                    exported_png = True
+                                    r_bounds = [
+                                        [float(r_ext_wgs.yMinimum()), float(r_ext_wgs.xMinimum())],
+                                        [float(r_ext_wgs.yMaximum()), float(r_ext_wgs.xMaximum())],
+                                    ]
+                    except Exception:
+                        exported_png = False
+                    if not exported_png:
+                        try:
+                            from osgeo import gdal
+                            ds = gdal.Open(src)
+                            if ds:
+                                gdal.Translate(
+                                    png_path,
+                                    ds,
+                                    format="PNG",
+                                    outputType=gdal.GDT_Byte,
+                                    scaleParams=[[]],
+                                    width=min(1600, ds.RasterXSize),
+                                    height=0,
+                                )
+                                if os.path.isfile(png_path):
+                                    exported_png = True
+                                    r_ext = QgsRectangle(lyr.extent())
+                                    if not r_ext.isEmpty():
+                                        r_ext_wgs = (
+                                            QgsCoordinateTransform(lyr.crs(), wgs84, project.transformContext()).transformBoundingBox(r_ext)
+                                            if lyr.crs().isValid() and lyr.crs() != wgs84
+                                            else r_ext
+                                        )
+                                        r_bounds = [
+                                            [float(r_ext_wgs.yMinimum()), float(r_ext_wgs.xMinimum())],
+                                            [float(r_ext_wgs.yMaximum()), float(r_ext_wgs.xMaximum())],
+                                        ]
+                        except Exception:
+                            pass
+                    if exported_png:
+                        layer_files.append({
+                            "name": lyr.name(),
+                            "kind": "png",
+                            "file": f"{data_subdir}/{png_name}",
+                            "bounds": r_bounds,
+                            "opacity": round(max(0.05, min(1.0, float(lyr.opacity()))), 3),
+                        })
         except Exception as e:
             print(f"  skip {lyr.name()}: {e}")
 
@@ -3012,6 +3088,13 @@ def multi_map_layout(layout_name: str = "", output_path: str = "",
         layout_qa["collision_adjustments"] = collision_adjustments
     if furniture:
         layout_qa["furniture"] = furniture
+        _swatchless = furniture.get("legend_layers_without_swatches") or []
+        if _swatchless:
+            layout_qa.setdefault("warnings", []).append(
+                "Legend layers without color swatches (pre-rendered XYZ/WMS/GEE tiles): "
+                + ", ".join(str(x) for x in _swatchless)
+                + ". Add a styled vector/local raster copy or a manual legend key/note."
+            )
     try:
         from aery_plugin.layout_engine import audit_layout_notes_numbers
         num_warns = audit_layout_notes_numbers(notes, list(proj.mapLayers().values()))
@@ -3162,15 +3245,18 @@ def _build_leaflet_html(layer_files: list, basemap: str = "osm",
             'L.marker([parseFloat(d[0].lat),parseFloat(d[0].lon)]).addTo(map);}});}\n</script>'
         )
 
-    bm_payload = None
-    if basemap in basemap_specs:
-        bm_name, bm_url, bm_attr = basemap_specs[basemap]
-        bm_payload = {"name": bm_name, "url": bm_url, "attribution": bm_attr}
+    all_basemaps = [
+        {"id": k, "name": v[0], "url": v[1], "attribution": v[2]}
+        for k, v in basemap_specs.items()
+    ]
+    default_bm = basemap if basemap in basemap_specs else "osm"
 
     layers_json = json.dumps(layer_files)
-    bm_json = json.dumps(bm_payload)
+    bm_list_json = json.dumps(all_basemaps)
+    default_bm_json = json.dumps(default_bm)
     bounds_json = json.dumps(bounds)
     center_json = json.dumps(center)
+    layer_count = len(layer_files)
 
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -3178,103 +3264,250 @@ def _build_leaflet_html(layer_files: list, basemap: str = "osm",
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <style>
-  html, body {{ margin: 0; padding: 0; height: 100%; font-family: system-ui, -apple-system, sans-serif; }}
-  #topbar {{ height: 46px; background: #0f172a; color: #f8fafc; display: flex; align-items: center; padding: 0 16px; box-sizing: border-box; }}
-  #topbar h1 {{ font-size: 15px; font-weight: 600; margin: 0; letter-spacing: 0.2px; }}
-  #map {{ height: calc(100vh - 46px); width: 100%; background: #e2e8f0; }}
-  #search {{ position: absolute; top: 56px; left: 56px; z-index: 1000; display: flex; gap: 4px; }}
-  #search input {{ padding: 5px 8px; width: 200px; border: 1px solid #cbd5e1; border-radius: 4px; }}
-  #search button {{ padding: 5px 10px; border: none; border-radius: 4px; background: #19868f; color: #fff; cursor: pointer; }}
-  .swatch {{ display: inline-block; width: 11px; height: 11px; margin-right: 6px; vertical-align: middle; border-radius: 2px; border: 1.5px solid #334155; }}
+  :root {{ --bg:#0f172a; --panel:rgba(255,255,255,0.95); --border:#e2e8f0; --accent:#19868f; --text:#0f172a; --muted:#64748b; }}
+  html, body {{ margin:0; padding:0; height:100%; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; color:var(--text); }}
+  #topbar {{ height:50px; background:var(--bg); color:#f8fafc; display:flex; align-items:center; justify-content:space-between; padding:0 16px; box-sizing:border-box; box-shadow:0 2px 8px rgba(0,0,0,0.2); position:relative; z-index:1100; }}
+  #topbar .title-wrap {{ display:flex; align-items:center; gap:10px; min-width:0; }}
+  #topbar h1 {{ font-size:15px; font-weight:600; margin:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }}
+  #topbar .badge {{ font-size:11px; background:rgba(25,134,143,0.28); color:#99f6e4; border:1px solid rgba(153,246,228,0.3); padding:2px 8px; border-radius:999px; white-space:nowrap; }}
+  #topbar .actions {{ display:flex; align-items:center; gap:8px; }}
+  .tb-btn {{ font-size:12px; padding:5px 10px; border-radius:6px; border:1px solid rgba(255,255,255,0.2); background:rgba(255,255,255,0.08); color:#f8fafc; cursor:pointer; }}
+  .tb-btn:hover {{ background:rgba(25,134,143,0.85); border-color:transparent; }}
+  #map {{ height:calc(100vh - 50px); width:100%; background:#e2e8f0; }}
+  #search {{ position:absolute; top:62px; left:58px; z-index:1000; display:flex; gap:4px; background:var(--panel); padding:4px; border-radius:8px; box-shadow:0 4px 14px rgba(15,23,42,0.14); border:1px solid var(--border); }}
+  #search input {{ padding:5px 8px; width:190px; border:1px solid #cbd5e1; border-radius:5px; font-size:12px; outline:none; }}
+  #search button {{ padding:5px 10px; border:none; border-radius:5px; background:var(--accent); color:#fff; cursor:pointer; font-size:12px; font-weight:600; }}
+  #panel {{ position:absolute; top:62px; right:14px; z-index:1000; width:272px; max-height:calc(100vh - 108px); display:flex; flex-direction:column; background:var(--panel); backdrop-filter:blur(8px); border:1px solid var(--border); border-radius:10px; box-shadow:0 8px 24px rgba(15,23,42,0.16); overflow:hidden; }}
+  #panel.collapsed .panel-body {{ display:none; }}
+  .panel-hdr {{ display:flex; align-items:center; justify-content:space-between; padding:10px 12px; background:#f8fafc; border-bottom:1px solid var(--border); font-size:12px; font-weight:700; letter-spacing:0.4px; text-transform:uppercase; color:#334155; cursor:pointer; user-select:none; }}
+  .panel-body {{ overflow-y:auto; padding:10px 12px; display:flex; flex-direction:column; gap:10px; }}
+  .sec-title {{ font-size:10px; font-weight:700; text-transform:uppercase; letter-spacing:0.6px; color:var(--muted); margin-bottom:4px; }}
+  .bm-grid {{ display:grid; grid-template-columns:1fr 1fr; gap:5px; }}
+  .bm-btn {{ font-size:11px; padding:5px 6px; border-radius:6px; border:1px solid #cbd5e1; background:#fff; color:#334155; cursor:pointer; text-align:center; }}
+  .bm-btn.active {{ background:var(--accent); color:#fff; border-color:var(--accent); font-weight:600; }}
+  .lyr-row {{ display:flex; flex-direction:column; gap:3px; padding:6px 0; border-bottom:1px solid #f1f5f9; }}
+  .lyr-row:last-child {{ border-bottom:none; }}
+  .lyr-top {{ display:flex; align-items:center; justify-content:space-between; gap:6px; font-size:12px; }}
+  .lyr-lbl {{ display:flex; align-items:center; gap:6px; cursor:pointer; min-width:0; flex:1; }}
+  .lyr-name {{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+  .lyr-cnt {{ font-size:10px; color:var(--muted); background:#f1f5f9; padding:1px 6px; border-radius:999px; flex-shrink:0; }}
+  .swatch {{ display:inline-block; width:12px; height:12px; flex-shrink:0; border-radius:3px; border:1.5px solid #334155; }}
+  .swatch-raster {{ background:linear-gradient(135deg,#2b83ba,#abdda4,#fdae61,#d7191c); border-color:#475569; }}
+  .op-slider {{ width:100%; height:4px; accent-color:var(--accent); cursor:pointer; margin:0; }}
+  #coords {{ position:absolute; bottom:24px; left:10px; z-index:999; background:rgba(15,23,42,0.78); color:#f8fafc; font-size:11px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; padding:3px 8px; border-radius:5px; pointer-events:none; }}
+  .leaflet-popup-content-wrapper {{ border-radius:8px; box-shadow:0 6px 20px rgba(15,23,42,0.2); }}
 </style>
 {script_tags}
 </head><body>
-<div id="topbar"><h1>{safe_title}</h1></div>
+<div id="topbar">
+  <div class="title-wrap"><h1>{safe_title}</h1><span class="badge">{layer_count} layers</span></div>
+  <div class="actions"><button class="tb-btn" id="fitBtn" title="Zoom to study area">Zoom to Fit</button><button class="tb-btn" id="togglePanelBtn">Layers</button></div>
+</div>
 {search_block}
+<div id="panel">
+  <div class="panel-hdr" id="panelHdr"><span>Layers &amp; Basemap</span><span id="panelChevron">&#9662;</span></div>
+  <div class="panel-body">
+    <div><div class="sec-title">Basemap</div><div class="bm-grid" id="bmGrid"></div></div>
+    <div><div class="sec-title">Map Layers</div><div id="layerList"></div></div>
+  </div>
+</div>
+<div id="coords">Lat: &mdash;, Lon: &mdash;</div>
 <div id="map"></div>
 <script>
 window.__AERY_GEOJSON = window.__AERY_GEOJSON || {{}};
 var center = {center_json};
 var bounds = {bounds_json};
-var basemapSpec = {bm_json};
+var basemapSpecs = {bm_list_json};
+var defaultBmId = {default_bm_json};
 var layerSpecs = {layers_json};
 
 var map = L.map("map", {{ preferCanvas: true }});
-if (bounds) {{
-  map.fitBounds(bounds, {{ padding: [20, 20] }});
-}} else {{
-  map.setView(center, 8);
-}}
+// Dedicated panes guarantee clean cartographic stacking regardless of async load order
+map.createPane("rasterPane"); map.getPane("rasterPane").style.zIndex = 250;
+map.createPane("polyPane");   map.getPane("polyPane").style.zIndex = 350;
+map.createPane("linePane");   map.getPane("linePane").style.zIndex = 420;
+map.createPane("pointPane");  map.getPane("pointPane").style.zIndex = 480;
 
-var baseMaps = {{}};
-if (basemapSpec) {{
-  var bmLayer = L.tileLayer(basemapSpec.url, {{ attribution: basemapSpec.attribution, maxZoom: 20 }});
-  bmLayer.addTo(map);
-  baseMaps[basemapSpec.name] = bmLayer;
+function fitStudyArea() {{
+  if (bounds) map.fitBounds(bounds, {{ padding: [24, 24] }});
+  else map.setView(center, 9);
 }}
+fitStudyArea();
+L.control.scale({{ metric: true, imperial: false, position: "bottomleft" }}).addTo(map);
+
+document.getElementById("fitBtn").onclick = fitStudyArea;
+var panelEl = document.getElementById("panel");
+function togglePanel() {{
+  panelEl.classList.toggle("collapsed");
+  document.getElementById("panelChevron").innerHTML = panelEl.classList.contains("collapsed") ? "&#9656;" : "&#9662;";
+}}
+document.getElementById("panelHdr").onclick = togglePanel;
+document.getElementById("togglePanelBtn").onclick = togglePanel;
+
+var coordsEl = document.getElementById("coords");
+map.on("mousemove", function(e) {{
+  coordsEl.textContent = "Lat: " + e.latlng.lat.toFixed(5) + ", Lon: " + e.latlng.lng.toFixed(5);
+}});
+
+var activeBmLayer = null;
+var bmGrid = document.getElementById("bmGrid");
+function setBasemap(bm) {{
+  if (activeBmLayer) map.removeLayer(activeBmLayer);
+  activeBmLayer = L.tileLayer(bm.url, {{ attribution: bm.attribution, maxZoom: 20 }});
+  activeBmLayer.addTo(map);
+  activeBmLayer.bringToBack();
+  Array.prototype.forEach.call(bmGrid.children, function(b) {{
+    b.classList.toggle("active", b.dataset.id === bm.id);
+  }});
+}}
+basemapSpecs.forEach(function(bm) {{
+  var btn = document.createElement("button");
+  btn.className = "bm-btn";
+  btn.dataset.id = bm.id;
+  btn.textContent = bm.name.replace("Esri ", "").replace("World ", "").replace(" Canvas", "");
+  btn.onclick = function() {{ setBasemap(bm); }};
+  bmGrid.appendChild(btn);
+}});
+var initBm = basemapSpecs.find(function(b) {{ return b.id === defaultBmId; }}) || basemapSpecs[0];
+if (initBm) setBasemap(initBm);
 
 function escapeHtml(val) {{
   return String(val).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }}
 
-function bindAttrs(feature, layer) {{
+function bindAttrs(feature, layer, lyrName) {{
   if (!feature || !feature.properties) return;
   var rows = [];
   var keys = Object.keys(feature.properties);
-  for (var i = 0; i < keys.length && rows.length < 8; i++) {{
-    var k = keys[i];
-    var v = feature.properties[k];
+  for (var i = 0; i < keys.length && rows.length < 10; i++) {{
+    var k = keys[i], v = feature.properties[k];
     if (v === null || v === undefined || v === "") continue;
-    rows.push("<tr><th style='text-align:left;padding-right:8px;color:#475569'>" + escapeHtml(k) + "</th><td>" + escapeHtml(v) + "</td></tr>");
+    rows.push("<tr><th style='text-align:left;padding:2px 8px 2px 0;color:#64748b;font-weight:600'>" + escapeHtml(k) + "</th><td style='padding:2px 0'>" + escapeHtml(v) + "</td></tr>");
   }}
   if (rows.length > 0) {{
-    layer.bindPopup("<table style='font-size:12px;border-collapse:collapse'>" + rows.join("") + "</table>");
+    layer.bindPopup("<div style='font-size:11px;font-weight:700;color:#0f172a;margin-bottom:4px;border-bottom:1px solid #e2e8f0;padding-bottom:3px'>" + escapeHtml(lyrName) + "</div><table style='font-size:12px;border-collapse:collapse'>" + rows.join("") + "</table>");
   }}
 }}
 
-function makeLabel(spec) {{
-  var st = spec.style || {{}};
-  var border = st.color || "#334155";
-  var fill = (st.fillOpacity && st.fillOpacity > 0) ? (st.fillColor || border) : "transparent";
-  return "<span class='swatch' style='background:" + escapeHtml(fill) + ";border-color:" + escapeHtml(border) + "'></span>" + escapeHtml(spec.name);
+var layerListEl = document.getElementById("layerList");
+function registerLayerRow(spec, leafletLayer, initOpacity, isRaster) {{
+  var row = document.createElement("div");
+  row.className = "lyr-row";
+  var top = document.createElement("div");
+  top.className = "lyr-top";
+  var lbl = document.createElement("label");
+  lbl.className = "lyr-lbl";
+  var cb = document.createElement("input");
+  cb.type = "checkbox";
+  cb.checked = true;
+  cb.onchange = function() {{
+    if (cb.checked) leafletLayer.addTo(map);
+    else map.removeLayer(leafletLayer);
+  }};
+  var sw = document.createElement("span");
+  if (isRaster) {{
+    sw.className = "swatch swatch-raster";
+  }} else {{
+    var st = spec.style || {{}};
+    sw.className = "swatch";
+    sw.style.borderColor = st.color || "#334155";
+    sw.style.background = (st.fillOpacity && st.fillOpacity > 0) ? (st.fillColor || st.color || "#19868f") : "transparent";
+  }}
+  var nm = document.createElement("span");
+  nm.className = "lyr-name";
+  nm.title = spec.name;
+  nm.textContent = spec.name;
+  lbl.appendChild(cb); lbl.appendChild(sw); lbl.appendChild(nm);
+  top.appendChild(lbl);
+  if (typeof spec.count === "number") {{
+    var cnt = document.createElement("span");
+    cnt.className = "lyr-cnt";
+    cnt.textContent = spec.count.toLocaleString();
+    top.appendChild(cnt);
+  }}
+  row.appendChild(top);
+  var slider = document.createElement("input");
+  slider.type = "range"; slider.min = "0"; slider.max = "100";
+  slider.value = String(Math.round(initOpacity * 100));
+  slider.className = "op-slider";
+  slider.title = "Opacity";
+  slider.oninput = function() {{
+    var op = parseInt(slider.value, 10) / 100;
+    if (typeof leafletLayer.setOpacity === "function") {{
+      leafletLayer.setOpacity(op);
+    }} else if (typeof leafletLayer.setStyle === "function") {{
+      var st = spec.style || {{}};
+      var baseFill = (typeof st.fillOpacity === "number") ? st.fillOpacity : 0.35;
+      leafletLayer.setStyle({{ opacity: op, fillOpacity: baseFill * op }});
+    }}
+  }};
+  row.appendChild(slider);
+  layerListEl.appendChild(row);
 }}
-
-var overlays = {{}};
-var ctrl = L.control.layers(baseMaps, overlays, {{ collapsed: false }}).addTo(map);
 
 function addGeoJsonLayer(spec, data) {{
   var st = spec.style || {{}};
-  var lyr = L.geoJSON(data, {{
-    style: function() {{
-      var s = {{
-        color: st.color || "#19868f",
-        fillColor: st.fillColor || "#19868f",
-        opacity: (typeof st.opacity === "number") ? st.opacity : 0.9,
-        fillOpacity: (typeof st.fillOpacity === "number") ? st.fillOpacity : 0.3,
-        weight: (typeof st.weight === "number") ? st.weight : 2
-      }};
-      if (st.dashArray) s.dashArray = st.dashArray;
-      return s;
-    }},
-    pointToLayer: function(feat, latlng) {{
-      return L.circleMarker(latlng, {{
-        radius: 5,
-        color: st.color || "#19868f",
-        fillColor: st.fillColor || "#19868f",
-        opacity: (typeof st.opacity === "number") ? st.opacity : 0.9,
-        fillOpacity: (typeof st.fillOpacity === "number") ? st.fillOpacity : 0.8,
-        weight: 1.2
-      }});
-    }},
-    onEachFeature: bindAttrs
-  }});
-  lyr.addTo(map);
-  ctrl.addOverlay(lyr, makeLabel(spec));
+  var g = (st.geom || "").toLowerCase();
+    if (typeof spec.count === "number" && spec.count === 1 && !st.fillTransparent) {{
+      var _nl = (spec.name || "").toLowerCase();
+      var _isBoundaryLike = /boundary|district|region|aoi|utm|border|extent|study.?area|municipality|mask/.test(_nl);
+      if (_isBoundaryLike && (typeof st.fillOpacity === "number" && st.fillOpacity >= 0.8)) {{
+        st.fillOpacity = 0.0;
+        st.weight = Math.max(2.2, (typeof st.weight === "number") ? st.weight : 2.2);
+      }}
+    }}
+    var baseOp = (typeof st.opacity === "number") ? st.opacity : 0.9;
+    var baseFillOp = (typeof st.fillOpacity === "number") ? st.fillOpacity : 0.3;
+    var denseLayer = (typeof spec.count === "number" && spec.count > 2500);
+    var pane = spec._paneName || (g.indexOf("point") >= 0 ? "pointPane" : (g.indexOf("line") >= 0 ? "linePane" : "polyPane"));
+    var lyr = L.geoJSON(data, {{
+      pane: pane,
+      style: function() {{
+        var s = {{
+          color: st.color || "#19868f",
+          fillColor: st.fillColor || "#19868f",
+          opacity: baseOp,
+          fillOpacity: baseFillOp,
+          weight: (typeof st.weight === "number") ? st.weight : 2
+        }};
+        if (st.dashArray) s.dashArray = st.dashArray;
+        return s;
+      }},
+      pointToLayer: function(feat, latlng) {{
+        return L.circleMarker(latlng, {{
+          pane: pane,
+          radius: 5.5,
+          color: st.color || "#0f172a",
+          fillColor: st.fillColor || st.color || "#19868f",
+          opacity: baseOp,
+          fillOpacity: Math.max(0.7, baseFillOp),
+          weight: 1.5
+        }});
+      }},
+      onEachFeature: function(feat, layer) {{
+        bindAttrs(feat, layer, spec.name);
+        if (!denseLayer) {{
+          layer.on("mouseover", function() {{ if (layer.setStyle && g.indexOf("point") < 0) layer.setStyle({{ weight: ((typeof st.weight === "number") ? st.weight : 2) + 1.5 }}); }});
+          layer.on("mouseout", function() {{ lyr.resetStyle(layer); }});
+        }}
+      }}
+    }});
+    lyr.addTo(map);
+    registerLayerRow(spec, lyr, baseOp, false);
+}}
+
+// Create one dedicated pane per layer matching QGIS stacking order (index 0 = bottom, last = top)
+for (var pi = 0; pi < layerSpecs.length; pi++) {{
+  var _pName = "aeryLayerPane_" + pi;
+  map.createPane(_pName);
+  map.getPane(_pName).style.zIndex = 220 + (pi * 5);
+  layerSpecs[pi]._paneName = _pName;
 }}
 
 for (var i = 0; i < layerSpecs.length; i++) {{
   (function(spec) {{
     var kind = spec.kind || (spec.file && spec.file.endsWith(".geojson") ? "geojson" : "");
+    var pane = spec._paneName || "rasterPane";
     if (kind === "geojson") {{
       if (window.__AERY_GEOJSON[spec.file]) {{
         addGeoJsonLayer(spec, window.__AERY_GEOJSON[spec.file]);
@@ -3284,13 +3517,20 @@ for (var i = 0; i < layerSpecs.length; i++) {{
         }}).catch(function(err) {{ console.warn("Failed to load", spec.file, err); }});
       }}
     }} else if (kind === "xyz" && spec.tile_url) {{
-      var xyz = L.tileLayer(spec.tile_url, {{ opacity: (typeof spec.opacity === "number") ? spec.opacity : 0.85, maxZoom: 20 }});
+      var op = (typeof spec.opacity === "number") ? spec.opacity : 0.85;
+      var xyz = L.tileLayer(spec.tile_url, {{ opacity: op, maxZoom: 20, pane: pane }});
       xyz.addTo(map);
-      ctrl.addOverlay(xyz, escapeHtml(spec.name));
-    }} else if (kind === "tif" && bounds && spec.file) {{
-      var ov = L.imageOverlay(spec.file, bounds, {{ opacity: 0.85 }});
-      ov.addTo(map);
-      ctrl.addOverlay(ov, escapeHtml(spec.name));
+      registerLayerRow(spec, xyz, op, true);
+    }} else if (kind === "png" && spec.file) {{
+      var b = spec.bounds || bounds;
+      if (b) {{
+        var rop = (typeof spec.opacity === "number") ? spec.opacity : 0.85;
+        var imgOv = L.imageOverlay(spec.file, b, {{ opacity: rop, pane: pane }});
+        imgOv.addTo(map);
+        registerLayerRow(spec, imgOv, rop, true);
+      }}
+    }} else if (kind === "tif" && spec.file) {{
+      console.warn("Skipping non-browser raster GeoTIFF:", spec.file);
     }}
   }})(layerSpecs[i]);
 }}

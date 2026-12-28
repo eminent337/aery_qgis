@@ -17,7 +17,7 @@ import urllib.request
 import webbrowser
 from typing import Optional
 
-from PyQt6.QtCore import QByteArray, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QByteArray, QEvent, QPoint, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPainter, QPixmap
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
@@ -698,6 +698,276 @@ class _ToggleSwitch(QAbstractButton):
         p.end()
 
 
+class _DialogDropdown(QWidget):
+    """In-window Wayland-proof dropdown menu with explicit light palette and QComboBox-compatible API."""
+
+    currentIndexChanged = pyqtSignal(int)
+    _active_open: Optional["_DialogDropdown"] = None
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self._items: list[tuple[str, object]] = []
+        self._current_index: int = -1
+        self._popup: Optional[QFrame] = None
+        self._installed_win: Optional[QWidget] = None
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(0)
+
+        self._btn = QPushButton("")
+        self._btn.setObjectName("AeryDialogDropdownBtn")
+        self._btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn.setFixedHeight(32)
+        self._btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._btn.clicked.connect(self._toggle_popup)
+        lay.addWidget(self._btn, 1)
+
+        btn_lay = QHBoxLayout(self._btn)
+        btn_lay.setContentsMargins(12, 0, 10, 0)
+        btn_lay.setSpacing(6)
+        self._label = QLabel("")
+        self._label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._label.setStyleSheet(
+            f"color:{TEXT_PRIMARY}; background:transparent; border:none; "
+            "font-size:11.5px; font-weight:500;"
+        )
+        self._arrow = QLabel("▾")
+        self._arrow.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._arrow.setStyleSheet(
+            f"color:{TEXT_MUTED}; background:transparent; border:none; font-size:11px;"
+        )
+        btn_lay.addWidget(self._label, 1)
+        btn_lay.addWidget(self._arrow, 0)
+
+        self._apply_btn_style(opened=False)
+
+    @classmethod
+    def close_active(cls) -> None:
+        if cls._active_open is not None:
+            cls._active_open.hidePopup()
+
+    def _apply_btn_style(self, opened: bool = False) -> None:
+        bdr = ACCENT if opened else BORDER
+        self._btn.setStyleSheet(
+            f"QPushButton#AeryDialogDropdownBtn {{ background:{BG_INPUT}; color:{TEXT_PRIMARY}; "
+            f"border:1px solid {bdr}; border-radius:7px; text-align:left; padding:0; }}"
+            f"QPushButton#AeryDialogDropdownBtn:hover {{ border-color:{ACCENT if opened else BORDER_LIGHT}; }}"
+        )
+
+    def _sync_label(self) -> None:
+        if 0 <= self._current_index < len(self._items):
+            txt = self._items[self._current_index][0]
+            fm = self._label.fontMetrics()
+            avail = max(40, self.width() - 40) if self.width() > 60 else 420
+            self._label.setText(fm.elidedText(txt, Qt.TextElideMode.ElideRight, avail))
+            self._btn.setToolTip(txt)
+        else:
+            self._label.setText("")
+            self._btn.setToolTip("")
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._sync_label()
+
+    def hideEvent(self, event) -> None:
+        self.hidePopup()
+        super().hideEvent(event)
+
+    def setFixedHeight(self, h: int) -> None:
+        super().setFixedHeight(h)
+        self._btn.setFixedHeight(h)
+
+    def setSizeAdjustPolicy(self, *_args, **_kwargs) -> None:
+        pass
+
+    def setMinimumContentsLength(self, *_args, **_kwargs) -> None:
+        pass
+
+    def addItem(self, text: str, userData=None) -> None:
+        self._items.append((str(text), userData))
+        if self._current_index < 0:
+            self._current_index = 0
+            self._sync_label()
+            if not self.signalsBlocked():
+                self.currentIndexChanged.emit(0)
+
+    def clear(self) -> None:
+        self.hidePopup()
+        self._items.clear()
+        self._current_index = -1
+        self._sync_label()
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def currentIndex(self) -> int:
+        return self._current_index
+
+    def setCurrentIndex(self, index: int) -> None:
+        idx = int(index)
+        if not (0 <= idx < len(self._items)):
+            return
+        changed = (idx != self._current_index)
+        self._current_index = idx
+        self._sync_label()
+        if changed and not self.signalsBlocked():
+            self.currentIndexChanged.emit(idx)
+
+    def currentData(self):
+        return self.itemData(self._current_index)
+
+    def currentText(self) -> str:
+        return self.itemText(self._current_index)
+
+    def itemData(self, index: int):
+        if 0 <= index < len(self._items):
+            return self._items[index][1]
+        return None
+
+    def itemText(self, index: int) -> str:
+        if 0 <= index < len(self._items):
+            return self._items[index][0]
+        return ""
+
+    def findData(self, data) -> int:
+        for i, (_t, d) in enumerate(self._items):
+            if d == data:
+                return i
+        return -1
+
+    def isPopupVisible(self) -> bool:
+        return self._popup is not None and self._popup.isVisible()
+
+    def _toggle_popup(self) -> None:
+        if self.isPopupVisible():
+            self.hidePopup()
+        else:
+            self.showPopup()
+
+    def showPopup(self) -> None:
+        if not self._items:
+            return
+        if _DialogDropdown._active_open is not None and _DialogDropdown._active_open is not self:
+            _DialogDropdown._active_open.hidePopup()
+        self.hidePopup()
+        win = self.window()
+        if win is None or win is self:
+            return
+
+        popup = QFrame(win)
+        popup.setObjectName("AeryDialogDropdownMenu")
+        popup.setAutoFillBackground(True)
+        popup.setStyleSheet(
+            f"#AeryDialogDropdownMenu {{ background:{BG_CARD}; border:1px solid {BORDER_LIGHT}; border-radius:8px; }}"
+        )
+        p_lay = QVBoxLayout(popup)
+        p_lay.setContentsMargins(4, 4, 4, 4)
+        p_lay.setSpacing(0)
+
+        scroll = QScrollArea(popup)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet(f"QScrollArea {{ background:{BG_CARD}; border:none; }}")
+
+        host = QWidget()
+        host.setAutoFillBackground(True)
+        host.setStyleSheet(f"background:{BG_CARD};")
+        h_lay = QVBoxLayout(host)
+        h_lay.setContentsMargins(0, 0, 0, 0)
+        h_lay.setSpacing(2)
+
+        for i, (text, data) in enumerate(self._items):
+            is_sel = (i == self._current_index)
+            opt = QPushButton(f"✓  {text}" if is_sel else text)
+            opt.setObjectName("AeryDropdownOption")
+            opt.setProperty("option_index", i)
+            opt.setProperty("option_data", data)
+            opt.setToolTip(text)
+            opt.setFixedHeight(28)
+            opt.setCursor(Qt.CursorShape.PointingHandCursor)
+            if is_sel:
+                opt.setStyleSheet(
+                    f"QPushButton {{ background:{BG_PANEL}; color:{ACCENT}; border:none; "
+                    "border-radius:6px; padding:0 10px; text-align:left; font-size:11.5px; font-weight:700; }"
+                )
+            else:
+                opt.setStyleSheet(
+                    f"QPushButton {{ background:{BG_CARD}; color:{TEXT_PRIMARY}; border:none; "
+                    "border-radius:6px; padding:0 10px; text-align:left; font-size:11.5px; font-weight:500; }}"
+                    f"QPushButton:hover {{ background:{BG_INNER}; color:{ACCENT}; }}"
+                )
+            opt.clicked.connect(lambda _c=False, _idx=i: self._on_option_clicked(_idx))
+            h_lay.addWidget(opt)
+
+        h_lay.addStretch(1)
+        scroll.setWidget(host)
+        p_lay.addWidget(scroll)
+
+        win_w = max(240, win.width())
+        win_h = max(200, win.height())
+        popup_w = min(max(self.width(), 220), max(120, win_w - 16))
+        popup_h = min(220, len(self._items) * 30 + 12)
+        origin = self.mapTo(win, QPoint(0, 0))
+        x = max(8, min(origin.x(), win_w - popup_w - 8))
+        y = origin.y() + self.height() + 4
+        if y + popup_h > win_h - 8 and origin.y() - popup_h - 4 >= 8:
+            y = origin.y() - popup_h - 4
+        elif y + popup_h > win_h - 8:
+            y = max(8, win_h - popup_h - 8)
+
+        popup.setGeometry(x, y, popup_w, popup_h)
+        popup.raise_()
+        popup.show()
+
+        self._popup = popup
+        self._installed_win = win
+        win.installEventFilter(self)
+        _DialogDropdown._active_open = self
+        self._apply_btn_style(opened=True)
+
+    def _on_option_clicked(self, idx: int) -> None:
+        self.hidePopup()
+        self.setCurrentIndex(idx)
+
+    def hidePopup(self) -> None:
+        if self._installed_win is not None:
+            try:
+                self._installed_win.removeEventFilter(self)
+            except Exception:
+                pass
+            self._installed_win = None
+        if self._popup is not None:
+            try:
+                self._popup.hide()
+                self._popup.setParent(None)
+                self._popup.deleteLater()
+            except Exception:
+                pass
+            self._popup = None
+        if _DialogDropdown._active_open is self:
+            _DialogDropdown._active_open = None
+        self._apply_btn_style(opened=False)
+
+    def eventFilter(self, obj, event) -> bool:
+        if self._popup is None or obj is not self._installed_win:
+            return False
+        etype = event.type()
+        if etype in (QEvent.Type.Resize, QEvent.Type.Hide):
+            self.hidePopup()
+            return False
+        if etype == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape:
+            self.hidePopup()
+            return True
+        if etype == QEvent.Type.MouseButtonPress:
+            gp = event.position().toPoint() if hasattr(event, "position") else event.pos()
+            trig_top_left = self.mapTo(self._installed_win, QPoint(0, 0))
+            trig_rect = self.rect().translated(trig_top_left)
+            if not self._popup.geometry().contains(gp) and not trig_rect.contains(gp):
+                self.hidePopup()
+        return False
+
+
 class _SettingRow(QFrame):
     """Label + optional note on the left, control widget on the right."""
 
@@ -859,8 +1129,11 @@ class AerySettingsDialog(QDialog):
         self._refresh_tools_tab()
         tab_map = {"ai": 0, "profile": 1, "gee": 2, "workflow": 3, "tools": 4, "sources": 5, "shortcuts": 6}
         self._select_page_index(tab_map.get(str(initial_tab).lower(), 0))
+        if hasattr(self, "_prov_combo") and self._prov_combo.currentData():
+            self._refresh_models_async(str(self._prov_combo.currentData()), force=False)
 
     def _select_page_index(self, page_idx: int) -> None:
+        _DialogDropdown.close_active()
         idx = max(0, min(self._pages.count() - 1, int(page_idx)))
         self._pages.setCurrentIndex(idx)
         row = self._page_row_map.get(idx)
@@ -902,6 +1175,7 @@ class AerySettingsDialog(QDialog):
         self._nav.setItemWidget(item, host)
 
     def _on_nav_row_changed(self, row: int) -> None:
+        _DialogDropdown.close_active()
         item = self._nav.item(row) if row >= 0 else None
         pidx = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
         if isinstance(pidx, int):
@@ -990,12 +1264,29 @@ class AerySettingsDialog(QDialog):
         self._status_badge.setFixedHeight(22)
         prov_grp.add_row(_SettingRow("Connection status", "OAuth credentials stay in your local vault.", self._status_badge))
 
-        self._prov_combo = QComboBox()
+        self._prov_combo = _DialogDropdown()
         self._prov_combo.addItem("Kilo Gateway (free active models)", "kilo")
         self._prov_combo.addItem("Google Antigravity (Claude / Gemini)", "google-antigravity")
         self._prov_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._prov_combo.setMinimumContentsLength(18)
         self._prov_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        init_pid = ""
+        try:
+            active = oauth_helper.get_active_provider() or {}
+            init_pid = str(active.get("id") or active.get("provider") or active.get("provider_id") or "")
+        except Exception:
+            init_pid = ""
+        init_idx = self._prov_combo.findData(init_pid) if init_pid else -1
+        if init_idx < 0:
+            for i in range(self._prov_combo.count()):
+                cand_pid = str(self._prov_combo.itemData(i) or "")
+                if cand_pid and self._provider_has_creds(cand_pid):
+                    init_idx = i
+                    break
+        if init_idx >= 0:
+            self._prov_combo.blockSignals(True)
+            self._prov_combo.setCurrentIndex(init_idx)
+            self._prov_combo.blockSignals(False)
         self._prov_combo.currentIndexChanged.connect(self._on_provider_changed)
         self._prov_combo.setFixedHeight(32)
         prov_grp.add_content(self._prov_combo)
@@ -1025,7 +1316,7 @@ class AerySettingsDialog(QDialog):
         ai_page.body.addWidget(prov_grp)
 
         model_grp = _SettingGroup("Active model")
-        self._model_combo = QComboBox()
+        self._model_combo = _DialogDropdown()
         self._model_combo.setFixedHeight(32)
         self._model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._model_combo.setMinimumContentsLength(18)
@@ -1116,7 +1407,7 @@ class AerySettingsDialog(QDialog):
         ph_lay = QHBoxLayout(picker_host)
         ph_lay.setContentsMargins(0, 0, 0, 0)
         ph_lay.setSpacing(6)
-        self._gee_projects_combo = QComboBox()
+        self._gee_projects_combo = _DialogDropdown()
         self._gee_projects_combo.setFixedHeight(30)
         self._gee_projects_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._gee_projects_combo.setMinimumContentsLength(10)
@@ -1219,7 +1510,7 @@ class AerySettingsDialog(QDialog):
             "Automatically writes temporary memory layers into the project GeoPackage.",
             self._auto_persist_switch,
         ))
-        self._perm_combo = QComboBox()
+        self._perm_combo = _DialogDropdown()
         self._perm_combo.addItem("Ask (default)", "default")
         self._perm_combo.addItem("Accept edits", "acceptEdits")
         self._perm_combo.addItem("Plan only", "plan")
@@ -1630,9 +1921,75 @@ class AerySettingsDialog(QDialog):
             self._model_combo.addItem(f"{mname}  ({mid})", mid)
         self._model_combo.blockSignals(False)
 
+    def _activate_provider(self, pid: str, model_id: str = "", hint: str = "") -> None:
+        if not pid or not self._provider_has_creds(pid):
+            return
+        chosen = str(model_id or "")
+        if not chosen:
+            if self._prov_combo.currentData() == pid:
+                chosen = str(self._model_combo.currentData() or "")
+            if not chosen:
+                models = oauth_helper._oauth_models(pid) or []
+                chosen = str(models[0][0]) if models else ""
+        oauth_helper.set_active_provider(pid, chosen)
+        if self._agent is not None and hasattr(self._agent, "reinitialize"):
+            try:
+                self._agent.reinitialize()
+            except Exception:
+                pass
+        if hint:
+            self._show_saved_hint(hint)
+
+    def _refresh_models_async(self, pid: str, force: bool = False) -> None:
+        """Refresh live model catalog in the background without blocking the Qt UI."""
+        if not pid or pid not in ("google-antigravity", "kilo"):
+            return
+        if not force and not self._provider_has_creds(pid) and pid == "google-antigravity":
+            return
+        before = list(oauth_helper._oauth_models(pid) or [])
+
+        def _work() -> None:
+            try:
+                if pid == "google-antigravity" and hasattr(oauth_helper, "refresh_antigravity_models"):
+                    after = oauth_helper.refresh_antigravity_models(force=force)
+                elif pid == "kilo" and hasattr(oauth_helper, "refresh_kilo_models"):
+                    after = oauth_helper.refresh_kilo_models(force=force)
+                else:
+                    return
+            except Exception:
+                return
+            if not after or list(after) == before:
+                return
+
+            def _apply() -> None:
+                try:
+                    if self.isVisible() and str(self._prov_combo.currentData() or "") == pid:
+                        self._populate_models()
+                        self._refresh()
+                except RuntimeError:
+                    pass
+
+            try:
+                QTimer.singleShot(0, _apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
+
     def _on_provider_changed(self) -> None:
         self._populate_models()
         self._refresh()
+        pid = str(self._prov_combo.currentData() or "kilo")
+        if self._provider_has_creds(pid):
+            active = oauth_helper.get_active_provider() or {}
+            active_pid = str(active.get("id") or active.get("provider") or active.get("provider_id") or "")
+            active_model = str(active.get("model") or "")
+            if active_pid == pid and active_model and self._model_combo.findData(active_model) >= 0:
+                chosen_model = active_model
+            else:
+                chosen_model = str(self._model_combo.currentData() or "")
+            self._activate_provider(pid, chosen_model, hint=f"✓ Active: {self._provider_name()}")
+            self._refresh_models_async(pid, force=False)
 
     def _provider_name(self) -> str:
         pid = self._prov_combo.currentData() or "kilo"
@@ -1642,8 +1999,12 @@ class AerySettingsDialog(QDialog):
         auth = oauth_helper._load_auth()
         entry = auth.get(pid, {})
         return bool(
-            entry.get("access") or entry.get("accessToken")
+            entry.get("access")
+            or entry.get("accessToken")
             or entry.get("access_token")
+            or entry.get("refresh")
+            or entry.get("refreshToken")
+            or entry.get("key")
         )
 
     def _refresh(self) -> None:
@@ -1684,15 +2045,16 @@ class AerySettingsDialog(QDialog):
                 f" QPushButton:hover {{ background: {ACCENT_HOVER}; }}"
             )
 
-        active = oauth_helper.get_active_provider()
-        current_model = active.get("model", "") if active else ""
+        active = oauth_helper.get_active_provider() or {}
+        active_pid = str(active.get("id") or active.get("provider") or active.get("provider_id") or "")
+        current_model = str(active.get("model") or "") if active_pid == pid else ""
         if current_model and self._model_combo.findData(current_model) >= 0:
             self._model_combo.blockSignals(True)
             self._model_combo.setCurrentIndex(self._model_combo.findData(current_model))
             self._model_combo.blockSignals(False)
 
     def _on_auth_clicked(self) -> None:
-        pid = self._prov_combo.currentData() or "kilo"
+        pid = str(self._prov_combo.currentData() or "kilo")
         if self._provider_has_creds(pid):
             msg_box = QMessageBox(self)
             msg_box.setWindowTitle("Disconnect Account")
@@ -1703,11 +2065,27 @@ class AerySettingsDialog(QDialog):
             msg_box.setStyleSheet(_dialog_stylesheet())
             if msg_box.exec() == QMessageBox.StandardButton.Yes:
                 oauth_helper.logout_provider(pid)
+                next_active = oauth_helper.get_active_provider() or {}
+                next_pid = str(next_active.get("id") or next_active.get("provider") or next_active.get("provider_id") or "")
+                if next_pid:
+                    nidx = self._prov_combo.findData(next_pid)
+                    if nidx >= 0:
+                        self._prov_combo.blockSignals(True)
+                        self._prov_combo.setCurrentIndex(nidx)
+                        self._prov_combo.blockSignals(False)
+                    self._populate_models()
+                if self._agent is not None and hasattr(self._agent, "reinitialize"):
+                    try:
+                        self._agent.reinitialize()
+                    except Exception:
+                        pass
                 self._refresh()
         else:
             if pid == "kilo":
                 dlg = _DeviceFlowDialog("kilo", self)
                 if dlg.exec():
+                    self._populate_models()
+                    self._activate_provider(pid, hint=f"✓ Active: {self._provider_name()}")
                     self._refresh()
             else:
                 self._run_pkce_login(pid)
@@ -1735,6 +2113,8 @@ class AerySettingsDialog(QDialog):
             if result.get("error"):
                 QMessageBox.critical(self, "Sign-in Failed", result["error"])
             elif result.get("ok"):
+                self._populate_models()
+                self._activate_provider(pid, hint=f"✓ Active: {self._provider_name()}")
                 QMessageBox.information(self, "Connected", f"{self._provider_name()} connected successfully.")
             else:
                 QMessageBox.warning(self, "Timed Out", "Sign-in timed out. Please try again.")
@@ -1743,10 +2123,10 @@ class AerySettingsDialog(QDialog):
         QTimer.singleShot(500, _poll)
 
     def _on_model_changed(self, index: int) -> None:
-        pid = self._prov_combo.currentData() or "kilo"
-        model_id = self._model_combo.itemData(index)
-        if model_id:
-            oauth_helper.set_active_provider(pid, model_id)
+        pid = str(self._prov_combo.currentData() or "kilo")
+        model_id = str(self._model_combo.itemData(index) or "")
+        if model_id and self._provider_has_creds(pid):
+            self._activate_provider(pid, model_id, hint="✓ Model saved")
 
 
 # Backward-compatibility aliases

@@ -19,12 +19,15 @@ import base64
 import html
 import os
 import re
+import time
 from typing import Any, Callable, Optional
 
 from PyQt6.QtCore import QBuffer, QByteArray, QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer, pyqtSignal, pyqtSlot
 from PyQt6.QtGui import QColor, QIcon, QImage, QKeyEvent, QPixmap, QTextOption
 from PyQt6.QtWidgets import (
     QApplication,
+    QButtonGroup,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QGraphicsDropShadowEffect,
@@ -264,6 +267,8 @@ def _format_inline_md(text: str) -> str:
         return f"\x00C{idx}\x00"
 
     out = re.sub(r"`([^`\n]+)`", _stash_code, text)
+    # Inertify Markdown images so replies cannot trigger external HTTP fetches or local file reads.
+    out = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", out)
     out = re.sub(
         r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
         lambda m: f"<a href='{m.group(2)}' style='color:{ACCENT};text-decoration:underline;'>{m.group(1)}</a>",
@@ -963,6 +968,20 @@ class AeryFloatingHud(QWidget):
         self._last_tool_name: Optional[str] = None
         self._turn_artifacts: list[dict[str, Any]] = []
         self._turn_mutated = False
+        self._turn_outcome: Optional[dict[str, Any]] = None
+        self._turn_plan_proposed = False
+        self._pinned_aoi: Optional[dict[str, Any]] = None
+        self._aoi_mode = "prompt"
+        self._aoi_point_tool: Any = None
+        self._aoi_prev_tool: Any = None
+        self._aoi_preview: Any = None
+        self._run_started_at = 0.0
+        self._activity_base = ""
+        self._step_count = 0
+        self._planned_steps = 0
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._refresh_activity_label)
         self._history_popup: Any = None
         self._model_popup: Any = None
         self._project_guard: Optional[_ProjectGuardCard] = None
@@ -1325,6 +1344,84 @@ class AeryFloatingHud(QWidget):
         self._chips_wrap.setVisible(False)
         footer_lay.addWidget(self._chips_wrap)
 
+        # 4-mode geodesic AOI selector bar (Prompt / View / Selected / Point+R)
+        aoi_bar = QWidget()
+        aoi_bar.setStyleSheet("background:transparent;")
+        aoi_vlay = QVBoxLayout(aoi_bar)
+        aoi_vlay.setContentsMargins(0, 0, 0, 0)
+        aoi_vlay.setSpacing(3)
+
+        aoi_row = QHBoxLayout()
+        aoi_row.setContentsMargins(0, 0, 0, 0)
+        aoi_row.setSpacing(3)
+        self._aoi_group = QButtonGroup(self)
+        self._aoi_group.setExclusive(True)
+        self._aoi_btns: dict[str, QPushButton] = {}
+        _aoi_chip_css = (
+            f"QPushButton {{ background:{BG_CHIP}; color:{TEXT_DIM}; border:1px solid {BORDER}; "
+            f"border-radius:6px; padding:1px 6px; font-family:{FONT_SANS}; font-size:9px; font-weight:600; }}"
+            f"QPushButton:hover {{ background:{BG_CHIP_HOVER}; color:{TEXT_MAIN}; }}"
+            f"QPushButton:checked {{ background:{ACCENT_SOFT}; color:{ACCENT}; border-color:{BORDER_STRONG}; font-weight:700; }}"
+        )
+        for _mode_key, _lbl, _tip in (
+            ("prompt", "Prompt", "Resolve area from your text prompt"),
+            ("extent", "View", "Pin current map canvas extent as AOI"),
+            ("polygon", "Selected", "Pin selected polygon feature(s) as AOI"),
+            ("radius", "Point+R", "Click map point and set geodesic radius"),
+        ):
+            btn = QPushButton(_lbl, aoi_bar)
+            btn.setObjectName(f"AeryAoiChip_{_mode_key}")
+            btn.setCheckable(True)
+            btn.setChecked(_mode_key == "prompt")
+            btn.setToolTip(_tip)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(_aoi_chip_css)
+            btn.clicked.connect(lambda _c=False, m=_mode_key: self._set_aoi_mode(m))
+            self._aoi_group.addButton(btn)
+            self._aoi_btns[_mode_key] = btn
+            aoi_row.addWidget(btn)
+
+        self._aoi_radius_spin = QDoubleSpinBox(aoi_bar)
+        self._aoi_radius_spin.setRange(10.0, 500000.0)
+        self._aoi_radius_spin.setDecimals(0)
+        self._aoi_radius_spin.setSingleStep(100.0)
+        self._aoi_radius_spin.setValue(1000.0)
+        self._aoi_radius_spin.setSuffix(" m")
+        self._aoi_radius_spin.setFixedWidth(74)
+        self._aoi_radius_spin.setVisible(False)
+        self._aoi_radius_spin.setStyleSheet(
+            f"QDoubleSpinBox {{ background:{BG_INPUT_WHITE}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
+            f"border-radius:5px; padding:1px 3px; font-family:{FONT_MONO}; font-size:9px; }}"
+        )
+        self._aoi_radius_spin.valueChanged.connect(self._on_aoi_radius_changed)
+        aoi_row.addWidget(self._aoi_radius_spin)
+        aoi_row.addStretch()
+        aoi_vlay.addLayout(aoi_row)
+
+        aoi_status_row = QHBoxLayout()
+        aoi_status_row.setContentsMargins(2, 0, 0, 0)
+        aoi_status_row.setSpacing(4)
+        self._aoi_status_lbl = QLabel("")
+        self._aoi_status_lbl.setWordWrap(True)
+        self._aoi_status_lbl.setVisible(False)
+        self._aoi_status_lbl.setStyleSheet(
+            f"color:{TEXT_DIM}; font-family:{FONT_SANS}; font-size:8.5px; background:transparent; border:none;"
+        )
+        self._aoi_clear_btn = QPushButton("×", aoi_bar)
+        self._aoi_clear_btn.setFixedSize(14, 14)
+        self._aoi_clear_btn.setVisible(False)
+        self._aoi_clear_btn.setToolTip("Clear pinned AOI")
+        self._aoi_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._aoi_clear_btn.setStyleSheet(
+            f"QPushButton {{ background:transparent; color:{TEXT_MUTED}; border:none; font-size:11px; padding:0; }}"
+            f"QPushButton:hover {{ color:{ERROR}; }}"
+        )
+        self._aoi_clear_btn.clicked.connect(self._clear_pinned_aoi)
+        aoi_status_row.addWidget(self._aoi_status_lbl, 1)
+        aoi_status_row.addWidget(self._aoi_clear_btn)
+        aoi_vlay.addLayout(aoi_status_row)
+        footer_lay.addWidget(aoi_bar)
+
         # Unified full-width prompt box with attach & send tucked inside
         self._composer_box = QFrame()
         self._composer_box.setObjectName("AeryComposerBox")
@@ -1546,6 +1643,12 @@ class AeryFloatingHud(QWidget):
             self.raise_()
 
     def collapse(self) -> None:
+        self._cancel_aoi_point_tool()
+        if self._aoi_preview is not None:
+            try:
+                self._aoi_preview.clear()
+            except Exception:
+                pass
         if self._expanded:
             self._expanded = False
             self._card.setVisible(False)
@@ -1553,6 +1656,189 @@ class AeryFloatingHud(QWidget):
             self._toggle_btn.setText("⌄")
             self._toggle_btn.setToolTip("Expand Assistant Transcript")
             self._reposition()
+
+    # ── 4-Mode Geodesic AOI Selector ───────────────────────────────────────
+
+    def _get_aoi_canvas(self):
+        if self.iface is None:
+            return None
+        try:
+            return self.iface.mapCanvas()
+        except Exception:
+            return None
+
+    def _ensure_aoi_preview(self):
+        if self._aoi_preview is None:
+            canvas = self._get_aoi_canvas()
+            if canvas is not None:
+                try:
+                    from aery_plugin.aoi_capture import AoiCanvasPreview
+                    self._aoi_preview = AoiCanvasPreview(canvas, parent=self)
+                except Exception:
+                    return None
+        return self._aoi_preview
+
+    def _update_aoi_ui(self, error_text: str = "") -> None:
+        btn = self._aoi_btns.get(self._aoi_mode)
+        if btn is not None and not btn.isChecked():
+            btn.setChecked(True)
+        self._aoi_radius_spin.setVisible(self._aoi_mode == "radius")
+        if error_text:
+            self._aoi_status_lbl.setStyleSheet(
+                f"color:{ERROR}; font-family:{FONT_SANS}; font-size:8.5px; background:transparent; border:none;"
+            )
+            self._aoi_status_lbl.setText(error_text)
+            self._aoi_status_lbl.setVisible(True)
+            self._aoi_clear_btn.setVisible(bool(self._pinned_aoi))
+        elif self._pinned_aoi:
+            lbl = str(self._pinned_aoi.get("label") or self._pinned_aoi.get("mode") or "AOI")
+            area = self._pinned_aoi.get("area_km2")
+            txt = f"AOI: {lbl}" + (f" (~{area} km²)" if area is not None else "")
+            self._aoi_status_lbl.setStyleSheet(
+                f"color:{ACCENT}; font-family:{FONT_SANS}; font-size:8.5px; font-weight:600; background:transparent; border:none;"
+            )
+            self._aoi_status_lbl.setText(txt)
+            self._aoi_status_lbl.setVisible(True)
+            self._aoi_clear_btn.setVisible(True)
+        elif self._aoi_mode == "radius":
+            self._aoi_status_lbl.setStyleSheet(
+                f"color:{TEXT_DIM}; font-family:{FONT_SANS}; font-size:8.5px; background:transparent; border:none;"
+            )
+            self._aoi_status_lbl.setText("Click map to pick center (Esc cancels).")
+            self._aoi_status_lbl.setVisible(True)
+            self._aoi_clear_btn.setVisible(False)
+        else:
+            self._aoi_status_lbl.setVisible(False)
+            self._aoi_clear_btn.setVisible(False)
+
+    def _clear_pinned_aoi(self) -> None:
+        self._cancel_aoi_point_tool()
+        self._aoi_mode = "prompt"
+        self._pinned_aoi = None
+        if self._aoi_preview is not None:
+            try:
+                self._aoi_preview.clear()
+            except Exception:
+                pass
+        if self.agent is not None and hasattr(self.agent, "set_active_aoi"):
+            self.agent.set_active_aoi(None)
+        self._update_aoi_ui()
+
+    def _cancel_aoi_point_tool(self) -> None:
+        tool = self._aoi_point_tool
+        if tool is None:
+            return
+        self._aoi_point_tool = None
+        canvas = self._get_aoi_canvas()
+        if canvas is not None:
+            try:
+                if canvas.mapTool() == tool:
+                    canvas.unsetMapTool(tool)
+                    if self._aoi_prev_tool is not None:
+                        canvas.setMapTool(self._aoi_prev_tool)
+            except Exception:
+                pass
+        self._aoi_prev_tool = None
+        try:
+            tool.deleteLater()
+        except Exception:
+            pass
+
+    def _set_aoi_mode(self, mode: str) -> None:
+        m = str(mode or "prompt").lower()
+        self._cancel_aoi_point_tool()
+        self._aoi_mode = m
+        if m == "prompt":
+            self._clear_pinned_aoi()
+            return
+        canvas = self._get_aoi_canvas()
+        if m in ("extent", "polygon"):
+            try:
+                from aery_plugin.aoi_capture import capture_aoi
+                aoi = capture_aoi(m, canvas=canvas)
+                self._pinned_aoi = aoi
+                prev = self._ensure_aoi_preview()
+                if prev is not None:
+                    prev.set_aoi(aoi)
+                self._update_aoi_ui()
+            except Exception as exc:
+                self._pinned_aoi = None
+                if self._aoi_preview is not None:
+                    self._aoi_preview.clear()
+                self._update_aoi_ui(str(exc))
+            return
+        if m == "radius":
+            self._update_aoi_ui()
+            if canvas is None:
+                self._update_aoi_ui("Open a map canvas to pick a point.")
+                return
+            try:
+                from qgis.gui import QgsMapToolEmitPoint
+
+                class _AoiPointTool(QgsMapToolEmitPoint):
+                    cancelled = pyqtSignal()
+
+                    def keyPressEvent(self, event):
+                        if event.key() == Qt.Key.Key_Escape:
+                            self.cancelled.emit()
+                            event.accept()
+                        else:
+                            super().keyPressEvent(event)
+
+                self._aoi_prev_tool = canvas.mapTool()
+                tool = _AoiPointTool(canvas)
+                tool.canvasClicked.connect(self._on_aoi_point_clicked)
+                tool.cancelled.connect(lambda: (self._cancel_aoi_point_tool(), self._update_aoi_ui()))
+                self._aoi_point_tool = tool
+                canvas.setMapTool(tool)
+            except Exception as exc:
+                self._update_aoi_ui(str(exc))
+
+    def _on_aoi_point_clicked(self, point, button) -> None:
+        if button != Qt.MouseButton.LeftButton:
+            return
+        canvas = self._get_aoi_canvas()
+        try:
+            from aery_plugin.aoi_capture import capture_aoi
+            aoi = capture_aoi(
+                "radius",
+                canvas=canvas,
+                center=(point.x(), point.y()),
+                radius_m=self._aoi_radius_spin.value(),
+            )
+            self._pinned_aoi = aoi
+            prev = self._ensure_aoi_preview()
+            if prev is not None:
+                prev.set_aoi(aoi)
+            self._update_aoi_ui()
+        except Exception as exc:
+            self._update_aoi_ui(str(exc))
+        finally:
+            self._cancel_aoi_point_tool()
+
+    def _on_aoi_radius_changed(self, value: float) -> None:
+        if not self._pinned_aoi or self._pinned_aoi.get("mode") != "radius":
+            return
+        center_wgs = self._pinned_aoi.get("center_wgs84")
+        if not center_wgs:
+            return
+        try:
+            from qgis.core import QgsCoordinateReferenceSystem
+            from aery_plugin.aoi_capture import capture_aoi
+            aoi = capture_aoi(
+                "radius",
+                canvas=self._get_aoi_canvas(),
+                center=(center_wgs[0], center_wgs[1]),
+                radius_m=float(value),
+                center_crs=QgsCoordinateReferenceSystem("EPSG:4326"),
+            )
+            self._pinned_aoi = aoi
+            prev = self._ensure_aoi_preview()
+            if prev is not None:
+                prev.set_aoi(aoi)
+            self._update_aoi_ui()
+        except Exception as exc:
+            self._update_aoi_ui(str(exc))
 
     def toggle_expanded(self) -> None:
         if self._expanded:
@@ -2148,6 +2434,10 @@ class AeryFloatingHud(QWidget):
         self._active_tools.clear()
         self._turn_artifacts = []
         self._turn_mutated = False
+        self._turn_outcome = None
+        self._turn_plan_proposed = False
+        if self.agent is not None and hasattr(self.agent, "set_active_aoi"):
+            self.agent.set_active_aoi(self._pinned_aoi)
         self._set_running(True, status="✻ working... · AeryQGIS Agent")
 
         if self.agent is None:
@@ -2372,11 +2662,32 @@ class AeryFloatingHud(QWidget):
         except Exception:
             pass
 
+    def _refresh_activity_label(self) -> None:
+        if not self._running:
+            return
+        base = self._activity_base or "✻ working... · AeryQGIS Agent"
+        elapsed = max(0, int(time.monotonic() - self._run_started_at)) if self._run_started_at else 0
+        m, s = divmod(elapsed, 60)
+        parts = [base, f"{m}:{s:02d}"]
+        if self._step_count > 0:
+            if self._planned_steps > 0:
+                parts.append(f"step {self._step_count}/{self._planned_steps}")
+            else:
+                parts.append(f"step {self._step_count}")
+        self._activity_lbl.setText(" · ".join(parts))
+
     def _set_running(self, running: bool, status: str = "") -> None:
+        was_running = self._running
         self._running = running
         if running:
+            if not was_running:
+                self._run_started_at = time.monotonic()
+                self._step_count = 0
+                if not self._elapsed_timer.isActive():
+                    self._elapsed_timer.start()
             self._chips_wrap.setVisible(False)
-            self._activity_lbl.setText(status or "✻ working... · AeryQGIS Agent")
+            self._activity_base = status or "✻ working... · AeryQGIS Agent"
+            self._refresh_activity_label()
             self._activity_lbl.setVisible(True)
             self._composer_send_btn.setIcon(QIcon())
             self._composer_send_btn.setText("■")
@@ -2386,6 +2697,8 @@ class AeryFloatingHud(QWidget):
                 f"border-radius:12px; font-size:10px; font-weight:800; padding:0; }}"
             )
         else:
+            self._elapsed_timer.stop()
+            self._activity_base = ""
             self._activity_lbl.setVisible(False)
             if not self._send_icon.isNull():
                 self._composer_send_btn.setText("")
@@ -2400,6 +2713,30 @@ class AeryFloatingHud(QWidget):
                 f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
             )
             self.refresh_contextual_chips()
+
+    def _handle_question(self, payload: dict) -> None:
+        """Render an inline ActionQuestionCard for qgis_executor.__ask_user__."""
+        from aery_plugin.hud_widgets import ActionQuestionCard
+        from aery_plugin.qgis_executor import _resolve_question
+
+        data = payload if isinstance(payload, dict) else {}
+        quest_id = str(data.get("questId") or data.get("quest_id") or "")
+        question = str(data.get("question") or data.get("text") or data.get("prompt") or "Please clarify:")
+        options = data.get("options") if isinstance(data.get("options"), list) else []
+        multi = bool(data.get("multi_select") or data.get("multiSelect") or False)
+        allow_free = bool(data.get("allow_free_text", True))
+
+        self.expand()
+        card = ActionQuestionCard(
+            quest_id=quest_id,
+            question=question,
+            options=options,
+            multi_select=multi,
+            allow_free_text=allow_free,
+            on_submit=lambda qid, ans: _resolve_question(qid, ans),
+            on_cancel=lambda qid: _resolve_question(qid, ""),
+        )
+        self._insert_feed_widget(card)
 
     # ── Agent Signal Slots ─────────────────────────────────────────────────
 
@@ -2438,6 +2775,8 @@ class AeryFloatingHud(QWidget):
             self._active_tools[name] = pill
             self._insert_feed_widget(pill, force=False)
             self._set_running(True, status=f"✻ Running {name}...")
+            self._step_count += 1
+            self._refresh_activity_label()
         elif etype == "tool_done":
             name = ev.get("tool", "tool")
             self._last_tool_name = name
@@ -2498,6 +2837,14 @@ class AeryFloatingHud(QWidget):
             self._append_system_note(note)
         elif etype == "steer_applied":
             self._append_system_note(f"↪ Applied steering: {str(ev.get('message', ''))[:120]}")
+        elif etype == "plan_proposed":
+            self._turn_plan_proposed = True
+            plan_txt = str(ev.get("plan") or "")
+            self._planned_steps = len(re.findall(r"(?m)^\s*\d+[\.\)]\s+", plan_txt))
+        elif etype == "run_outcome":
+            outcome = ev.get("outcome")
+            if isinstance(outcome, dict):
+                self._turn_outcome = outcome
 
     @pyqtSlot(str)
     def _on_agent_finished(self, reply: str) -> None:
@@ -2506,6 +2853,13 @@ class AeryFloatingHud(QWidget):
         self._set_running(False)
         if reply and self._streaming_bubble is None and not self._streaming_text:
             self._append_bubble("assistant", reply)
+        if self._streaming_card is not None and self._turn_outcome:
+            try:
+                from aery_plugin.hud_widgets import OutcomeGradeBanner
+                banner = OutcomeGradeBanner(self._turn_outcome, parent=self._streaming_card)
+                self._streaming_card.layout().addWidget(banner)
+            except Exception as exc:
+                logger.debug("hud: OutcomeGradeBanner failed: %s", exc)
         if self._streaming_card is not None and (self._turn_artifacts or self._turn_mutated):
             try:
                 from aery_plugin.hud_widgets import ResultArtifactsTray
@@ -2519,8 +2873,22 @@ class AeryFloatingHud(QWidget):
                 self._streaming_card.layout().addWidget(tray)
             except Exception as exc:
                 logger.debug("hud: ResultArtifactsTray failed: %s", exc)
+        if self._turn_plan_proposed:
+            try:
+                from aery_plugin.hud_widgets import PlanApprovalCard
+                plan_card = PlanApprovalCard(
+                    on_approve=lambda: self.send_prompt("Proceed with the approved plan."),
+                    on_revise=lambda fb: self.send_prompt(f"Revise the plan with these changes: {fb}"),
+                )
+                self._insert_feed_widget(plan_card)
+            except Exception as exc:
+                logger.debug("hud: PlanApprovalCard failed: %s", exc)
+        if self._turn_mutated:
+            self._planned_steps = 0
         self._turn_artifacts = []
         self._turn_mutated = False
+        self._turn_outcome = None
+        self._turn_plan_proposed = False
         self._streaming_bubble = None
         self._streaming_card = None
         self._streaming_text = ""
@@ -2536,6 +2904,13 @@ class AeryFloatingHud(QWidget):
         self._scroll_to_bottom_settled()
 
     def closeEvent(self, event) -> None:
+        self._elapsed_timer.stop()
+        self._cancel_aoi_point_tool()
+        if self._aoi_preview is not None:
+            try:
+                self._aoi_preview.close()
+            except Exception:
+                pass
         if self._gee_widget is not None:
             try:
                 self._gee_widget.cleanup()

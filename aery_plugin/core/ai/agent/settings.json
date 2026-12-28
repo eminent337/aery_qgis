@@ -1,6 +1,6 @@
 {
   "defaultProvider": "google-antigravity",
-  "defaultModel": "gemini-3-flash",
+  "defaultModel": "gemini-helium-medium",
   "quietStartup": true,
   "defaultThinkingLevel": "off"
 }

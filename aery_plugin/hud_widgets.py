@@ -26,12 +26,16 @@ from typing import Any, Callable, Optional
 from PyQt6.QtCore import QPoint, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
+    QRadioButton,
     QScrollArea,
     QSizePolicy,
     QVBoxLayout,
@@ -1378,7 +1382,12 @@ class ModelSwitcherPopup(QFrame):
             from aery_plugin import oauth_helper
             entry = (oauth_helper._load_auth() or {}).get(pid, {})
             return bool(
-                entry.get("access") or entry.get("accessToken") or entry.get("access_token")
+                entry.get("access")
+                or entry.get("accessToken")
+                or entry.get("access_token")
+                or entry.get("refresh")
+                or entry.get("refreshToken")
+                or entry.get("key")
             )
         except Exception:
             return False
@@ -1390,14 +1399,54 @@ class ModelSwitcherPopup(QFrame):
     def refresh(self) -> None:
         from aery_plugin import oauth_helper
         active = oauth_helper.get_active_provider() or {}
-        active_pid = str(active.get("provider") or active.get("provider_id") or "")
+        active_pid = str(active.get("id") or active.get("provider") or active.get("provider_id") or "")
         cfgs = dict(oauth_helper.OAUTH_CONFIGS or {})
-        if not self._viewing_provider or self._viewing_provider not in cfgs:
-            if active_pid in cfgs:
-                self._viewing_provider = active_pid
+        if active_pid in cfgs:
+            self._viewing_provider = active_pid
+        else:
+            connected_pid = next((pid for pid in cfgs if self._provider_connected(pid)), "")
+            if connected_pid:
+                self._viewing_provider = connected_pid
             elif cfgs:
                 self._viewing_provider = next(iter(cfgs.keys()))
         self._render_contents()
+        self._refresh_models_async(self._viewing_provider)
+
+    def _refresh_models_async(self, pid: str) -> None:
+        """Non-blocking TTL-guarded background refresh of live model catalog."""
+        if pid not in ("google-antigravity", "kilo") or not self._provider_connected(pid):
+            return
+        import threading
+        from aery_plugin import oauth_helper
+
+        before = list(oauth_helper._oauth_models(pid) or [])
+
+        def _work() -> None:
+            try:
+                if pid == "google-antigravity" and hasattr(oauth_helper, "refresh_antigravity_models"):
+                    after = oauth_helper.refresh_antigravity_models(force=False)
+                elif pid == "kilo" and hasattr(oauth_helper, "refresh_kilo_models"):
+                    after = oauth_helper.refresh_kilo_models(force=False)
+                else:
+                    return
+            except Exception:
+                return
+            if not after or list(after) == before:
+                return
+
+            def _apply() -> None:
+                try:
+                    if self.isVisible() and self._viewing_provider == pid:
+                        self._render_contents()
+                except RuntimeError:
+                    pass
+
+            try:
+                QTimer.singleShot(0, _apply)
+            except Exception:
+                pass
+
+        threading.Thread(target=_work, daemon=True).start()
 
     def _render_contents(self) -> None:
         from aery_plugin import oauth_helper
@@ -1416,7 +1465,7 @@ class ModelSwitcherPopup(QFrame):
                 item.widget().deleteLater()
 
         active = oauth_helper.get_active_provider() or {}
-        active_pid = str(active.get("provider") or active.get("provider_id") or "")
+        active_pid = str(active.get("id") or active.get("provider") or active.get("provider_id") or "")
         active_model = str(active.get("model") or "")
         cfgs = dict(oauth_helper.OAUTH_CONFIGS or {})
 
@@ -1513,3 +1562,384 @@ class ModelSwitcherPopup(QFrame):
             self._models_lay.addWidget(row)
 
         self._models_lay.addStretch(1)
+
+
+# ── Aino-inspired HITL Action, Plan Approval & Outcome Grading Cards ───────
+
+class ActionQuestionCard(QFrame):
+    """Inline structured clarifying-question card (single/multi-select + free text)."""
+
+    def __init__(
+        self,
+        quest_id: str,
+        question: str,
+        options: Optional[list[Any]] = None,
+        multi_select: bool = False,
+        allow_free_text: bool = True,
+        on_submit: Optional[Callable[[str, Any], None]] = None,
+        on_cancel: Optional[Callable[[str], None]] = None,
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self.quest_id = str(quest_id or "")
+        self._multi_select = bool(multi_select)
+        self._on_submit = on_submit
+        self._on_cancel = on_cancel
+        self._resolved = False
+        self._option_widgets: list[tuple[Any, str]] = []
+
+        self.setObjectName("AeryActionQuestionCard")
+        self.setStyleSheet(
+            f"#AeryActionQuestionCard {{ background:{BG_CARD}; border:1px solid {BORDER_STRONG}; "
+            f"border-radius:10px; }}"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 8, 10, 9)
+        lay.setSpacing(6)
+
+        hdr = QLabel("? CLARIFICATION NEEDED")
+        hdr.setStyleSheet(
+            f"color:{ACCENT}; font-family:{FONT_MONO}; font-size:9px; font-weight:700; "
+            f"letter-spacing:0.6px; border:none; background:transparent;"
+        )
+        lay.addWidget(hdr)
+
+        q_lbl = QLabel(str(question or "Please clarify how to proceed:"))
+        q_lbl.setWordWrap(True)
+        q_lbl.setStyleSheet(
+            f"color:{TEXT_MAIN}; font-family:{FONT_SANS}; font-size:11.5px; font-weight:600; "
+            f"border:none; background:transparent;"
+        )
+        lay.addWidget(q_lbl)
+
+        self._btn_group: Optional[QButtonGroup] = None
+        if not self._multi_select:
+            self._btn_group = QButtonGroup(self)
+            self._btn_group.setExclusive(True)
+
+        opts = list(options or [])
+        for idx, opt in enumerate(opts):
+            if isinstance(opt, dict):
+                label_txt = str(opt.get("label") or opt.get("value") or "").strip()
+                desc_txt = str(opt.get("description") or "").strip()
+            else:
+                label_txt = str(opt or "").strip()
+                desc_txt = ""
+            if not label_txt:
+                continue
+            display = f"{label_txt} — {desc_txt}" if desc_txt else label_txt
+            if self._multi_select:
+                w = QCheckBox(display, self)
+            else:
+                w = QRadioButton(display, self)
+                if self._btn_group is not None:
+                    self._btn_group.addButton(w, idx)
+            w.setStyleSheet(
+                f"color:{TEXT_MAIN}; font-family:{FONT_SANS}; font-size:11px; "
+                f"background:transparent; border:none; padding:2px 0;"
+            )
+            lay.addWidget(w)
+            self._option_widgets.append((w, label_txt))
+
+        self._free_text: Optional[QLineEdit] = None
+        if allow_free_text or not self._option_widgets:
+            self._free_text = QLineEdit(self)
+            self._free_text.setPlaceholderText("Type a custom answer (optional)…" if self._option_widgets else "Type your answer…")
+            self._free_text.setStyleSheet(
+                f"QLineEdit {{ background:{BG_INPUT}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
+                f"border-radius:6px; padding:4px 7px; font-family:{FONT_SANS}; font-size:11px; }}"
+                f"QLineEdit:focus {{ border-color:{ACCENT}; background:#ffffff; }}"
+            )
+            lay.addWidget(self._free_text)
+
+        self._status_lbl = QLabel("")
+        self._status_lbl.setWordWrap(True)
+        self._status_lbl.setVisible(False)
+        self._status_lbl.setStyleSheet(
+            f"color:{SUCCESS}; font-family:{FONT_SANS}; font-size:10px; font-weight:600; "
+            f"border:none; background:transparent;"
+        )
+        lay.addWidget(self._status_lbl)
+
+        btn_row = QHBoxLayout()
+        btn_row.setContentsMargins(0, 2, 0, 0)
+        btn_row.setSpacing(6)
+        btn_row.addStretch()
+
+        self._cancel_btn = QPushButton("Cancel", self)
+        self._cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._cancel_btn.setStyleSheet(
+            f"QPushButton {{ background:transparent; color:{TEXT_DIM}; border:1px solid {BORDER}; "
+            f"border-radius:6px; padding:3px 10px; font-family:{FONT_SANS}; font-size:10px; font-weight:600; }}"
+            f"QPushButton:hover {{ background:{BG_SURFACE}; color:{TEXT_MAIN}; }}"
+        )
+        self._cancel_btn.clicked.connect(self._cancel)
+        btn_row.addWidget(self._cancel_btn)
+
+        self._submit_btn = QPushButton("Submit", self)
+        self._submit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._submit_btn.setStyleSheet(
+            f"QPushButton {{ background:{ACCENT}; color:#ffffff; border:none; "
+            f"border-radius:6px; padding:3px 12px; font-family:{FONT_SANS}; font-size:10px; font-weight:700; }}"
+            f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
+        )
+        self._submit_btn.clicked.connect(self._submit)
+        btn_row.addWidget(self._submit_btn)
+        lay.addLayout(btn_row)
+
+    def _disable_controls(self) -> None:
+        for w, _lbl in self._option_widgets:
+            w.setEnabled(False)
+        if self._free_text is not None:
+            self._free_text.setEnabled(False)
+        self._submit_btn.setEnabled(False)
+        self._cancel_btn.setEnabled(False)
+
+    def _submit(self) -> None:
+        if self._resolved:
+            return
+        selected = [lbl for w, lbl in self._option_widgets if w.isChecked()]
+        custom = self._free_text.text().strip() if self._free_text is not None else ""
+        if self._multi_select:
+            answer: Any = list(selected)
+            if custom:
+                answer.append(custom)
+            if not answer:
+                return
+            summary = ", ".join(answer)
+        else:
+            if custom:
+                answer = custom
+            elif selected:
+                answer = selected[0]
+            else:
+                return
+            summary = str(answer)
+        self._resolved = True
+        self._disable_controls()
+        self._status_lbl.setText(f"✓ Answered: {summary}")
+        self._status_lbl.setVisible(True)
+        if self._on_submit is not None:
+            self._on_submit(self.quest_id, answer)
+
+    def _cancel(self) -> None:
+        if self._resolved:
+            return
+        self._resolved = True
+        self._disable_controls()
+        self._status_lbl.setStyleSheet(
+            f"color:{TEXT_MUTED}; font-family:{FONT_SANS}; font-size:10px; font-weight:600; "
+            f"border:none; background:transparent;"
+        )
+        self._status_lbl.setText("Cancelled")
+        self._status_lbl.setVisible(True)
+        if self._on_cancel is not None:
+            self._on_cancel(self.quest_id)
+
+
+class PlanApprovalCard(QFrame):
+    """Inline Approve & Run / Request Changes card shown after a proposed plan."""
+
+    def __init__(
+        self,
+        on_approve: Callable[[], None],
+        on_revise: Callable[[str], None],
+        parent: Optional[QWidget] = None,
+    ):
+        super().__init__(parent)
+        self._on_approve = on_approve
+        self._on_revise = on_revise
+        self._acted = False
+
+        self.setObjectName("AeryPlanApprovalCard")
+        self.setStyleSheet(
+            f"#AeryPlanApprovalCard {{ background:{BG_CARD}; border:1px solid {BORDER_STRONG}; "
+            f"border-radius:10px; }}"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(10, 7, 10, 8)
+        lay.setSpacing(6)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(6)
+
+        self._approve_btn = QPushButton("Approve & Run", self)
+        self._approve_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._approve_btn.setStyleSheet(
+            f"QPushButton {{ background:{ACCENT}; color:#ffffff; border:none; "
+            f"border-radius:6px; padding:4px 12px; font-family:{FONT_SANS}; font-size:10.5px; font-weight:700; }}"
+            f"QPushButton:hover {{ background:{ACCENT_HOVER}; }}"
+        )
+        self._approve_btn.clicked.connect(self._approve)
+        row.addWidget(self._approve_btn)
+
+        self._changes_btn = QPushButton("Request Changes", self)
+        self._changes_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._changes_btn.setStyleSheet(
+            f"QPushButton {{ background:transparent; color:{TEXT_DIM}; border:1px solid {BORDER}; "
+            f"border-radius:6px; padding:4px 10px; font-family:{FONT_SANS}; font-size:10.5px; font-weight:600; }}"
+            f"QPushButton:hover {{ background:{BG_SURFACE}; color:{TEXT_MAIN}; }}"
+        )
+        self._changes_btn.clicked.connect(self._toggle_revise_box)
+        row.addWidget(self._changes_btn)
+        row.addStretch()
+        lay.addLayout(row)
+
+        self._revise_box = QWidget(self)
+        rev_lay = QHBoxLayout(self._revise_box)
+        rev_lay.setContentsMargins(0, 2, 0, 0)
+        rev_lay.setSpacing(5)
+        self._revise_input = QLineEdit(self._revise_box)
+        self._revise_input.setPlaceholderText("Describe changes to the plan…")
+        self._revise_input.setStyleSheet(
+            f"QLineEdit {{ background:{BG_INPUT}; color:{TEXT_MAIN}; border:1px solid {BORDER}; "
+            f"border-radius:6px; padding:4px 7px; font-family:{FONT_SANS}; font-size:10.5px; }}"
+            f"QLineEdit:focus {{ border-color:{ACCENT}; background:#ffffff; }}"
+        )
+        self._send_rev_btn = QPushButton("Send Changes", self._revise_box)
+        self._send_rev_btn.setEnabled(False)
+        self._send_rev_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._send_rev_btn.setStyleSheet(
+            f"QPushButton {{ background:{ACCENT}; color:#ffffff; border:none; "
+            f"border-radius:6px; padding:4px 10px; font-family:{FONT_SANS}; font-size:10px; font-weight:700; }}"
+            f"QPushButton:disabled {{ background:{BORDER}; color:{TEXT_MUTED}; }}"
+        )
+        self._revise_input.textChanged.connect(
+            lambda txt: self._send_rev_btn.setEnabled(bool(txt.strip()) and not self._acted)
+        )
+        self._revise_input.returnPressed.connect(self._send_revision)
+        self._send_rev_btn.clicked.connect(self._send_revision)
+        rev_lay.addWidget(self._revise_input, 1)
+        rev_lay.addWidget(self._send_rev_btn)
+        self._revise_box.setVisible(False)
+        lay.addWidget(self._revise_box)
+
+        self._status_lbl = QLabel("")
+        self._status_lbl.setVisible(False)
+        self._status_lbl.setStyleSheet(
+            f"color:{SUCCESS}; font-family:{FONT_SANS}; font-size:10px; font-weight:600; "
+            f"border:none; background:transparent;"
+        )
+        lay.addWidget(self._status_lbl)
+
+    def _toggle_revise_box(self) -> None:
+        if self._acted:
+            return
+        show = not self._revise_box.isVisible()
+        self._revise_box.setVisible(show)
+        if show:
+            self._revise_input.setFocus()
+
+    def _lock(self, status_text: str, color: str = SUCCESS) -> None:
+        self._acted = True
+        self._approve_btn.setEnabled(False)
+        self._changes_btn.setEnabled(False)
+        self._revise_input.setEnabled(False)
+        self._send_rev_btn.setEnabled(False)
+        self._status_lbl.setStyleSheet(
+            f"color:{color}; font-family:{FONT_SANS}; font-size:10px; font-weight:600; "
+            f"border:none; background:transparent;"
+        )
+        self._status_lbl.setText(status_text)
+        self._status_lbl.setVisible(True)
+
+    def _approve(self) -> None:
+        if self._acted:
+            return
+        self._lock("✓ Plan approved", SUCCESS)
+        self._on_approve()
+
+    def _send_revision(self) -> None:
+        if self._acted:
+            return
+        fb = self._revise_input.text().strip()
+        if not fb:
+            return
+        self._lock("✎ Revision requested", ACCENT)
+        self._on_revise(fb)
+
+
+class OutcomeGradeBanner(QFrame):
+    """Honest outcome grade banner: always shows issues, collapses routine details."""
+
+    _PALETTE = {
+        "complete": ("✓", SUCCESS, "rgba(19, 114, 80, 20)", "rgba(19, 114, 80, 90)"),
+        "partial": ("⚠", "#b45309", "rgba(254, 243, 199, 210)", "rgba(217, 119, 6, 130)"),
+        "attention": ("✕", DANGER, "rgba(254, 226, 226, 210)", "rgba(220, 38, 38, 120)"),
+    }
+
+    def __init__(self, outcome: dict[str, Any], parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        data = outcome if isinstance(outcome, dict) else {}
+        grade = str(data.get("grade") or "complete").lower()
+        if grade not in self._PALETTE:
+            grade = "complete"
+        mark, fg, bg, bdr = self._PALETTE[grade]
+        label_txt = str(data.get("label") or ("Verified complete" if grade == "complete" else grade))
+        issues = [str(x) for x in (data.get("issues") or []) if str(x).strip()]
+        details = [str(x) for x in (data.get("details") or []) if str(x).strip()]
+
+        self.setObjectName("AeryOutcomeGradeBanner")
+        self.setStyleSheet(
+            f"#AeryOutcomeGradeBanner {{ background:{bg}; border:1px solid {bdr}; border-radius:7px; }}"
+        )
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(7, 5, 7, 5)
+        lay.setSpacing(3)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(6)
+
+        self._pill_lbl = QLabel(f"{mark} {label_txt}")
+        self._pill_lbl.setStyleSheet(
+            f"color:{fg}; font-family:{FONT_SANS}; font-size:10px; font-weight:700; "
+            f"border:none; background:transparent;"
+        )
+        top.addWidget(self._pill_lbl)
+        top.addStretch()
+
+        self._details_btn = QPushButton("Details ▸", self)
+        self._details_btn.setCheckable(True)
+        self._details_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._details_btn.setStyleSheet(
+            f"QPushButton {{ background:transparent; color:{TEXT_DIM}; border:none; "
+            f"font-family:{FONT_SANS}; font-size:9.5px; font-weight:600; padding:0 2px; }}"
+            f"QPushButton:hover {{ color:{TEXT_MAIN}; }}"
+        )
+        self._details_btn.setVisible(bool(details))
+        top.addWidget(self._details_btn)
+        lay.addLayout(top)
+
+        self._issues_labels: list[QLabel] = []
+        for iss in issues:
+            lbl = QLabel(f"• {iss}")
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(
+                f"color:{fg}; font-family:{FONT_SANS}; font-size:9.5px; "
+                f"border:none; background:transparent;"
+            )
+            lay.addWidget(lbl)
+            self._issues_labels.append(lbl)
+
+        self._details_box = QWidget(self)
+        det_lay = QVBoxLayout(self._details_box)
+        det_lay.setContentsMargins(0, 2, 0, 0)
+        det_lay.setSpacing(1)
+        for det in details:
+            dlbl = QLabel(det)
+            dlbl.setWordWrap(True)
+            dlbl.setStyleSheet(
+                f"color:{TEXT_DIM}; font-family:{FONT_MONO}; font-size:9px; "
+                f"border:none; background:transparent;"
+            )
+            det_lay.addWidget(dlbl)
+        self._details_box.setVisible(False)
+        lay.addWidget(self._details_box)
+
+        self._details_btn.toggled.connect(self._toggle_details)
+
+    def _toggle_details(self, checked: bool) -> None:
+        self._details_box.setVisible(bool(checked))
+        self._details_btn.setText("Details ▾" if checked else "Details ▸")
