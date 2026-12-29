@@ -1741,7 +1741,7 @@ def register_pro_gis_tools(registry: Any) -> None:
     registry.register({
         "name": "run_sarlab_pipeline",
         "description": (
-            "Run zero-SNAP native SAR & InSAR processing via optional 'sarlab' Python library (>=0.4.0: "
+            "Run zero-SNAP native SAR & InSAR processing via optional 'sarlab' Python library (>=0.4.1: "
             "native Level-1 Sentinel-1 IW TOPS S1-TOPS-Interferogram & multi-date S1-TOPS-Stack SBAS time series, "
             "auto ESA AUX_POEORB orbits, IW1+IW2+IW3 multi-subswath merge, optional CUDA float64 GPU acceleration, "
             "calibration, speckle filter, flood mapping, CCD, complex interferogram, Baran-Goldstein, "
@@ -2628,7 +2628,7 @@ def _install_sarlab_on_demand(target_dir: str, include_snaphu: bool = True) -> d
     ]
     if all_core_present:
         cmd.append("--no-deps")
-    cmd.append("sarlab>=0.4.0")
+    cmd.append("sarlab>=0.4.1")
 
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
