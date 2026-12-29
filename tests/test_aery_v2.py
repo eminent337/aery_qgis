@@ -11239,7 +11239,7 @@ def test_run_sarlab_pipeline_auto_install_policy_and_isolated_target(tmp_path, m
 
     def fake_run(cmd, capture_output=True, text=True, timeout=180):
         calls.append(list(cmd))
-        if "sarlab" in cmd:
+        if any(str(arg).startswith("sarlab") for arg in cmd):
             target = cmd[cmd.index("--target") + 1]
             pkg = os.path.join(target, "sarlab")
             os.makedirs(pkg, exist_ok=True)
@@ -11265,7 +11265,7 @@ def test_run_sarlab_pipeline_auto_install_policy_and_isolated_target(tmp_path, m
     assert installed["installed_on_demand"] is True
     assert installed["sarlab_version"] == "0.1.0"
     assert installed["packages_dir"] == str(pkgs_dir)
-    assert any("--target" in c and str(pkgs_dir) in c and "sarlab" in c for c in calls)
+    assert any("--target" in c and str(pkgs_dir) in c and any(str(a).startswith("sarlab") for a in c) for c in calls)
     assert str(pkgs_dir) in sys.path
     assert sys.path.index(str(pkgs_dir)) != 0
 
