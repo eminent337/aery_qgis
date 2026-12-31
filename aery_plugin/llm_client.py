@@ -1523,7 +1523,7 @@ class AntigravityClient(LLMClientBase):
             generation_config["maxOutputTokens"] = max_tokens
 
         low_model = (model or "").lower()
-        if "thinkingConfig" not in generation_config:
+        if "thinkingConfig" not in generation_config and low_model.startswith("gemini"):
             if low_model.endswith("-high") or low_model.endswith("-xhigh"):
                 generation_config["thinkingConfig"] = {"includeThoughts": True, "thinkingLevel": "HIGH"}
             elif low_model.endswith("-medium"):
@@ -1572,14 +1572,18 @@ class AntigravityClient(LLMClientBase):
             "request": request,
         }
 
-    def _request_headers(self) -> dict:
+    def _request_headers(self, model: str = "") -> dict:
         from aery_plugin.core.ai.auth import _antigravity_user_agent
-        return {
+        headers = {
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
             "Authorization": f"Bearer {self.api_key}",
             "User-Agent": _antigravity_user_agent(),
         }
+        low = (model or "").lower()
+        if low.startswith("claude") and "thinking" in low:
+            headers["anthropic-beta"] = "interleaved-thinking-2025-05-14"
+        return headers
 
     # ── Streaming ────────────────────────────────────────────────────────────
 
@@ -1661,7 +1665,7 @@ class AntigravityClient(LLMClientBase):
             pass
 
         payload = self._build_payload(messages, model, max_tokens, **kwargs)
-        headers = self._request_headers()
+        headers = self._request_headers(model)
 
         endpoints: list[str] = []
         for ep in (self.base_url, *self._ENDPOINT_FALLBACKS):
@@ -1695,7 +1699,7 @@ class AntigravityClient(LLMClientBase):
                                 retryable=False,
                             )
                         if updated:
-                            headers = self._request_headers()
+                            headers = self._request_headers(model)
                             payload["project"] = self.project_id
                             continue
                     # Endpoint-level failure (model moved / gateway 5xx):

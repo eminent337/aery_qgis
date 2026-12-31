@@ -106,23 +106,6 @@ API_PROVIDERS: dict[str, dict] = {}
 
 # ── Antigravity project discovery (mirrors main agent google-antigravity.ts) ──
 
-def _antigravity_user_agent() -> str:
-    """User-Agent that identifies as Antigravity (unlocks Cloud Code API)."""
-    import platform as _platform
-
-    version = os.environ.get("AERY_ANTIGRAVITY_VERSION", "1.104.0")
-    system = _platform.system().lower()  # "windows" | "darwin" | "linux"
-    os_name = "windows" if system == "windows" else ("darwin" if system == "darwin" else "linux")
-    machine = _platform.machine().lower()
-    if machine in ("x86_64", "amd64"):
-        arch = "amd64"
-    elif machine in ("i386", "i686"):
-        arch = "386"
-    else:
-        arch = machine
-    return f"antigravity/{version} {os_name}/{arch}"
-
-
 def _read_antigravity_project_id(value) -> Optional[str]:
     """Accept either a plain project id string or {'id': '...'}."""
     if isinstance(value, str) and value:
@@ -415,6 +398,220 @@ _ANTIGRAVITY_DISCOVERY_ENDPOINTS = [
     "https://daily-cloudcode-pa.googleapis.com",
     "https://cloudcode-pa.googleapis.com",
 ]
+_ANTIGRAVITY_STREAM_ENDPOINTS = (
+    "https://daily-cloudcode-pa.googleapis.com",
+    "https://daily-cloudcode-pa.sandbox.googleapis.com",
+)
+_LAST_ANTIGRAVITY_SYNC_SUMMARY: Optional[str] = None
+_LAST_ANTIGRAVITY_TIER: Optional[str] = None
+
+
+def get_last_antigravity_sync_summary() -> Optional[str]:
+    return _LAST_ANTIGRAVITY_SYNC_SUMMARY
+
+
+def get_antigravity_account_tier() -> Optional[str]:
+    return _LAST_ANTIGRAVITY_TIER
+
+
+def clear_antigravity_models_cache() -> None:
+    global _LAST_ANTIGRAVITY_SYNC_SUMMARY, _LAST_ANTIGRAVITY_TIER
+    _LAST_ANTIGRAVITY_SYNC_SUMMARY = None
+    _LAST_ANTIGRAVITY_TIER = None
+    path = os.path.join(AGENT_DIR, "antigravity_models.json")
+    try:
+        if os.path.exists(path):
+            os.unlink(path)
+    except Exception:
+        pass
+
+
+def resolve_antigravity_wire_model(model_id: str) -> tuple[str, Optional[str]]:
+    """Map client-facing Antigravity IDs to ``(wire_model, thinking_level)``.
+
+    Only Gemini models receive Gemini's ``thinkingConfig.thinkingLevel`` so
+    non-Gemini models such as ``gpt-oss-120b-medium`` do not fail with 400.
+    """
+    import re as _re
+
+    mid = str(model_id or "").strip()
+    m = _re.match(r"^(gemini-3\.8-flash)(?:-(high|medium|low))?$", mid, _re.IGNORECASE)
+    if m:
+        lvl = m.group(2).upper() if m.group(2) else None
+        return ("gemini-3.8-flash-tiered", lvl)
+    low = mid.lower()
+    if low.startswith("gemini"):
+        if low.endswith("-high") or low.endswith("-xhigh"):
+            return (mid, "HIGH")
+        if low.endswith("-medium"):
+            return (mid, "MEDIUM")
+        if low.endswith("-low"):
+            return (mid, "LOW")
+    return (mid, None)
+
+
+def _clamp_fraction(value: object) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    import math as _math
+
+    f = float(value)
+    if not _math.isfinite(f):
+        return None
+    return max(0.0, min(1.0, f))
+
+
+def _extract_quota_remaining_fraction(meta: dict) -> Optional[float]:
+    fracs: list[float] = []
+
+    def _collect(info: object) -> None:
+        if isinstance(info, list):
+            for item in info:
+                _collect(item)
+        elif isinstance(info, dict):
+            f = _clamp_fraction(info.get("remainingFraction"))
+            if f is not None:
+                fracs.append(f)
+
+    _collect(meta.get("quotaInfo"))
+    _collect(meta.get("quotaInfos"))
+    by_tier = meta.get("quotaInfoByTier")
+    if isinstance(by_tier, dict):
+        for val in by_tier.values():
+            _collect(val)
+    return min(fracs) if fracs else None
+
+
+def _normalize_account_tier(load_code_assist_data: dict) -> Optional[str]:
+    def _pick(obj: object) -> str:
+        if isinstance(obj, str):
+            return obj.strip()
+        if isinstance(obj, dict):
+            for k in ("name", "id"):
+                val = obj.get(k)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        return ""
+
+    raw = _pick(load_code_assist_data.get("paidTier")) or _pick(load_code_assist_data.get("currentTier"))
+    if not raw:
+        return None
+    low = raw.lower()
+    if "ultra" in low:
+        return "Ultra"
+    if "pro" in low:
+        return "Pro"
+    if "premium" in low:
+        return "Premium"
+    if "free" in low:
+        return "Free"
+    if "standard" in low:
+        return "Standard"
+    return raw
+
+
+def _write_antigravity_cache(
+    models: list[tuple[str, str]],
+    summary: Optional[str] = None,
+    tier: Optional[str] = None,
+) -> None:
+    _ensure_agent_dir()
+    path = os.path.join(AGENT_DIR, "antigravity_models.json")
+    tmp = path + ".tmp"
+    payload = {
+        "version": 2,
+        "verified": True,
+        "models": [[m[0], m[1]] for m in models],
+        "summary": summary,
+        "tier": tier,
+    }
+    try:
+        with open(tmp, "w") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except Exception:
+            pass
+
+
+def _has_antigravity_v2_cache() -> bool:
+    try:
+        with open(os.path.join(AGENT_DIR, "antigravity_models.json")) as f:
+            raw = json.load(f)
+        return isinstance(raw, dict) and raw.get("version") == 2 and raw.get("verified") is True
+    except Exception:
+        return False
+
+
+def probe_antigravity_wire_model(
+    endpoint: str,
+    token: str,
+    project: str,
+    model_id: str,
+    timeout: int = 8,
+) -> tuple[bool, int, str]:
+    """Probe a single wire model via streamGenerateContent?alt=sse without reading the stream."""
+    import urllib.error
+    import urllib.request
+
+    wire_model, thinking_level = resolve_antigravity_wire_model(model_id)
+    is_claude = wire_model.lower().startswith("claude")
+    is_claude_thinking = is_claude and ("thinking" in model_id.lower() or thinking_level is not None)
+    gen_cfg: dict = {"maxOutputTokens": 2048}
+    if thinking_level:
+        gen_cfg["thinkingConfig"] = {"includeThoughts": True, "thinkingLevel": thinking_level}
+    payload = {
+        "project": project,
+        "model": wire_model,
+        "requestType": "agent",
+        "userAgent": "antigravity",
+        "requestId": f"probe-{int(time.time() * 1000)}",
+        "request": {
+            "contents": [{"role": "user", "parts": [{"text": "ok"}]}],
+            "sessionId": "-1234567890",
+            "generationConfig": gen_cfg,
+        },
+    }
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream",
+        "User-Agent": _antigravity_user_agent(),
+    }
+    if is_claude_thinking:
+        headers["anthropic-beta"] = "interleaved-thinking-2025-05-14"
+    req = urllib.request.Request(
+        f"{endpoint.rstrip('/')}/v1internal:streamGenerateContent?alt=sse",
+        data=json.dumps(payload).encode(),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", None)
+            if status is None and hasattr(resp, "getcode"):
+                status = resp.getcode()
+            code = int(status if status is not None else 200)
+            if code == 200:
+                return (True, 200, "")
+            err_text = ""
+            try:
+                err_text = resp.read(240).decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            return (False, code, err_text)
+    except urllib.error.HTTPError as exc:
+        err_text = ""
+        try:
+            err_text = exc.read(240).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        return (False, int(exc.code), err_text)
+    except Exception as exc:
+        return (False, 0, str(exc)[:240])
 _ANTIGRAVITY_DISCOVERY_DENYLIST = {
     "gemini-4-hydrogen-sonar",
     "gemini-3.1-flash-image",
@@ -490,23 +687,35 @@ def _is_model_cache_fresh(filename: str, ttl_s: int = _MODEL_CACHE_TTL_S) -> boo
         return False
 
 
-def fetch_antigravity_models(access_token: str, project_id: str = "") -> list[tuple[str, str]]:
-    """Fetch the live Antigravity model catalog (mirrors main Aery / agy).
+def fetch_antigravity_models(
+    access_token: str,
+    project_id: str = "",
+    verify_live: bool = True,
+) -> list[tuple[str, str]]:
+    """Fetch the live active Antigravity model catalog verified with HTTP 200 probes.
 
     POSTs ``loadCodeAssist`` handshake then ``fetchAvailableModels`` with
     ``{"project": ...}`` and the exact ``aidev_client`` User-Agent; expands
     tiered reasoning variants (e.g. ``gemini-3.8-flash-tiered`` -> high/medium/low,
     ``gemini-4-*`` -> high/medium/low[/xhigh]); filters denylisted, deprecated,
-    internal, ``tab_*``, and ``chat_*`` IDs; preserves ``agy`` order.
+    disabled, internal, ``tab_*``, ``chat_*``, and exhausted (0% quota) IDs;
+    preserves ``agy`` order; and when ``verify_live=True``, probes each unique
+    ``(wire_model, thinking_level)`` so only working HTTP 200 models are returned.
     """
+    from concurrent.futures import ThreadPoolExecutor
     import urllib.request
+
+    global _LAST_ANTIGRAVITY_SYNC_SUMMARY, _LAST_ANTIGRAVITY_TIER
 
     bare_token, stored_proj = _unwrap_antigravity_credentials(access_token)
     if not bare_token:
+        _LAST_ANTIGRAVITY_SYNC_SUMMARY = "No Antigravity OAuth token configured."
+        _LAST_ANTIGRAVITY_TIER = None
         return []
     ua = _antigravity_user_agent()
     for endpoint in _ANTIGRAVITY_DISCOVERY_ENDPOINTS:
         project = (project_id or stored_proj or "aicode-consumers").strip()
+        account_tier: Optional[str] = None
         try:
             handshake = urllib.request.Request(
                 f"{endpoint}/v1internal:loadCodeAssist",
@@ -526,12 +735,14 @@ def fetch_antigravity_models(access_token: str, project_id: str = "") -> list[tu
             )
             with urllib.request.urlopen(handshake, timeout=10) as hs_resp:
                 hs_data = json.loads(hs_resp.read().decode())
-            cloud_proj = hs_data.get("cloudaicompanionProject") if isinstance(hs_data, dict) else None
-            resolved = cloud_proj if isinstance(cloud_proj, str) else (
-                cloud_proj.get("id") if isinstance(cloud_proj, dict) else ""
-            )
-            if isinstance(resolved, str) and resolved.strip():
-                project = resolved.strip()
+            if isinstance(hs_data, dict):
+                account_tier = _normalize_account_tier(hs_data)
+                cloud_proj = hs_data.get("cloudaicompanionProject")
+                resolved = cloud_proj if isinstance(cloud_proj, str) else (
+                    cloud_proj.get("id") if isinstance(cloud_proj, dict) else ""
+                )
+                if isinstance(resolved, str) and resolved.strip():
+                    project = resolved.strip()
         except Exception:
             pass  # handshake is best-effort; discovery decides reachability
 
@@ -551,6 +762,7 @@ def fetch_antigravity_models(access_token: str, project_id: str = "") -> list[tu
         except Exception:
             continue
 
+        _LAST_ANTIGRAVITY_TIER = account_tier
         all_models = payload.get("models") if isinstance(payload, dict) else None
         if not isinstance(all_models, dict) or not all_models:
             continue
@@ -566,10 +778,17 @@ def fetch_antigravity_models(access_token: str, project_id: str = "") -> list[tu
                         if isinstance(mid, str):
                             sorted_ids.append(mid)
 
-        # Synthesize tiered reasoning variants matching agy / antigravity.ts
+        # Synthesize tiered reasoning variants only from active base models
         synthesized: dict[str, dict] = {}
         for mid, meta in all_models.items():
             if not isinstance(meta, dict):
+                continue
+            if (
+                mid in deprecated
+                or mid.endswith("-disabled")
+                or meta.get("isInternal") is True
+                or meta.get("disabled") is True
+            ):
                 continue
             if mid.endswith("-tiered"):
                 base_prefix = mid[: -len("-tiered")]
@@ -580,10 +799,7 @@ def fetch_antigravity_models(access_token: str, project_id: str = "") -> list[tu
                         "displayName": f"{base_title} ({label})",
                         "supportsThinking": True,
                     }
-            elif (
-                not mid.endswith("-disabled")
-                and mid in ("gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-4-carbon")
-            ):
+            elif mid in ("gemini-4-neon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-4-carbon"):
                 base_title = _format_title_from_model_id(mid)
                 levels = [("high", "High"), ("medium", "Medium"), ("low", "Low")]
                 if mid in ("gemini-4-neon", "gemini-4-hydrogen"):
@@ -600,7 +816,7 @@ def fetch_antigravity_models(access_token: str, project_id: str = "") -> list[tu
                     "supportsThinking": True,
                 }
 
-        effective_models = {**synthesized, **all_models, **synthesized}
+        effective_models = {**all_models, **synthesized}
         ordered_ids: list[str] = []
         seen: set[str] = set()
 
@@ -609,34 +825,38 @@ def fetch_antigravity_models(access_token: str, project_id: str = "") -> list[tu
                 mid in seen
                 or mid in deprecated
                 or mid.endswith("-disabled")
+                or mid.endswith("-tiered")
                 or mid.startswith(("tab_", "chat_"))
                 or mid in _ANTIGRAVITY_DISCOVERY_DENYLIST
             ):
                 return
             m = effective_models.get(mid)
-            if not isinstance(m, dict) or m.get("isInternal") is True:
+            if not isinstance(m, dict) or m.get("isInternal") is True or m.get("disabled") is True:
                 return
             seen.add(mid)
             ordered_ids.append(mid)
 
-        # 1. Synthesized tiered models first (matching `agy models`)
-        for mid in synthesized:
-            if mid.endswith(("-high", "-medium", "-low", "-xhigh")):
+        if sorted_ids:
+            # 1. Synthesized tiered models first (matching `agy models`)
+            for mid in synthesized:
+                if mid.endswith(("-high", "-medium", "-low", "-xhigh")):
+                    _push_if_usable(mid)
+            # 2. Models from agentModelSorts (expanding *-tiered)
+            for mid in sorted_ids:
+                if mid.endswith("-tiered"):
+                    base_prefix = mid[: -len("-tiered")]
+                    for lvl in ("high", "medium", "low"):
+                        _push_if_usable(f"{base_prefix}-{lvl}")
+                else:
+                    _push_if_usable(mid)
+            default_id = payload.get("defaultAgentModelId")
+            if isinstance(default_id, str) and default_id:
+                _push_if_usable(default_id)
+        else:
+            for mid in effective_models:
                 _push_if_usable(mid)
-        # 2. Models from agentModelSorts (Claude, GPT-OSS, etc.)
-        for mid in sorted_ids:
-            _push_if_usable(mid)
-        default_id = payload.get("defaultAgentModelId")
-        if isinstance(default_id, str) and default_id:
-            _push_if_usable(default_id)
-        # 3. Remaining synthesized models (base prefixes)
-        for mid in synthesized:
-            _push_if_usable(mid)
-        # 4. Any remaining non-internal usable models from endpoint response
-        for mid in all_models:
-            _push_if_usable(mid)
 
-        out: list[tuple[str, str]] = []
+        candidates: list[tuple[str, str, Optional[float]]] = []
         for mid in ordered_ids:
             m = effective_models.get(mid) or {}
             disp = m.get("displayName")
@@ -645,22 +865,85 @@ def fetch_antigravity_models(access_token: str, project_id: str = "") -> list[tu
             else:
                 disp = disp.strip()
             name = disp if "(Antigravity)" in disp else f"{disp} (Antigravity)"
-            out.append((mid, name))
-        if out:
-            return out
+            q_frac = _extract_quota_remaining_fraction(m)
+            candidates.append((mid, name, q_frac))
+
+        if not candidates:
+            _LAST_ANTIGRAVITY_SYNC_SUMMARY = "0 active models returned by catalog."
+            return []
+
+        has_available = any((q is None or q > 0.0) for _, _, q in candidates)
+        filtered = (
+            [(mid, name) for mid, name, q in candidates if q is None or q > 0.0]
+            if has_available
+            else [(mid, name) for mid, name, _ in candidates]
+        )
+        if not verify_live:
+            _LAST_ANTIGRAVITY_SYNC_SUMMARY = f"{len(filtered)} catalog models (unprobed)"
+            return filtered
+
+        stream_endpoint = (
+            endpoint if endpoint in _ANTIGRAVITY_STREAM_ENDPOINTS else _ANTIGRAVITY_STREAM_ENDPOINTS[0]
+        )
+        wire_keys: dict[str, tuple[str, Optional[str]]] = {}
+        sample_by_key: dict[tuple[str, Optional[str]], str] = {}
+        for mid, _ in filtered:
+            wk = resolve_antigravity_wire_model(mid)
+            wire_keys[mid] = wk
+            sample_by_key.setdefault(wk, mid)
+
+        probe_results: dict[tuple[str, Optional[str]], tuple[bool, int, str]] = {}
+        probe_items = list(sample_by_key.items())
+        with ThreadPoolExecutor(max_workers=min(4, max(1, len(probe_items)))) as pool:
+            futures = {
+                pool.submit(
+                    probe_antigravity_wire_model,
+                    stream_endpoint,
+                    bare_token,
+                    project,
+                    sample_mid,
+                ): wk
+                for wk, sample_mid in probe_items
+            }
+            for fut, wk in futures.items():
+                try:
+                    probe_results[wk] = fut.result()
+                except Exception as exc:
+                    probe_results[wk] = (False, 0, str(exc)[:240])
+
+        verified: list[tuple[str, str]] = []
+        status_counts: dict[int, int] = {}
+        for mid, name in filtered:
+            ok, code, _err = probe_results.get(wire_keys[mid], (False, 0, ""))
+            status_counts[code] = status_counts.get(code, 0) + 1
+            if ok and code == 200:
+                verified.append((mid, name))
+
+        fails = ", ".join(
+            f"{'ERR' if code == 0 else code}×{cnt}"
+            for code, cnt in sorted(status_counts.items())
+            if code != 200
+        )
+        _LAST_ANTIGRAVITY_SYNC_SUMMARY = (
+            f"{len(verified)}/{len(filtered)} models returned HTTP 200 ({fails})"
+            if fails
+            else f"{len(verified)}/{len(filtered)} models returned HTTP 200"
+        )
+        return verified
+
+    _LAST_ANTIGRAVITY_SYNC_SUMMARY = "Could not reach Antigravity discovery endpoint."
     return []
 
 
 def refresh_antigravity_models(force: bool = False) -> list[tuple[str, str]]:
-    """Refresh and cache the live Antigravity model catalog (15-min TTL unless force=True)."""
-    if not force and _is_model_cache_fresh("antigravity_models.json"):
-        cached = _load_antigravity_cached_models()
-        if cached:
-            return cached
+    """Refresh and cache live HTTP-200-verified Antigravity models (15-min TTL unless force=True)."""
+    if not force and _is_model_cache_fresh("antigravity_models.json") and _has_antigravity_v2_cache():
+        return _load_antigravity_cached_models()
     entry = (_load_auth() or {}).get("google-antigravity") or {}
     access = str(entry.get("access") or entry.get("accessToken") or entry.get("access_token") or "")
     has_refresh = bool(entry.get("refresh") or entry.get("refresh_token"))
     if not access and not has_refresh:
+        clear_antigravity_models_cache()
         return []
 
     refreshed = False
@@ -679,20 +962,22 @@ def refresh_antigravity_models(force: bool = False) -> list[tuple[str, str]]:
         except Exception:
             pass
 
-    models = fetch_antigravity_models(access) if access else []
+    models = fetch_antigravity_models(access, verify_live=True) if access else []
     if not models and has_refresh and not refreshed:
         try:
             toks = refresh_oauth_token("google-antigravity") or {}
             access = str(toks.get("access") or toks.get("access_token") or "")
             if access:
-                models = fetch_antigravity_models(access)
+                models = fetch_antigravity_models(access, verify_live=True)
         except Exception:
             pass
 
-    if models:
-        _write_model_cache("antigravity_models.json", models)
-        return models
-    return _load_antigravity_cached_models()
+    _write_antigravity_cache(
+        models,
+        summary=_LAST_ANTIGRAVITY_SYNC_SUMMARY,
+        tier=_LAST_ANTIGRAVITY_TIER,
+    )
+    return models
 
 
 def refresh_kilo_models(force: bool = False) -> list[tuple[str, str]]:
@@ -734,17 +1019,24 @@ def refresh_kilo_models(force: bool = False) -> list[tuple[str, str]]:
 
 
 def _load_antigravity_cached_models() -> list[tuple]:
-    """Return Antigravity models cached by the startup background fetch.
+    """Return verified HTTP-200 Antigravity models cached in v2 format.
 
-    Reads agent/antigravity_models.json written by
-    plugin.py:_fetch_antigravity_models_bg. Returns [] when absent so callers
-    fall back to the static registry list.
+    Ignores legacy unverified v1 list-format caches so the plugin always
+    live-probes before surfacing Antigravity models.
     """
+    global _LAST_ANTIGRAVITY_SYNC_SUMMARY, _LAST_ANTIGRAVITY_TIER
     try:
         with open(os.path.join(AGENT_DIR, "antigravity_models.json")) as f:
             raw = json.load(f)
+        if not isinstance(raw, dict) or raw.get("version") != 2 or raw.get("verified") is not True:
+            return []
+        if isinstance(raw.get("summary"), str):
+            _LAST_ANTIGRAVITY_SYNC_SUMMARY = raw["summary"]
+        if isinstance(raw.get("tier"), str):
+            _LAST_ANTIGRAVITY_TIER = raw["tier"]
+        items = raw.get("models") or []
         out: list[tuple] = []
-        for item in raw:
+        for item in items:
             if isinstance(item, (list, tuple)) and len(item) >= 2:
                 mid, name = item[0], item[1]
                 if mid and isinstance(mid, str):
@@ -754,13 +1046,11 @@ def _load_antigravity_cached_models() -> list[tuple]:
         return []
 
 def _oauth_models(pid: str) -> list[tuple]:
-    """Model list shown for a provider — live first, static fallback.
+    """Model list shown for a provider.
 
-    Kilo mirrors main Aery kiloModelManagerOptions (gateway isFree list,
-    auto-updating); Antigravity mirrors main Aery's authoritative
-    fetchAvailableModels discovery. Each falls back to its curated static
-    list only when no live cache exists yet (no network / not logged in /
-    first launch before the background fetch completes).
+    Kilo uses the live free gateway cache with static fallback; Antigravity
+    strictly returns live HTTP-200-verified models from the v2 cache (empty
+    list when signed out, unverified, or 0 models return HTTP 200).
     """
     if pid == "kilo":
         cached = _load_kilo_cached_models()
@@ -768,10 +1058,7 @@ def _oauth_models(pid: str) -> list[tuple]:
             return cached
         return list(KILO_FREE_MODELS)
     if pid == "google-antigravity":
-        cached = _load_antigravity_cached_models()
-        if cached:
-            return cached
-        return list(ANTIGRAVITY_MODELS)
+        return _load_antigravity_cached_models()
     return []
 
 
@@ -909,6 +1196,8 @@ def logout_provider(provider_id: str) -> bool:
     vault = get_vault("auth")
     deleted = vault.delete_oauth_tokens(provider_id)
     deleted = vault.delete_profile_secret(provider_id, "api_key") or deleted
+    if provider_id == "google-antigravity":
+        clear_antigravity_models_cache()
     settings_path = os.path.join(AGENT_DIR, "settings.json")
     if os.path.exists(settings_path):
         try:
@@ -1218,6 +1507,7 @@ def _pkce_login(provider_id: str, cfg: dict) -> bool:
     vault = get_vault("auth")
     vault.set_oauth_tokens(provider_id, stored_access, refresh, expires_ms)
     try:
+        clear_antigravity_models_cache()
         refresh_antigravity_models(force=True)
     except Exception:
         pass

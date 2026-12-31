@@ -10685,6 +10685,8 @@ def test_antigravity_live_discovery_refresh_and_wire_mapping(tmp_path, monkeypat
                     {"id": "paid/model", "name": "Paid Model", "isFree": False},
                 ]
             }).encode())
+        if "streamGenerateContent" in url:
+            return _FakeResp(b"data: {}\n\n")
         raise RuntimeError(f"Unexpected URL: {url}")
 
     monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
@@ -10727,6 +10729,109 @@ def test_antigravity_live_discovery_refresh_and_wire_mapping(tmp_path, monkeypat
     p_neon = client._build_payload([{"role": "user", "content": "hi"}], model="gemini-4-neon-medium")
     assert p_neon["model"] == "gemini-4-neon-medium"
     assert p_neon["request"]["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "MEDIUM"
+
+
+def test_antigravity_live_200_probe_filters_403_429_and_clears_on_logout(tmp_path, monkeypatch):
+    """Only HTTP 200 active models appear; 403/429/disabled/0%-quota/unsorted drop; logout clears cache."""
+    import io
+    import json
+    import urllib.error
+    import urllib.request
+    from aery_plugin.core.ai import auth
+    from aery_plugin.llm_client import AntigravityClient
+
+    class _FakeResp(io.BytesIO):
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.close()
+
+    monkeypatch.setattr(auth, "AGENT_DIR", str(tmp_path))
+    monkeypatch.setattr(auth, "_load_auth", lambda: {
+        "google-antigravity": {"access": json.dumps({"token": "tok-live", "projectId": "p1"})},
+    })
+
+    probe_calls: list[tuple[dict, dict]] = []
+    mode = {"all_429": False}
+
+    def _fake_urlopen(req, timeout=10):
+        url = req.full_url
+        body = json.loads(req.data.decode()) if req.data else {}
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        if "loadCodeAssist" in url:
+            return _FakeResp(json.dumps({
+                "cloudaicompanionProject": "tier-proj",
+                "paidTier": {"id": "g1-pro-tier", "name": "Google AI Pro"},
+            }).encode())
+        if "fetchAvailableModels" in url:
+            return _FakeResp(json.dumps({
+                "models": {
+                    "gemini-3.8-flash-tiered": {"displayName": "Gemini 3.8 Flash", "quotaInfo": {"remainingFraction": 0.7}},
+                    "claude-opus-4-6-thinking": {"displayName": "Claude Opus 4.6 (Thinking)", "quotaInfo": {"remainingFraction": 0.5}},
+                    "gpt-oss-120b-medium": {"displayName": "GPT-OSS 120B (Medium)", "quotaInfo": {"remainingFraction": 0.6}},
+                    "exhausted-model": {"displayName": "Exhausted", "quotaInfo": {"remainingFraction": 0.0}},
+                    "disabled-model": {"displayName": "Disabled", "disabled": True},
+                    "unsorted-legacy": {"displayName": "Legacy"},
+                },
+                "agentModelSorts": [{
+                    "groups": [{
+                        "modelIds": [
+                            "gemini-3.8-flash-tiered",
+                            "claude-opus-4-6-thinking",
+                            "gpt-oss-120b-medium",
+                            "exhausted-model",
+                        ]
+                    }]
+                }],
+            }).encode())
+        if "streamGenerateContent" in url:
+            probe_calls.append((body, hdrs))
+            if mode["all_429"]:
+                raise urllib.error.HTTPError(url, 429, "Quota reached", {}, io.BytesIO(b"quota"))
+            if body.get("model") == "claude-opus-4-6-thinking":
+                assert hdrs.get("anthropic-beta") == "interleaved-thinking-2025-05-14"
+                raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b"no"))
+            if body.get("model") == "gpt-oss-120b-medium":
+                assert "thinkingConfig" not in body["request"]["generationConfig"]
+                raise urllib.error.HTTPError(url, 429, "Limited", {}, io.BytesIO(b"limit"))
+            return _FakeResp(b"data: {}\n\n")
+        raise RuntimeError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+
+    verified = auth.refresh_antigravity_models(force=True)
+    mids = [m[0] for m in verified]
+    assert "gemini-3.8-flash-high" in mids
+    assert "claude-opus-4-6-thinking" not in mids
+    assert "gpt-oss-120b-medium" not in mids
+    assert "exhausted-model" not in mids
+    assert "disabled-model" not in mids
+    assert "unsorted-legacy" not in mids
+    assert auth.get_antigravity_account_tier() == "Pro"
+    cache_raw = json.loads((tmp_path / "antigravity_models.json").read_text())
+    assert cache_raw["version"] == 2 and cache_raw["verified"] is True
+
+    # All-429 clears cache and _oauth_models returns [] (never hardcoded fallback)
+    mode["all_429"] = True
+    empty = auth.refresh_antigravity_models(force=True)
+    assert empty == []
+    assert auth._oauth_models("google-antigravity") == []
+    assert "429×" in (auth.get_last_antigravity_sync_summary() or "")
+
+    # Logout deletes cache file
+    assert (tmp_path / "antigravity_models.json").is_file()
+    auth.logout_provider("google-antigravity")
+    assert not (tmp_path / "antigravity_models.json").exists()
+
+    # AntigravityClient omits Gemini thinkingConfig on non-Gemini and adds beta header for Claude thinking
+    client = AntigravityClient(api_key="tok", project_id="proj-1")
+    p_gpt = client._build_payload([{"role": "user", "content": "hi"}], model="gpt-oss-120b-medium")
+    assert "thinkingConfig" not in p_gpt["request"]["generationConfig"]
+    assert client._request_headers("claude-opus-4-6-thinking").get("anthropic-beta") == "interleaved-thinking-2025-05-14"
+    assert "anthropic-beta" not in client._request_headers("gemini-3.8-flash-high")
 
 
 def test_aoi_capture_geodesic_radius_polygon_and_prompt_injection(qgis_app):

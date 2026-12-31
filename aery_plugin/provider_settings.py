@@ -1266,7 +1266,7 @@ class AerySettingsDialog(QDialog):
 
         self._prov_combo = _DialogDropdown()
         self._prov_combo.addItem("Kilo Gateway (free active models)", "kilo")
-        self._prov_combo.addItem("Google Antigravity (Claude / Gemini)", "google-antigravity")
+        self._prov_combo.addItem("Google Antigravity (active models)", "google-antigravity")
         self._prov_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self._prov_combo.setMinimumContentsLength(18)
         self._prov_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -1316,6 +1316,9 @@ class AerySettingsDialog(QDialog):
         ai_page.body.addWidget(prov_grp)
 
         model_grp = _SettingGroup("Active model")
+        model_row = QHBoxLayout()
+        model_row.setContentsMargins(0, 0, 0, 0)
+        model_row.setSpacing(6)
         self._model_combo = _DialogDropdown()
         self._model_combo.setFixedHeight(32)
         self._model_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
@@ -1323,7 +1326,18 @@ class AerySettingsDialog(QDialog):
         self._model_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._populate_models()
         self._model_combo.currentIndexChanged.connect(self._on_model_changed)
-        model_grp.add_content(self._model_combo)
+        model_row.addWidget(self._model_combo, 1)
+        self._sync_models_btn = QPushButton("Sync")
+        self._sync_models_btn.setFixedHeight(32)
+        self._sync_models_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sync_models_btn.setToolTip("Verify and sync live active models for this provider")
+        self._sync_models_btn.clicked.connect(
+            lambda _c=False: self._refresh_models_async(str(self._prov_combo.currentData() or ""), force=True)
+        )
+        model_row.addWidget(self._sync_models_btn)
+        model_wrap = QWidget()
+        model_wrap.setLayout(model_row)
+        model_grp.add_content(model_wrap)
         ai_page.body.addWidget(model_grp)
         ai_page.finish()
         self._add_nav_page("AI Provider", ai_page, "ai")
@@ -1917,8 +1931,19 @@ class AerySettingsDialog(QDialog):
         self._model_combo.blockSignals(True)
         self._model_combo.clear()
         models = oauth_helper._oauth_models(pid)
-        for mid, mname in models:
-            self._model_combo.addItem(f"{mname}  ({mid})", mid)
+        if not models and pid == "google-antigravity" and self._provider_has_creds(pid):
+            summary = (
+                oauth_helper.get_last_antigravity_sync_summary()
+                if hasattr(oauth_helper, "get_last_antigravity_sync_summary")
+                else None
+            )
+            self._model_combo.addItem(
+                summary or "No working HTTP 200 models found — click Sync",
+                "",
+            )
+        else:
+            for mid, mname in models:
+                self._model_combo.addItem(f"{mname}  ({mid})", mid)
         self._model_combo.blockSignals(False)
 
     def _activate_provider(self, pid: str, model_id: str = "", hint: str = "") -> None:
@@ -1958,7 +1983,7 @@ class AerySettingsDialog(QDialog):
                     return
             except Exception:
                 return
-            if not after or list(after) == before:
+            if not force and after and list(after) == before:
                 return
 
             def _apply() -> None:

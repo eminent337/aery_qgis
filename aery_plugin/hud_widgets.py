@@ -1357,12 +1357,29 @@ class ModelSwitcherPopup(QFrame):
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(6)
 
+        hdr_row = QHBoxLayout()
+        hdr_row.setContentsMargins(2, 0, 2, 0)
         hdr = QLabel("PROVIDER & MODEL")
         hdr.setStyleSheet(
             f"color:{TEXT_MUTED}; font-family:{FONT_MONO}; font-size:8.5px; font-weight:700; "
-            f"letter-spacing:0.6px; padding:0 2px; background:transparent; border:none;"
+            f"letter-spacing:0.6px; background:transparent; border:none;"
         )
-        root.addWidget(hdr)
+        hdr_row.addWidget(hdr, 1)
+        self._sync_btn = QPushButton("Sync")
+        self._sync_btn.setObjectName("AeryModelSyncBtn")
+        self._sync_btn.setFixedHeight(18)
+        self._sync_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._sync_btn.setStyleSheet(
+            f"QPushButton {{ background:transparent; color:{ACCENT}; border:none; "
+            f"font-family:{FONT_MONO}; font-size:8.5px; font-weight:700; padding:0 4px; }}"
+            f"QPushButton:hover {{ color:{ACCENT_HOVER}; }}"
+        )
+        self._sync_btn.setToolTip("Verify and sync live active models for this provider")
+        self._sync_btn.clicked.connect(
+            lambda _c=False: self._refresh_models_async(self._viewing_provider, force=True)
+        )
+        hdr_row.addWidget(self._sync_btn)
+        root.addLayout(hdr_row)
 
         # Provider switcher strip
         self._prov_bar = QFrame()
@@ -1418,6 +1435,7 @@ class ModelSwitcherPopup(QFrame):
     def select_provider_tab(self, pid: str) -> None:
         self._viewing_provider = str(pid or "")
         self._render_contents()
+        self._refresh_models_async(self._viewing_provider)
 
     def refresh(self) -> None:
         from aery_plugin import oauth_helper
@@ -1435,7 +1453,7 @@ class ModelSwitcherPopup(QFrame):
         self._render_contents()
         self._refresh_models_async(self._viewing_provider)
 
-    def _refresh_models_async(self, pid: str) -> None:
+    def _refresh_models_async(self, pid: str, force: bool = False) -> None:
         """Non-blocking TTL-guarded background refresh of live model catalog."""
         if pid not in ("google-antigravity", "kilo") or not self._provider_connected(pid):
             return
@@ -1447,14 +1465,14 @@ class ModelSwitcherPopup(QFrame):
         def _work() -> None:
             try:
                 if pid == "google-antigravity" and hasattr(oauth_helper, "refresh_antigravity_models"):
-                    after = oauth_helper.refresh_antigravity_models(force=False)
+                    after = oauth_helper.refresh_antigravity_models(force=force)
                 elif pid == "kilo" and hasattr(oauth_helper, "refresh_kilo_models"):
-                    after = oauth_helper.refresh_kilo_models(force=False)
+                    after = oauth_helper.refresh_kilo_models(force=force)
                 else:
                     return
             except Exception:
                 return
-            if not after or list(after) == before:
+            if not force and after and list(after) == before:
                 return
 
             def _apply() -> None:
@@ -1550,7 +1568,17 @@ class ModelSwitcherPopup(QFrame):
 
         models = list(oauth_helper._oauth_models(cur_pid) or [])
         if not models:
-            empty = QLabel("No models available for this provider.")
+            if cur_pid == "google-antigravity":
+                summary = (
+                    oauth_helper.get_last_antigravity_sync_summary()
+                    if hasattr(oauth_helper, "get_last_antigravity_sync_summary")
+                    else None
+                )
+                msg_text = summary or "No working HTTP 200 models found for this token. Click Sync or switch accounts."
+            else:
+                msg_text = "No models available for this provider."
+            empty = QLabel(msg_text)
+            empty.setWordWrap(True)
             empty.setStyleSheet(f"color:{TEXT_MUTED}; font-size:9.5px; padding:12px;")
             self._models_lay.addWidget(empty)
             self._models_lay.addStretch(1)
