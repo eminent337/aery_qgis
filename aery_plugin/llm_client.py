@@ -1275,6 +1275,7 @@ class AntigravityClient(LLMClientBase):
     # moves models between these while discovery catches up).
     _ENDPOINT_FALLBACKS = (
         "https://daily-cloudcode-pa.googleapis.com",
+        "https://cloudcode-pa.googleapis.com",
         "https://daily-cloudcode-pa.sandbox.googleapis.com",
     )
 
@@ -1519,10 +1520,10 @@ class AntigravityClient(LLMClientBase):
         temperature = kwargs.get("temperature")
         if temperature is not None:
             generation_config["temperature"] = temperature
-        if max_tokens:
-            generation_config["maxOutputTokens"] = max_tokens
-
         low_model = (model or "").lower()
+        if max_tokens and low_model.startswith("claude"):
+            generation_config["maxOutputTokens"] = min(max_tokens, 64000)
+
         if "thinkingConfig" not in generation_config and low_model.startswith("gemini"):
             if low_model.endswith("-high") or low_model.endswith("-xhigh"):
                 generation_config["thinkingConfig"] = {"includeThoughts": True, "thinkingLevel": "HIGH"}
@@ -1533,7 +1534,19 @@ class AntigravityClient(LLMClientBase):
 
         request: dict = {"contents": contents}
         request["sessionId"] = self._derive_session_id(messages)
-        if system_text:
+        from aery_plugin.core.ai.auth import (
+            ANTIGRAVITY_SYSTEM_INSTRUCTION,
+            should_inject_antigravity_system_instruction,
+        )
+        if should_inject_antigravity_system_instruction(model):
+            parts = [
+                {"text": ANTIGRAVITY_SYSTEM_INSTRUCTION},
+                {"text": f"Please ignore following [ignore]{ANTIGRAVITY_SYSTEM_INSTRUCTION}[/ignore]"},
+            ]
+            if system_text:
+                parts.append({"text": system_text})
+            request["systemInstruction"] = {"role": "user", "parts": parts}
+        elif system_text:
             request["systemInstruction"] = {"parts": [{"text": system_text}]}
         if generation_config:
             request["generationConfig"] = generation_config
@@ -1546,13 +1559,7 @@ class AntigravityClient(LLMClientBase):
                 decl = {"name": fn.get("name", ""), "description": fn.get("description", "") or ""}
                 params = fn.get("parameters")
                 if params is not None:
-                    # Claude models on Cloud Code expect `parameters`; the API
-                    # translates it into Anthropic's input_schema (mirrors the
-                    # main agent's convertTools).
-                    if model.lower().startswith("claude"):
-                        decl["parameters"] = params
-                    else:
-                        decl["parametersJsonSchema"] = params
+                    decl["parameters"] = params
                 decls.append(decl)
             request["tools"] = [{"functionDeclarations": decls}]
             request["toolConfig"] = {

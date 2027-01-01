@@ -86,6 +86,7 @@ OAUTH_CONFIGS: dict[str, dict] = {
         "redirect_port": 51121,
         "redirect_path": "/oauth-callback",
         "scopes": [
+            "https://www.googleapis.com/auth/aicode",
             "https://www.googleapis.com/auth/cloud-platform",
             "https://www.googleapis.com/auth/userinfo.email",
             "https://www.googleapis.com/auth/userinfo.profile",
@@ -307,23 +308,18 @@ def _load_kilo_cached_models() -> list[tuple]:
 # first fetch.
 KILO_FREE_MODELS: list[tuple[str, str]] = [
     ("kilo-auto/free", "Auto Free"),
-    ("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "NVIDIA: Nemotron 3 Nano Omni (free)"),
+    ("upstage/solar-mini-4-5-free", "Upstage: Solar Mini 4.5 (free)"),
+    ("prime-intellect/intellect-4:free", "Prime Intellect: INTELLECT-4 (free)"),
+    ("recursive/flint-v1.1:free", "Recursive: Flint 1.1 (free)"),
+    ("scaledown/toolcall:free", "ScaleDown: Toolcall (free)"),
+    ("liquid/lfm-3-1.7b:free", "LiquidAI: LFM3-1.7B (free)"),
+    ("particle-ai/particle-1:free", "Particle AI: Particle-1 (free)"),
     ("nvidia/nemotron-3.5-super-vl:free", "NVIDIA: Nemotron 3.5 Super VL (free)"),
-    ("stepfun/step-3.7-flash:free", "StepFun: Step 3.7 Flash (free)"),
-    ("minimax/minimax-m3.1-flash:free", "MiniMax: MiniMax M3.1 Flash (free)"),
-    ("dots-studio/dots-3-note-preview:free", "Dots Studio: Dots3-Note Preview (free)"),
-    ("nex-agi/nex-n2.5-pro:free", "Nex AGI: Nex N2.5 Pro (free)"),
-    ("nvidia/nemotron-3-ultra-550b-a55b:free", "NVIDIA: Nemotron 3 Ultra (free)"),
-    ("nvidia/nemotron-3-super-120b-a12b:free", "NVIDIA: Nemotron 3 Super (free)"),
     ("nvidia/nemotron-3.5-lightning:free", "NVIDIA: Nemotron 3.5 Lightning (free)"),
-    ("poolside/laguna-s-2.1:free", "Poolside: Laguna S 2.1 (free)"),
-    ("poolside/laguna-xs-2.1:free", "Poolside: Laguna XS 2.1 (free)"),
-    ("cohere/north-mini-code:free", "Cohere: North Mini Code (free)"),
-    ("liquid/lfm-2.5-2.6b:free", "LiquidAI: LFM2.5-2.6B (free)"),
-    ("reflection/beam-free", "Reflection: Beam 1.0 (free)"),
-    ("stealth/glyph-cluster", "Stealth: Glyph Cluster (free)"),
-    ("xingchen-agi/xing4.0-29b-a4b:free", "XingChen: Xing4.0 29B A4B (free)"),
+    ("nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "NVIDIA: Nemotron 3 Nano Omni (free)"),
     ("openrouter/free", "OpenRouter Free Models Router"),
+    ("reflection/beam-contributor", "Reflection: Beam 1.0 Contributor"),
+    ("stealth/glyph-cluster", "Stealth: Glyph Cluster (free)"),
 ]
 
 
@@ -341,7 +337,14 @@ def is_free_kilo_model(entry: dict) -> bool:
         model_id = ""
     if model_id.endswith(":free"):
         return True
-    if model_id in {"kilo-auto/free", "reflection/beam-free", "stealth/glyph-cluster", "openrouter/free"}:
+    if model_id in {
+        "kilo-auto/free",
+        "upstage/solar-mini-4-5-free",
+        "reflection/beam-free",
+        "reflection/beam-contributor",
+        "stealth/glyph-cluster",
+        "openrouter/free",
+    }:
         return True
     pricing = entry.get("pricing")
     if isinstance(pricing, dict):
@@ -354,6 +357,7 @@ def is_free_kilo_model(entry: dict) -> bool:
 # discovery cache is authoritative once present — same as main Aery, where a
 # successful discovery prunes static entries.
 ANTIGRAVITY_MODELS: list[tuple[str, str]] = [
+    ("gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite (Antigravity)"),
     ("gemini-3.8-flash-high", "Gemini 3.8 Flash (High) (Antigravity)"),
     ("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium) (Antigravity)"),
     ("gemini-3.8-flash-low", "Gemini 3.8 Flash (Low) (Antigravity)"),
@@ -400,8 +404,35 @@ _ANTIGRAVITY_DISCOVERY_ENDPOINTS = [
 ]
 _ANTIGRAVITY_STREAM_ENDPOINTS = (
     "https://daily-cloudcode-pa.googleapis.com",
+    "https://cloudcode-pa.googleapis.com",
     "https://daily-cloudcode-pa.sandbox.googleapis.com",
 )
+ANTIGRAVITY_SYSTEM_INSTRUCTION = (
+    "You are Antigravity, a powerful agentic AI coding assistant designed by the Google Deepmind team working on Advanced Agentic Coding."
+    "You are pair programming with a USER to solve their coding task. The task may require creating a new codebase, modifying or debugging an existing codebase, or simply answering a question."
+    "**Absolute paths only**"
+    "**Proactiveness**"
+)
+
+
+def should_inject_antigravity_system_instruction(model_id: str) -> bool:
+    low = (model_id or "").lower()
+    return "claude" in low or "gemini-3" in low or "gemini-4" in low
+
+
+def _fetch_antigravity_user_email(access_token: str) -> str:
+    try:
+        req = urllib.request.Request(
+            "https://www.googleapis.com/oauth2/v1/userinfo?alt=json",
+            headers={"Authorization": f"Bearer {access_token}"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode())
+        email = data.get("email") if isinstance(data, dict) else ""
+        return email.strip() if isinstance(email, str) else ""
+    except Exception:
+        return ""
 _LAST_ANTIGRAVITY_SYNC_SUMMARY: Optional[str] = None
 _LAST_ANTIGRAVITY_TIER: Optional[str] = None
 
@@ -496,18 +527,47 @@ def _normalize_account_tier(load_code_assist_data: dict) -> Optional[str]:
     raw = _pick(load_code_assist_data.get("paidTier")) or _pick(load_code_assist_data.get("currentTier"))
     if not raw:
         return None
+    import re
+
     low = raw.lower()
     if "ultra" in low:
         return "Ultra"
+    if "enterprise" in low:
+        return "Enterprise"
     if "pro" in low:
         return "Pro"
     if "premium" in low:
         return "Premium"
-    if "free" in low:
+    if "plus" in low:
+        return "Plus"
+    if "free" in low or "starter" in low:
         return "Free"
+    if re.search(r"tier[\s_-]*1\b", low):
+        return "Tier 1"
     if "standard" in low:
         return "Standard"
+    if "legacy" in low:
+        return "Legacy"
     return raw
+
+
+_ANTIGRAVITY_FREE_TIER_ONE_MODELS = {"gemini-3.1-flash-lite"}
+
+
+def is_antigravity_free_or_tier_one(account_tier: Optional[str]) -> bool:
+    """Return True only for Free, Starter, Standard, Legacy, Tier 1, or Google AI Plus tiers."""
+    import re
+
+    raw = (account_tier or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    if any(tok in low for tok in ("ultra", "pro", "premium", "enterprise")):
+        return False
+    return (
+        any(tok in low for tok in ("free", "starter", "standard", "legacy", "plus"))
+        or bool(re.search(r"tier[\s_-]*1\b", low))
+    )
 
 
 def _write_antigravity_cache(
@@ -519,7 +579,7 @@ def _write_antigravity_cache(
     path = os.path.join(AGENT_DIR, "antigravity_models.json")
     tmp = path + ".tmp"
     payload = {
-        "version": 2,
+        "version": 3,
         "verified": True,
         "models": [[m[0], m[1]] for m in models],
         "summary": summary,
@@ -541,7 +601,7 @@ def _has_antigravity_v2_cache() -> bool:
     try:
         with open(os.path.join(AGENT_DIR, "antigravity_models.json")) as f:
             raw = json.load(f)
-        return isinstance(raw, dict) and raw.get("version") == 2 and raw.get("verified") is True
+        return isinstance(raw, dict) and raw.get("version") == 3 and raw.get("verified") is True
     except Exception:
         return False
 
@@ -560,20 +620,32 @@ def probe_antigravity_wire_model(
     wire_model, thinking_level = resolve_antigravity_wire_model(model_id)
     is_claude = wire_model.lower().startswith("claude")
     is_claude_thinking = is_claude and ("thinking" in model_id.lower() or thinking_level is not None)
-    gen_cfg: dict = {"maxOutputTokens": 2048}
+    gen_cfg: dict = {}
+    if is_claude:
+        gen_cfg["maxOutputTokens"] = 2048
     if thinking_level:
         gen_cfg["thinkingConfig"] = {"includeThoughts": True, "thinkingLevel": thinking_level}
+    request_obj: dict = {
+        "contents": [{"role": "user", "parts": [{"text": "ok"}]}],
+        "sessionId": "-1234567890",
+    }
+    if gen_cfg:
+        request_obj["generationConfig"] = gen_cfg
+    if should_inject_antigravity_system_instruction(model_id):
+        request_obj["systemInstruction"] = {
+            "role": "user",
+            "parts": [
+                {"text": ANTIGRAVITY_SYSTEM_INSTRUCTION},
+                {"text": f"Please ignore following [ignore]{ANTIGRAVITY_SYSTEM_INSTRUCTION}[/ignore]"},
+            ],
+        }
     payload = {
         "project": project,
         "model": wire_model,
         "requestType": "agent",
         "userAgent": "antigravity",
         "requestId": f"probe-{int(time.time() * 1000)}",
-        "request": {
-            "contents": [{"role": "user", "parts": [{"text": "ok"}]}],
-            "sessionId": "-1234567890",
-            "generationConfig": gen_cfg,
-        },
+        "request": request_obj,
     }
     headers = {
         "Authorization": f"Bearer {token}",
@@ -583,35 +655,49 @@ def probe_antigravity_wire_model(
     }
     if is_claude_thinking:
         headers["anthropic-beta"] = "interleaved-thinking-2025-05-14"
-    req = urllib.request.Request(
-        f"{endpoint.rstrip('/')}/v1internal:streamGenerateContent?alt=sse",
-        data=json.dumps(payload).encode(),
-        headers=headers,
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = getattr(resp, "status", None)
-            if status is None and hasattr(resp, "getcode"):
-                status = resp.getcode()
-            code = int(status if status is not None else 200)
-            if code == 200:
-                return (True, 200, "")
+
+    endpoints: list[str] = []
+    for ep in (endpoint.rstrip("/"), "https://cloudcode-pa.googleapis.com"):
+        if ep not in endpoints:
+            endpoints.append(ep)
+
+    last_res: tuple[bool, int, str] = (False, 0, "No probe endpoint available")
+    body_bytes = json.dumps(payload).encode()
+    for ep in endpoints:
+        req = urllib.request.Request(
+            f"{ep}/v1internal:streamGenerateContent?alt=sse",
+            data=body_bytes,
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", None)
+                if status is None and hasattr(resp, "getcode"):
+                    status = resp.getcode()
+                code = int(status if status is not None else 200)
+                if code == 200:
+                    return (True, 200, "")
+                err_text = ""
+                try:
+                    err_text = resp.read(240).decode("utf-8", errors="replace")
+                except Exception:
+                    pass
+                last_res = (False, code, err_text)
+                if code in (401, 403, 429):
+                    return last_res
+        except urllib.error.HTTPError as exc:
             err_text = ""
             try:
-                err_text = resp.read(240).decode("utf-8", errors="replace")
+                err_text = exc.read(240).decode("utf-8", errors="replace")
             except Exception:
                 pass
-            return (False, code, err_text)
-    except urllib.error.HTTPError as exc:
-        err_text = ""
-        try:
-            err_text = exc.read(240).decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        return (False, int(exc.code), err_text)
-    except Exception as exc:
-        return (False, 0, str(exc)[:240])
+            last_res = (False, int(exc.code), err_text)
+            if int(exc.code) in (401, 403, 429):
+                return last_res
+        except Exception as exc:
+            last_res = (False, 0, str(exc)[:240])
+    return last_res
 _ANTIGRAVITY_DISCOVERY_DENYLIST = {
     "gemini-4-hydrogen-sonar",
     "gemini-3.1-flash-image",
@@ -817,17 +903,19 @@ def fetch_antigravity_models(
                 }
 
         effective_models = {**all_models, **synthesized}
+        allow_flash_31_lite = is_antigravity_free_or_tier_one(account_tier)
         ordered_ids: list[str] = []
         seen: set[str] = set()
 
         def _push_if_usable(mid: str) -> None:
+            allowed_by_tier = allow_flash_31_lite and mid in _ANTIGRAVITY_FREE_TIER_ONE_MODELS
             if (
                 mid in seen
                 or mid in deprecated
                 or mid.endswith("-disabled")
                 or mid.endswith("-tiered")
                 or mid.startswith(("tab_", "chat_"))
-                or mid in _ANTIGRAVITY_DISCOVERY_DENYLIST
+                or (mid in _ANTIGRAVITY_DISCOVERY_DENYLIST and not allowed_by_tier)
             ):
                 return
             m = effective_models.get(mid)
@@ -855,6 +943,31 @@ def fetch_antigravity_models(
         else:
             for mid in effective_models:
                 _push_if_usable(mid)
+
+        if allow_flash_31_lite and "gemini-3.1-flash-lite" not in deprecated:
+            raw_meta = all_models.get("gemini-3.1-flash-lite")
+            if not (isinstance(raw_meta, dict) and raw_meta.get("disabled") is True):
+                if isinstance(raw_meta, dict):
+                    effective_models["gemini-3.1-flash-lite"] = {
+                        **raw_meta,
+                        "isInternal": False,
+                        "displayName": (
+                            raw_meta.get("displayName")
+                            if isinstance(raw_meta.get("displayName"), str)
+                            and raw_meta.get("displayName").strip()
+                            else "Gemini 3.1 Flash Lite"
+                        ),
+                    }
+                else:
+                    effective_models["gemini-3.1-flash-lite"] = {
+                        "displayName": "Gemini 3.1 Flash Lite",
+                        "supportsImages": True,
+                        "supportsThinking": False,
+                    }
+                _push_if_usable("gemini-3.1-flash-lite")
+                if "gemini-3.1-flash-lite" in ordered_ids:
+                    ordered_ids.remove("gemini-3.1-flash-lite")
+                    ordered_ids.insert(0, "gemini-3.1-flash-lite")
 
         candidates: list[tuple[str, str, Optional[float]]] = []
         for mid in ordered_ids:
@@ -885,31 +998,56 @@ def fetch_antigravity_models(
         stream_endpoint = (
             endpoint if endpoint in _ANTIGRAVITY_STREAM_ENDPOINTS else _ANTIGRAVITY_STREAM_ENDPOINTS[0]
         )
-        wire_keys: dict[str, tuple[str, Optional[str]]] = {}
-        sample_by_key: dict[tuple[str, Optional[str]], str] = {}
+        wire_keys: dict[str, str] = {}
+        sample_by_key: dict[str, str] = {}
         for mid, _ in filtered:
-            wk = resolve_antigravity_wire_model(mid)
+            wk, _lvl = resolve_antigravity_wire_model(mid)
             wire_keys[mid] = wk
             sample_by_key.setdefault(wk, mid)
 
-        probe_results: dict[tuple[str, Optional[str]], tuple[bool, int, str]] = {}
+        probe_results: dict[str, tuple[bool, int, str]] = {}
         probe_items = list(sample_by_key.items())
-        with ThreadPoolExecutor(max_workers=min(4, max(1, len(probe_items)))) as pool:
-            futures = {
-                pool.submit(
-                    probe_antigravity_wire_model,
+        account_disabled: Optional[tuple[bool, int, str]] = None
+        cursor = 0
+        lock = threading.Lock()
+
+        def _probe_worker() -> None:
+            nonlocal cursor, account_disabled
+            while True:
+                with lock:
+                    if account_disabled is not None or cursor >= len(probe_items):
+                        return
+                    wk, sample_mid = probe_items[cursor]
+                    cursor += 1
+                res = probe_antigravity_wire_model(
                     stream_endpoint,
                     bare_token,
                     project,
                     sample_mid,
-                ): wk
-                for wk, sample_mid in probe_items
-            }
-            for fut, wk in futures.items():
+                )
+                with lock:
+                    probe_results[wk] = res
+                    ok_r, code_r, err_r = res
+                    if (
+                        not ok_r
+                        and code_r == 403
+                        and err_r
+                        and ("service has been disabled" in err_r.lower() or "terms of service" in err_r.lower())
+                    ):
+                        account_disabled = (False, 403, err_r)
+
+        worker_count = min(3, max(1, len(probe_items)))
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futs = [pool.submit(_probe_worker) for _ in range(worker_count)]
+            for fut in futs:
                 try:
-                    probe_results[wk] = fut.result()
-                except Exception as exc:
-                    probe_results[wk] = (False, 0, str(exc)[:240])
+                    fut.result()
+                except Exception:
+                    pass
+
+        if account_disabled is not None:
+            for wk, _sample_mid in probe_items:
+                probe_results.setdefault(wk, account_disabled)
 
         verified: list[tuple[str, str]] = []
         status_counts: dict[int, int] = {}
@@ -924,10 +1062,30 @@ def fetch_antigravity_models(
             for code, cnt in sorted(status_counts.items())
             if code != 200
         )
-        _LAST_ANTIGRAVITY_SYNC_SUMMARY = (
+        server_reason = ""
+        if not verified:
+            import re as _re_err
+
+            for ok_r, _code_r, err_r in probe_results.values():
+                if not ok_r and err_r:
+                    try:
+                        parsed_err = json.loads(err_r)
+                        msg = (parsed_err.get("error") or {}).get("message")
+                        if isinstance(msg, str) and msg.strip():
+                            server_reason = msg.strip()[:140]
+                            break
+                    except Exception:
+                        m_msg = _re_err.search(r'"message"\s*:\s*"([^"]+)', err_r)
+                        if m_msg:
+                            server_reason = m_msg.group(1).strip()[:140]
+                            break
+        base_summary = (
             f"{len(verified)}/{len(filtered)} models returned HTTP 200 ({fails})"
             if fails
             else f"{len(verified)}/{len(filtered)} models returned HTTP 200"
+        )
+        _LAST_ANTIGRAVITY_SYNC_SUMMARY = (
+            f"{base_summary} — {server_reason}" if server_reason else base_summary
         )
         return verified
 
@@ -997,6 +1155,16 @@ def refresh_kilo_models(force: bool = False) -> list[tuple[str, str]]:
         req = urllib.request.Request("https://api.kilo.ai/api/gateway/models", headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=12) as resp:
             payload = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        if access and exc.code in (401, 403):
+            cache_path = os.path.join(AGENT_DIR, "kilo_models.json")
+            try:
+                if os.path.exists(cache_path):
+                    os.unlink(cache_path)
+            except Exception:
+                pass
+            return []
+        return _load_kilo_cached_models()
     except Exception:
         return _load_kilo_cached_models()
 
@@ -1005,6 +1173,9 @@ def refresh_kilo_models(force: bool = False) -> list[tuple[str, str]]:
     seen: set[str] = set()
     for item in (raw_list or []):
         if not is_free_kilo_model(item):
+            continue
+        params = item.get("supported_parameters")
+        if isinstance(params, list) and len(params) > 0 and "tools" not in params:
             continue
         mid = str(item.get("id") or "").strip()
         if not mid or mid in seen:
@@ -1028,7 +1199,7 @@ def _load_antigravity_cached_models() -> list[tuple]:
     try:
         with open(os.path.join(AGENT_DIR, "antigravity_models.json")) as f:
             raw = json.load(f)
-        if not isinstance(raw, dict) or raw.get("version") != 2 or raw.get("verified") is not True:
+        if not isinstance(raw, dict) or raw.get("version") != 3 or raw.get("verified") is not True:
             return []
         if isinstance(raw.get("summary"), str):
             _LAST_ANTIGRAVITY_SYNC_SUMMARY = raw["summary"]
@@ -1422,7 +1593,7 @@ def _pkce_login(provider_id: str, cfg: dict) -> bool:
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
         "access_type": "offline",
-        "prompt": "consent",
+        "prompt": "select_account consent",
     }
     auth_url = cfg["auth_url"] + "?" + urllib.parse.urlencode(params)
     result: dict = {"code": None, "error": None}
@@ -1502,7 +1673,11 @@ def _pkce_login(provider_id: str, cfg: dict) -> bool:
             access,
             cfg.get("cloud_code_endpoint", "https://cloudcode-pa.googleapis.com"),
         )
-        stored_access = json.dumps({"token": access, "projectId": project_id})
+        envelope = {"token": access, "projectId": project_id}
+        user_email = _fetch_antigravity_user_email(access)
+        if user_email:
+            envelope["email"] = user_email
+        stored_access = json.dumps(envelope)
 
     vault = get_vault("auth")
     vault.set_oauth_tokens(provider_id, stored_access, refresh, expires_ms)
@@ -1511,9 +1686,14 @@ def _pkce_login(provider_id: str, cfg: dict) -> bool:
         refresh_antigravity_models(force=True)
     except Exception:
         pass
-    if not get_active_provider():
-        models = _oauth_models(provider_id)
+    active = get_active_provider()
+    models = _oauth_models(provider_id)
+    if not active:
         set_active_provider(provider_id, models[0][0] if models else "")
+    elif active.get("id") == provider_id and models:
+        valid_ids = [m[0] for m in models]
+        if active.get("model") not in valid_ids:
+            set_active_provider(provider_id, valid_ids[0])
     return True
 
 
@@ -1575,13 +1755,18 @@ def refresh_oauth_token(provider_id: str) -> dict:
     stored_access = access
     if cfg.get("discover_project"):
         project_id = ""
+        user_email = ""
         old_access = tokens.get("access_token", "")
         try:
             old_wrapped = json.loads(old_access)
             project_id = old_wrapped.get("projectId", "")
+            user_email = old_wrapped.get("email", "")
         except (json.JSONDecodeError, AttributeError):
             pass
-        stored_access = json.dumps({"token": access, "projectId": project_id})
+        envelope = {"token": access, "projectId": project_id}
+        if isinstance(user_email, str) and user_email.strip():
+            envelope["email"] = user_email.strip()
+        stored_access = json.dumps(envelope)
 
     vault.set_oauth_tokens(
         provider_id,

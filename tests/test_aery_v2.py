@@ -10795,7 +10795,7 @@ def test_antigravity_live_200_probe_filters_403_429_and_clears_on_logout(tmp_pat
                 assert hdrs.get("anthropic-beta") == "interleaved-thinking-2025-05-14"
                 raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b"no"))
             if body.get("model") == "gpt-oss-120b-medium":
-                assert "thinkingConfig" not in body["request"]["generationConfig"]
+                assert "thinkingConfig" not in body["request"].get("generationConfig", {})
                 raise urllib.error.HTTPError(url, 429, "Limited", {}, io.BytesIO(b"limit"))
             return _FakeResp(b"data: {}\n\n")
         raise RuntimeError(f"Unexpected URL: {url}")
@@ -10812,7 +10812,7 @@ def test_antigravity_live_200_probe_filters_403_429_and_clears_on_logout(tmp_pat
     assert "unsorted-legacy" not in mids
     assert auth.get_antigravity_account_tier() == "Pro"
     cache_raw = json.loads((tmp_path / "antigravity_models.json").read_text())
-    assert cache_raw["version"] == 2 and cache_raw["verified"] is True
+    assert cache_raw["version"] == 3 and cache_raw["verified"] is True
 
     # All-429 clears cache and _oauth_models returns [] (never hardcoded fallback)
     mode["all_429"] = True
@@ -10829,7 +10829,7 @@ def test_antigravity_live_200_probe_filters_403_429_and_clears_on_logout(tmp_pat
     # AntigravityClient omits Gemini thinkingConfig on non-Gemini and adds beta header for Claude thinking
     client = AntigravityClient(api_key="tok", project_id="proj-1")
     p_gpt = client._build_payload([{"role": "user", "content": "hi"}], model="gpt-oss-120b-medium")
-    assert "thinkingConfig" not in p_gpt["request"]["generationConfig"]
+    assert "thinkingConfig" not in p_gpt["request"].get("generationConfig", {})
     assert client._request_headers("claude-opus-4-6-thinking").get("anthropic-beta") == "interleaved-thinking-2025-05-14"
     assert "anthropic-beta" not in client._request_headers("gemini-3.8-flash-high")
 
@@ -11469,10 +11469,195 @@ def test_model_designer_silent_by_default_and_chip_opener(tmp_path, monkeypatch)
     assert hud_widgets.open_model_designer(str(model_file), iface=None) is True
     assert called == [str(model_file)]
 
+def test_antigravity_gemini_31_flash_lite_gated_to_free_and_tier_one(tmp_path, monkeypatch):
+    """Enable gemini-3.1-flash-lite only for Free, Starter, Standard, Legacy, Tier 1, and Plus tiers."""
+    import io
+    import json
+    import urllib.request
+    from aery_plugin.core.ai import auth
+
+    assert auth.is_antigravity_free_or_tier_one("Free") is True
+    assert auth.is_antigravity_free_or_tier_one("Starter") is True
+    assert auth.is_antigravity_free_or_tier_one("Standard") is True
+    assert auth.is_antigravity_free_or_tier_one("Legacy") is True
+    assert auth.is_antigravity_free_or_tier_one("Tier 1") is True
+    assert auth.is_antigravity_free_or_tier_one("Plus") is True
+    assert auth.is_antigravity_free_or_tier_one("Pro") is False
+    assert auth.is_antigravity_free_or_tier_one("Ultra") is False
+    assert auth.is_antigravity_free_or_tier_one("Premium") is False
+    assert auth.is_antigravity_free_or_tier_one("Enterprise") is False
+    assert auth.is_antigravity_free_or_tier_one(None) is False
+
+    monkeypatch.setattr(auth, "AGENT_DIR", str(tmp_path))
+    monkeypatch.setattr(auth, "_load_auth", lambda: {
+        "google-antigravity": {"access": json.dumps({"token": "tok-test", "projectId": "p1"})},
+    })
+
+    class _Resp:
+        def __init__(self, body: bytes, status: int = 200):
+            self._buf = io.BytesIO(body)
+            self.status = status
+            self.code = status
+        def read(self, n=-1):
+            return self._buf.read(n)
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    state = {"tier_obj": {"id": "free-tier", "name": "Free"}, "probed": []}
+
+    def _fake_open(req, timeout=10):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        raw = getattr(req, "data", None)
+        body = json.loads(raw.decode()) if raw else {}
+        if "loadCodeAssist" in url:
+            return _Resp(json.dumps({
+                "cloudaicompanionProject": "tier-proj",
+                "currentTier": state["tier_obj"],
+            }).encode())
+        if "fetchAvailableModels" in url:
+            return _Resp(json.dumps({
+                "models": {
+                    "gemini-helium-high": {"displayName": "Gemini Helium (High)"},
+                    "gemini-3.1-flash-lite": {"displayName": "Gemini 3.1 Flash Lite"},
+                },
+                "agentModelSorts": [{"groups": [{"modelIds": ["gemini-helium-high"]}]}],
+            }).encode())
+        if "streamGenerateContent" in url:
+            state["probed"].append(body.get("model"))
+            return _Resp(b"data: {}\n\n")
+        raise RuntimeError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_open)
+
+    for tier_obj in (
+        {"id": "free-tier", "name": "Free"},
+        {"id": "standard-tier", "name": "Standard"},
+        {"id": "g1-plus-tier", "name": "Google AI Plus"},
+    ):
+        state["tier_obj"] = tier_obj
+        state["probed"].clear()
+        mids = [m[0] for m in auth.refresh_antigravity_models(force=True)]
+        assert mids[0] == "gemini-3.1-flash-lite", f"Expected default first on {tier_obj}, got {mids}"
+        assert "gemini-3.1-flash-lite" in state["probed"]
+
+    for tier_obj in (
+        {"id": "g1-pro-tier", "name": "Google AI Pro"},
+        {"id": "g1-ultra-tier", "name": "Google AI Ultra"},
+        {"id": "enterprise-tier", "name": "Gemini Enterprise"},
+    ):
+        state["tier_obj"] = tier_obj
+        state["probed"].clear()
+        mids = [m[0] for m in auth.refresh_antigravity_models(force=True)]
+        assert "gemini-3.1-flash-lite" not in mids, f"Leaked onto {tier_obj}"
+        assert "gemini-3.1-flash-lite" not in state["probed"]
 
 
+def test_antigravity_probe_protocol_403_short_circuit_and_kilo_filters(tmp_path, monkeypatch):
+    """Verify probe payload parity, 403 disabled short-circuit, and Kilo tool/401 filtering."""
+    import io
+    import json
+    import urllib.error
+    import urllib.request
+    from aery_plugin.core.ai import auth
 
+    monkeypatch.setattr(auth, "AGENT_DIR", str(tmp_path))
+    monkeypatch.setattr(auth, "_load_auth", lambda: {
+        "google-antigravity": {"access": json.dumps({"token": "tok-test", "projectId": "p1"})},
+        "kilo": {"access": "tok-kilo"},
+    })
 
+    class _Resp:
+        def __init__(self, body: bytes, status: int = 200):
+            self._buf = io.BytesIO(body)
+            self.status = status
+            self.code = status
+        def read(self, n=-1):
+            return self._buf.read(n)
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
 
+    seen_probes: list[dict] = []
+    disabled_msg = "This service has been disabled in this account for violation of Terms of Service."
 
+    def _capture_open(req, timeout=10):
+        raw = getattr(req, "data", None)
+        seen_probes.append(json.loads(raw.decode()) if raw else {})
+        return _Resp(b"data: {}\n\n")
 
+    monkeypatch.setattr(urllib.request, "urlopen", _capture_open)
+    assert auth.probe_antigravity_wire_model("https://daily-cloudcode-pa.googleapis.com", "tok", "p1", "gemini-3.8-flash-high")[0] is True
+    assert auth.probe_antigravity_wire_model("https://daily-cloudcode-pa.googleapis.com", "tok", "p1", "claude-sonnet-4-6")[0] is True
+    assert auth.probe_antigravity_wire_model("https://daily-cloudcode-pa.googleapis.com", "tok", "p1", "gpt-oss-120b-medium")[0] is True
+    assert "maxOutputTokens" not in seen_probes[0]["request"].get("generationConfig", {})
+    assert seen_probes[0]["request"]["systemInstruction"]["role"] == "user"
+    assert "You are Antigravity" in seen_probes[0]["request"]["systemInstruction"]["parts"][0]["text"]
+    assert seen_probes[1]["request"]["generationConfig"]["maxOutputTokens"] == 2048
+    assert seen_probes[1]["request"]["systemInstruction"]["role"] == "user"
+    assert "generationConfig" not in seen_probes[2]["request"]
+    assert "systemInstruction" not in seen_probes[2]["request"]
+
+    stream_calls = {"n": 0}
+
+    def _disabled_open(req, timeout=10):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if "loadCodeAssist" in url:
+            return _Resp(json.dumps({"cloudaicompanionProject": "p1", "currentTier": {"id": "free-tier"}}).encode())
+        if "fetchAvailableModels" in url:
+            return _Resp(json.dumps({
+                "models": {
+                    "gemini-3.8-flash-tiered": {"displayName": "Gemini 3.8 Flash Tiered"},
+                    "gemini-helium-high": {"displayName": "Gemini Helium (High)"},
+                    "gemini-helium-medium": {"displayName": "Gemini Helium (Medium)"},
+                    "gemini-helium-low": {"displayName": "Gemini Helium (Low)"},
+                    "gemini-4-hydrogen-high": {"displayName": "Gemini 4 Hydrogen (High)"},
+                    "gemini-4-hydrogen-low": {"displayName": "Gemini 4 Hydrogen (Low)"},
+                    "claude-sonnet-4-6": {"displayName": "Claude Sonnet 4.6"},
+                },
+                "agentModelSorts": [{
+                    "groups": [{"modelIds": [
+                        "gemini-3.8-flash-tiered",
+                        "gemini-helium-high",
+                        "gemini-helium-medium",
+                        "gemini-helium-low",
+                        "gemini-4-hydrogen-high",
+                        "gemini-4-hydrogen-low",
+                        "claude-sonnet-4-6",
+                    ]}]
+                }],
+            }).encode())
+        if "streamGenerateContent" in url:
+            stream_calls["n"] += 1
+            err_body = json.dumps({"error": {"code": 403, "message": disabled_msg}}).encode()
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(err_body))
+        raise RuntimeError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _disabled_open)
+    assert auth.refresh_antigravity_models(force=True) == []
+    assert stream_calls["n"] <= 3
+    summary = auth.get_last_antigravity_sync_summary() or ""
+    assert "403×" in summary and "This service has been disabled" in summary
+
+    # Kilo filters out non-tool models and clears cache on 401
+    def _kilo_ok(req, timeout=12):
+        return _Resp(json.dumps({
+            "data": [
+                {"id": "no-tools/model:free", "name": "No Tools", "isFree": True, "supported_parameters": ["max_tokens"]},
+                {"id": "with-tools/model:free", "name": "With Tools", "isFree": True, "supported_parameters": ["tools"]},
+            ]
+        }).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", _kilo_ok)
+    kilo_res = auth.refresh_kilo_models(force=True)
+    assert kilo_res == [("with-tools/model:free", "With Tools")]
+    assert (tmp_path / "kilo_models.json").is_file()
+
+    def _kilo_401(req, timeout=12):
+        raise urllib.error.HTTPError("https://api.kilo.ai/api/gateway/models", 401, "Unauthorized", {}, io.BytesIO(b"bad"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", _kilo_401)
+    assert auth.refresh_kilo_models(force=True) == []
+    assert not (tmp_path / "kilo_models.json").exists()
